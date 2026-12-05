@@ -69,6 +69,9 @@ async def paid_fallback(client, free_model, messages):
             return None, "Pullik so‘rov tekshiruvdan o‘tmadi yoki javob bermadi"
 DB = os.getenv("DATABASE_URL", "").strip()
 TOKEN = os.getenv("APP_TOKEN", "").strip()
+MIN_OWNER_TOKEN_LENGTH = 6
+AUTH_WINDOW_SECONDS = 1800
+AUTH_MAX_FAILURES = 5
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
@@ -102,6 +105,7 @@ def init_store():
         return
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_auth_guard (id integer PRIMARY KEY, failures integer NOT NULL, window_start double precision NOT NULL, blocked_until double precision NOT NULL)")
         settings=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=0").fetchone()
         if settings and isinstance(settings[0],dict):
             for k in AI_SETTINGS:
@@ -129,7 +133,7 @@ def persist_settings(settings):
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
 
 def settings_view():
-    return {**AI_SETTINGS,"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=24,
+    return {**AI_SETTINGS,"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
             "paid_key_configured":bool(PAID_KEY and PAID_KEY!=EXPLABS),
             "max_daily_usd":PAID_LIMIT if math.isfinite(PAID_LIMIT) and PAID_LIMIT>0 else 0,
             "utc_day":dt.datetime.now(dt.timezone.utc).date().isoformat()}
@@ -141,9 +145,33 @@ class AIControl(BaseModel):
     paid_budget:float=Field(default=0,ge=0)
     approve_today:StrictBool=False
 
-def guard(auth):
-    if len(TOKEN) < 24 or not secrets.compare_digest(auth or "", "Bearer " + TOKEN):
-        raise HTTPException(401, "Configure APP_TOKEN and authenticate")
+def check_owner_auth(auth):
+    if len(TOKEN)<MIN_OWNER_TOKEN_LENGTH:return 401
+    if not STORE_OK:return 503
+    now=time.time()
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_auth_guard VALUES (1,0,%s,0) ON CONFLICT(id) DO NOTHING",(now,))
+        failures,started,blocked=conn.execute("SELECT failures,window_start,blocked_until FROM signalx_v2_auth_guard WHERE id=1 FOR UPDATE").fetchone()
+        now=time.time()
+        if blocked>now:return 429
+        if now-started>=AUTH_WINDOW_SECONDS or blocked:
+            failures,started,blocked=0,now,0
+        if secrets.compare_digest((auth or "").encode("utf-8"),("Bearer "+TOKEN).encode("utf-8")):
+            conn.execute("UPDATE signalx_v2_auth_guard SET failures=0,window_start=%s,blocked_until=0 WHERE id=1",(now,))
+            return 200
+        failures+=1
+        if failures>=AUTH_MAX_FAILURES:blocked=now+AUTH_WINDOW_SECONDS
+        conn.execute("UPDATE signalx_v2_auth_guard SET failures=%s,window_start=%s,blocked_until=%s WHERE id=1",(failures,started,blocked))
+        return 429 if blocked else 401
+
+async def guard(auth):
+    try:
+        status=await asyncio.to_thread(check_owner_auth,auth)
+    except Exception:
+        raise HTTPException(503,"Parol himoyasi vaqtincha mavjud emas")
+    if status==429:raise HTTPException(429,"Ko‘p noto‘g‘ri urinish. 30 daqiqalik blok.",headers={"Retry-After":str(AUTH_WINDOW_SECONDS)})
+    if status==503:raise HTTPException(503,"Baza yoki parol himoyasi mavjud emas")
+    if status!=200:raise HTTPException(401,"APP_TOKEN sozlanmagan yoki parol noto‘g‘ri")
 
 def entry(STATE, kind, **fields):
     STATE["journal"] = ([{"time": utcnow().isoformat(), "kind": kind, **fields}] + STATE["journal"])[:150]
@@ -704,7 +732,7 @@ async def read_ai_settings():
 
 @app.post("/api/ai-settings")
 async def write_ai_settings(body:AIControl,authorization:str|None=Header(default=None)):
-    guard(authorization)
+    await guard(authorization)
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
         today=dt.datetime.now(dt.timezone.utc).date().isoformat()
@@ -739,14 +767,14 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
 
 @app.post("/api/ai-settings/discover")
 async def discover_now(authorization:str|None=Header(default=None)):
-    guard(authorization)
+    await guard(authorization)
     async with httpx.AsyncClient(timeout=15) as client:
         await refresh_catalog(client,force=True)
     return {"ok":not bool(CATALOG["error"]),"count":len(CATALOG["models"])}
 
 @app.post("/api/scan")
 async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
-    guard(authorization)
+    await guard(authorization)
     if not READY or not STORE_OK:
         raise HTTPException(503,"Configure market, AI, and database credentials")
     if symbol not in STATES:
