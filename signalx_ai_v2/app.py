@@ -109,6 +109,24 @@ def utcnow():
 def db_url():
     return DB.replace("postgresql+psycopg://", "postgresql://", 1)
 
+def gold_session_open(timestamp):
+    # Standard spot gold session in New York local time (DST aware).
+    local=dt.datetime.fromtimestamp(timestamp,ZoneInfo("America/New_York"))
+    day,hour=local.weekday(),local.hour
+    if day==5 or (day==4 and hour>=17) or (day==6 and hour<18):
+        return False
+    if day<4 and hour==17:return False
+    return True
+
+def valid_market_bar(symbol,start,end):
+    if symbol!="XAU/USD":return True
+    # Ignore provider-filled bars with an open/close during scheduled closure.
+    # Higher intraday bars crossing the maintenance break are conservatively omitted.
+    if not gold_session_open(start) or not gold_session_open(end-1):return False
+    for t in range(start+3600,end,3600):
+        if not gold_session_open(t):return False
+    return True
+
 def chart_ema_series(rows, period, limit=400):
     if len(rows)<period:return []
     value=rows[0][4];points=[]
@@ -177,6 +195,19 @@ def init_store():
             if row:
                 STATES[symbol].update(row[0])
             state=STATES[symbol]
+            # Discard old unfiltered display caches once; preserve trade journal and balance.
+            if symbol=="XAU/USD" and not state.get("gold_session_filter_v1"):
+                state["strategy_chart_feed"]={}
+                state["chart"]=[]
+                state["strategies"]={}
+                state["votes"]=[]
+                state["signal"]="WAIT"
+                state["last_poll"]=0
+                state["strategy_scans"]={}
+                state["gold_session_filter_v1"]=True
+                if not gold_session_open(time.time()):
+                    state["pending"]=None
+                    state["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari tayyorlanmoqda"
             # New deployment may have no chart cache yet. Start the existing worker
             # immediately; strategy_scans still deduplicate AI requests by closed candle.
             if any(not state.get("strategy_chart_feed",{}).get(f,{}).get("bars") for f in configured_timeframes(state).values()):
@@ -296,7 +327,7 @@ async def candles(client, symbol):
             stamp = stamp.replace(tzinfo=dt.timezone.utc)
         t = int(stamp.timestamp())
         o, h, l, c = [float(x[k]) for k in ("open", "high", "low", "close")]
-        if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now:
+        if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now and valid_market_bar(symbol,t,t+300):
             rows[t] = [t,o,h,l,c]
     out = [rows[t] for t in sorted(rows)]
     if len(out) < 100:
@@ -363,7 +394,8 @@ async def native_bars(client,symbol,frame):
             else:end_ts=int(stamp.timestamp())+seconds
             t=int(stamp.timestamp())
             o,h,l,c=[float(x[k]) for k in ("open","high","low","close")]
-            if end_ts<=now and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
+            session_ok=valid_market_bar(symbol,t,end_ts) if seconds<86400 else True
+            if end_ts<=now and session_ok and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
                 by_time[t]=([t,o,h,l,c],end_ts)
         except (ValueError,KeyError,TypeError,OverflowError):continue
     ordered=[by_time[t] for t in sorted(by_time)]
@@ -976,6 +1008,25 @@ async def tick(symbol):
                 else:
                     rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
+                if symbol=="XAU/USD" and not gold_session_open(time.time()):
+                    # Closed market is normal: never score weekend placeholder candles,
+                    # evaluate entries, or spend AI tokens during the scheduled break.
+                    cfg=configured_timeframes(STATE)
+                    cache=STATE.get("strategy_chart_feed",{})
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()):
+                        closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values()))
+                        save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
+                        STATE["chart_stale_base"]=rows[-1][0]
+                    STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                    STATE["signal"]="WAIT"
+                    STATE["votes"]=[]
+                    STATE["pending"]=None
+                    for setup in STATE.get("strategies",{}).values():
+                        setup["signal"]="WAIT";setup["candidate"]="WAIT";setup["ai_confirmations"]=0;setup["ai_votes"]=[]
+                    STATE["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari"
+                    STATE["updated"]=utcnow().isoformat()
+                    await asyncio.to_thread(persist,symbol)
+                    return
                 if time.time()-(rows[-1][0]+300)>600:
                     # Keep weekend/closed-market charts available without allowing stale execution.
                     cfg=configured_timeframes(STATE)
@@ -1255,10 +1306,15 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     setup=s.get("strategies",{}).get(strategy,{})
     if setup.get("timeframe")!=frame:setup={}
-    return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,
+    market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    if market_closed:setup={}
+    history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
+    if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:
+        history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
+    return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
         "ema":feed.get("ema",{}) if strategy=="technical" else {},
-        "setup":setup,"history":s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[]),
+        "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 
