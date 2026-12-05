@@ -56,6 +56,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
+ENGINE_VERSION = "dynamic-catalog-strategies-v2"
 MODEL_PANEL = 5
 MAX_FREE_CALLS = 8
 MIN_RANK_SAMPLES = 30
@@ -87,6 +88,13 @@ def init_store():
             row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=%s", (ident,)).fetchone()
             if row:
                 STATES[symbol].update(row[0])
+            state=STATES[symbol]
+            if state.get("engine_version") != ENGINE_VERSION:
+                state["votes"]=[]
+                state["strategies"]={}
+                state["signal"]="WAIT"
+                state["note"]="Yangi AI tizimi: yopilgan M15 sham va katalog tekshirilmoqda"
+                state["last_poll"]=0
         STORE_OK = True
 
 def persist(symbol):
@@ -464,14 +472,27 @@ async def tick(symbol):
                 fs={k:features(v) for k,v in tf.items()}
                 STATE["features"]=fs
                 scan=tf["M15"][-1][0]
-                if scan!=STATE["last_scan"] and time.time()-(scan+900)<900:
+                fresh=0 <= time.time()-(scan+900)<900
+                changed=STATE.get("engine_version")!=ENGINE_VERSION
+                new_scan=scan!=STATE["last_scan"]
+                if not fresh:
+                    STATE["strategies"]=strategy_set(tf,fs)
+                    STATE["votes"]=[]
+                    STATE["signal"]="WAIT"
+                    STATE["note"]="Yangi yopilgan M15 sham kutilmoqda; savdo signali yo‘q"
+                if (new_scan or changed) and fresh:
                     STATE["last_scan"]=scan
+                    STATE["engine_version"]=ENGINE_VERSION
+                    STATE["strategies"]=strategy_set(tf,fs)
+                    STATE["votes"]=[]
+                    STATE["signal"]="WAIT"
+                    STATE["note"]="AI modellari tekshirilmoqda"
                     candidate=fs["M15"]["trend"]
                     if candidate=="WAIT" or any(fs[k]["trend"]!=candidate for k in ("H1","H4","M5")) or not (fs["M15"]["bos"]==candidate or fs["M15"]["fvg"] and fs["M15"]["fvg"]["side"]==candidate):
                         candidate="WAIT"
                     # Record the scan before making billable/limited external requests.
                     await asyncio.to_thread(persist,symbol)
-                    strategies=strategy_set(tf,fs)
+                    strategies=STATE["strategies"]
                     votes=await ai_votes(client,fs,candidate,symbol,strategies)
                     STATE["votes"]=votes
                     approved=[]
@@ -492,13 +513,18 @@ async def tick(symbol):
                     STATE["signal"]=signal
                     STATE["note"]="AI tasdig‘i: "+(", ".join(STRATEGIES[k] for k in approved) if approved else "yetarli emas") + (" | Qarama-qarshi signal bloklandi" if len(directions)>1 else "")
                     entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved)
-                    if AUTO and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
+                    if AUTO and new_scan and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
                         STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time()),"strategies":approved}
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
         except Exception as exc:
             STATE["signal"]="WAIT"
-            STATE["note"]="Analysis paused: "+type(exc).__name__+" (check market/API/DB settings)"
+            STATE["note"]="Tahlil vaqtincha to‘xtadi: "+type(exc).__name__+" (bozor, AI yoki baza ulanishini tekshiring)"
+            STATE["votes"]=[]
+            for setup in STATE.get("strategies",{}).values():
+                setup["signal"]="WAIT"
+                setup["ai_confirmations"]=0
+                setup["ai_votes"]=[]
             STATE["pending"]=None
             try:
                 await asyncio.to_thread(persist,symbol)
@@ -532,7 +558,7 @@ async def lifespan(app):
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.get("/")
 def home():
-    return FileResponse(ROOT/"index.html")
+    return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
 
 @app.get("/api/health")
 def health():
