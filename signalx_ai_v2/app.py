@@ -177,6 +177,10 @@ def init_store():
             if row:
                 STATES[symbol].update(row[0])
             state=STATES[symbol]
+            # New deployment may have no chart cache yet. Start the existing worker
+            # immediately; strategy_scans still deduplicate AI requests by closed candle.
+            if any(not state.get("strategy_chart_feed",{}).get(f,{}).get("bars") for f in configured_timeframes(state).values()):
+                state["last_poll"]=0
             # Migrate only actual retained answers with a recorded analysis time.
             # Never infer BUY/SELL from coverage counters or stale strategy votes.
             if not state.get("last_ai_snapshot"):
@@ -1245,18 +1249,18 @@ async def state(symbol:str="XAU/USD"):
 async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     if symbol not in STATES or strategy not in STRATEGIES:
         raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
-    async with LOCK:
-        s=STATES[symbol]
-        frame=configured_timeframes(s)[strategy]
-        feed=s.get("strategy_chart_feed",{}).get(frame,{})
-        setup=s.get("strategies",{}).get(strategy,{})
-        if setup.get("timeframe")!=frame:setup={}
-        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,
-            "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
-            "ema":feed.get("ema",{}) if strategy=="technical" else {},
-            "setup":setup,"history":s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[]),
-            "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
-            headers={"Cache-Control":"no-store"})
+    # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
+    s=STATES[symbol]
+    frame=configured_timeframes(s)[strategy]
+    feed=s.get("strategy_chart_feed",{}).get(frame,{})
+    setup=s.get("strategies",{}).get(strategy,{})
+    if setup.get("timeframe")!=frame:setup={}
+    return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,
+        "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
+        "ema":feed.get("ema",{}) if strategy=="technical" else {},
+        "setup":setup,"history":s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[]),
+        "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
+        headers={"Cache-Control":"no-store"})
 
 @app.get("/assets/strategy-charts.js")
 def strategy_chart_script():
