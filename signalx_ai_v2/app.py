@@ -73,7 +73,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "central-ai-settings-v5"
+ENGINE_VERSION = "deepseek-final-content-v6"
 MODEL_PANEL = 5
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -431,7 +431,11 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only the supplied data. Choose WAIT if the setup is unclear or invalid. This is a paper-trading review, not an order.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
                 r=await client.post(base+"/decisions",headers=headers,json={"model":mid,"input":payload,"questions":questions},timeout=25)
             else:
-                r=await client.post(base+"/chat/completions",headers=headers,json={"model":mid,"messages":messages,"max_tokens":1500},timeout=25)
+                request={"model":mid,"messages":messages,"max_tokens":1500}
+                deepseek=mid.removesuffix(":free").split("/")[-1]=="deepseek-v4.1-flash"
+                if deepseek:
+                    request.update(max_tokens=4096,reasoning_effort="low")
+                r=await client.post(base+"/chat/completions",headers=headers,json=request,timeout=40 if deepseek else 25)
             if r.status_code==200:
                 try:return parse(r,mid,"FREE")
                 except (ValueError,TypeError,KeyError,IndexError,AttributeError) as exc:
@@ -456,7 +460,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     deadline=time.monotonic()+MODEL_SCAN_SECONDS
     stop_reason=""
     for i in range(0,len(pool),MODEL_BATCH):
-        if time.monotonic()+30>deadline:
+        if time.monotonic()+45>deadline:
             stop_reason="Vaqt chegarasi; qolgan modellar keyingi tahlilda"
             break
         batch=pool[i:i+MODEL_BATCH]
