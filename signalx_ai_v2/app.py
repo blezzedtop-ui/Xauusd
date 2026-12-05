@@ -109,6 +109,41 @@ def utcnow():
 def db_url():
     return DB.replace("postgresql+psycopg://", "postgresql://", 1)
 
+def chart_ema_series(rows, period, limit=400):
+    if len(rows)<period:return []
+    value=rows[0][4];points=[]
+    for i,b in enumerate(rows):
+        if i:value+=(b[4]-value)*2/(period+1)
+        if i>=period-1:points.append([b[0],value])
+    return points[-limit:]
+
+def save_strategy_chart_feed(state, tf, ends, configured):
+    # Reuse the analysis feed: viewing charts never consumes additional market API calls.
+    cache=state.setdefault("strategy_chart_feed",{})
+    for frame in set(configured.values()):
+        rows=tf.get(frame)
+        if rows:
+            record={"bars":rows[-400:],"close":ends[frame],"updated":utcnow().isoformat()}
+            if frame==configured["technical"]:
+                record["ema"]={str(n):chart_ema_series(rows,n) for n in (20,50,200)}
+            cache[frame]=record
+    for frame in list(cache):
+        if frame not in configured.values():cache.pop(frame,None)
+
+def remember_strategy_signal(state,key,setup):
+    # These are AI-confirmed technical signal plans, not fills or backtested trades.
+    if setup.get("signal") not in ("BUY","SELL"):return
+    lv=setup.get("levels",{})
+    if not all(isinstance(lv.get(k),(int,float)) and math.isfinite(lv[k]) for k in ("entry","sl","tp1","tp2")):return
+    frame=setup.get("timeframe")
+    opened=setup.get("candle_open")
+    if not opened or not frame:return
+    history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
+    signal_id=f"{frame}:{opened}:{setup['signal']}"
+    if any(x.get("id")==signal_id for x in history):return
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
+    del history[:-60]
+
 def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
     # Display-only history. Never read this field in signal or order logic.
     if not timestamp or not isinstance(votes,list):
@@ -955,6 +990,7 @@ async def tick(symbol):
                 frames=set(configured.values())
                 for frame in list(frames):frames.update(trend_context(frame))
                 tf,ends=await timeframe_data(client,symbol,rows,frames)
+                save_strategy_chart_feed(STATE,tf,ends,configured)
                 fs={k:features(v) for k,v in tf.items() if len(v)>=24}
                 STATE["features"]=fs
                 previous=STATE.get("strategies",{})
@@ -970,7 +1006,7 @@ async def tick(symbol):
                         strategies[key]=empty;continue
                     setup=strategy_set(tf,fs,frame,context)[key]
                     close_ts=ends[frame]
-                    setup.update(timeframe=frame,trend_frames=list(context),candle_close=close_ts,atr=fs[frame]["atr"])
+                    setup.update(timeframe=frame,trend_frames=list(context),candle_close=close_ts,candle_open=tf[frame][-1][0],atr=fs[frame]["atr"])
                     # M1 is sampled on the shared five-minute worker; longer frames
                     # have a conservative freshness window. No unclosed candles.
                     age=now-close_ts
@@ -1030,6 +1066,7 @@ async def tick(symbol):
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
                         setup["ai_analyzed_at"]=utcnow().isoformat()
+                        remember_strategy_signal(STATE,key,setup)
                         if any(x["side"] in ("BUY","SELL","WAIT") for x in setup["ai_votes"]):
                             STATE.setdefault("strategy_ai_history",{})[key]={"timeframe":configured[key],"updated":setup["ai_analyzed_at"],"candle_close":setup["candle_close"],"votes":setup["ai_votes"],"all_votes":setup["all_votes"],"candidate":setup["candidate"]}
                     record_trials(STATE,due,votes,0,int(time.time()))
@@ -1194,6 +1231,39 @@ async def state(symbol:str="XAU/USD"):
         view["ai_total"]=len(enabled_model_ids())
         view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
+
+@app.get("/api/strategy-chart")
+async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
+    if symbol not in STATES or strategy not in STRATEGIES:
+        raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
+    async with LOCK:
+        s=STATES[symbol]
+        frame=configured_timeframes(s)[strategy]
+        feed=s.get("strategy_chart_feed",{}).get(frame,{})
+        setup=s.get("strategies",{}).get(strategy,{})
+        if setup.get("timeframe")!=frame:setup={}
+        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,
+            "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
+            "ema":feed.get("ema",{}) if strategy=="technical" else {},
+            "setup":setup,"history":s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[]),
+            "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
+            headers={"Cache-Control":"no-store"})
+
+@app.get("/assets/strategy-charts.js")
+def strategy_chart_script():
+    return FileResponse(ROOT/"strategy_charts.js",media_type="application/javascript")
+
+@app.get("/assets/lightweight-charts.js")
+def lightweight_chart_script():
+    return FileResponse(ROOT/"vendor"/"lightweight-charts.standalone.production.js",media_type="application/javascript")
+
+@app.get("/assets/lightweight-notice")
+def lightweight_notice():
+    return FileResponse(ROOT/"vendor"/"NOTICE",media_type="text/plain")
+
+@app.get("/assets/lightweight-license")
+def lightweight_license():
+    return FileResponse(ROOT/"vendor"/"LICENSE",media_type="text/plain")
 
 class TimeframeControl(BaseModel):
     symbol:str
