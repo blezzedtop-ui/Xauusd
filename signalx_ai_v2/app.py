@@ -141,7 +141,7 @@ def remember_strategy_signal(state,key,setup):
     history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
     signal_id=f"{frame}:{opened}:{setup['signal']}"
     if any(x.get("id")==signal_id for x in history):return
-    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
     del history[:-60]
 
 def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
@@ -295,8 +295,8 @@ async def candles(client, symbol):
         if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now:
             rows[t] = [t,o,h,l,c]
     out = [rows[t] for t in sorted(rows)]
-    if len(out) < 100 or now - (out[-1][0]+300) > 600:
-        raise ValueError("No fresh closed market candle")
+    if len(out) < 100:
+        raise ValueError("Not enough closed market candles")
     return out
 
 def aggregate(rows, sec):
@@ -972,6 +972,15 @@ async def tick(symbol):
                 else:
                     rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
+                if time.time()-(rows[-1][0]+300)>600:
+                    # Keep weekend/closed-market charts available without allowing stale execution.
+                    cfg=configured_timeframes(STATE)
+                    cached_feed=STATE.get("strategy_chart_feed",{})
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()):
+                        stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values()))
+                        save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
+                        STATE["chart_stale_base"]=rows[-1][0]
+                    raise ValueError("No fresh closed market candle")
                 last=STATE["last_bar"]
                 new=[b for b in rows if b[0]>last] if last else [rows[-1]]
                 for b in new:
