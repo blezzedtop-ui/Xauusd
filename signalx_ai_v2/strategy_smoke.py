@@ -83,3 +83,22 @@ weekend=ts("2026-12-05T23:10:00+00:00")
 assert not ns["valid_market_bar"]("XAU/USD",weekend,weekend+300)
 assert ns["valid_market_bar"]("BTC/USD",weekend,weekend+300)
 print("Gold session and weekend filtering checks passed.")
+
+# Independent Technical Views report tests, no network and no order execution.
+from technical_views import build_views, indicators
+rows=candles(180,17,.1,1)
+rows=[[1700000000+i*1800,*b[1:]] for i,b in enumerate(rows)]
+base=[[1700000000+i*300,*b[1:]] for i,b in enumerate(candles(1080,18,.1,1))]
+report=build_views({"M30":rows,"M5":base,"H4":rows,"D1":rows},{"M30":rows[-1][0]+1800,"M5":base[-1][0]+300})
+assert report is not None
+for mode in ("report","optional"):
+    q=report[mode]
+    assert q["r3"]>q["r2"]>q["r1"]>q["reference"]>q["s1"]>q["s2"]>q["s3"]
+    assert q["pivot"] in (q["r1"],q["s1"])
+    assert q["active"] in (-1,1)
+    assert 0<=q["indicators"]["rsi"]<=100
+assert len(report["charts"]["M5"]["bars"])==400
+assert all(x["time"] in {b[0] for b in report["charts"]["M5"]["bars"]} for x in report["charts"]["M5"]["indicators"])
+assert build_views({"M30":rows[:20],"M5":base},{"M30":0,"M5":0}) is None
+json.dumps(report,allow_nan=False)
+print("Technical Views report, level order, aligned M5 and indicators passed.")
