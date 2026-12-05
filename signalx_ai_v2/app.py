@@ -13,7 +13,7 @@ ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
-AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0}
+AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[]}
 PAID_MODELS = []
 PAID_DISCOVERED = 0
 try:
@@ -25,7 +25,7 @@ FREE_EXHAUSTED = {"free_limit_reached", "promo_credits_now"}
 
 def paid_approved():
     return bool(STORE_OK and AI_SETTINGS["paid"] and PAID_KEY and PAID_KEY != EXPLABS
-                and AI_SETTINGS["paid_day"] == dt.datetime.now(dt.timezone.utc).date().isoformat()
+                and bool(AI_SETTINGS.get("paid_ids")) and AI_SETTINGS["paid_day"] == dt.datetime.now(dt.timezone.utc).date().isoformat()
                 and math.isfinite(PAID_LIMIT) and 0 < AI_SETTINGS["paid_budget"] <= PAID_LIMIT)
 
 async def paid_fallback(client, free_model, messages):
@@ -76,8 +76,8 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "deepseek-final-content-v6"
-MODEL_PANEL = 5
+ENGINE_VERSION = "dynamic-free-consensus-v7"
+MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
 MIN_RANK_SAMPLES = 30
@@ -144,6 +144,7 @@ class AIControl(BaseModel):
     discovery:StrictBool
     paid_budget:float=Field(default=0,ge=0)
     approve_today:StrictBool=False
+    paid_ids:list[str]=Field(default_factory=list,max_length=20)
 
 def check_owner_auth(auth):
     if len(TOKEN)<MIN_OWNER_TOKEN_LENGTH:return 401
@@ -356,10 +357,25 @@ def choose_models(state,strategies):
     attempts=state.setdefault("model_attempts",{})
     return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
 
+def model_identity(mid):
+    return mid.removesuffix(":free").split("/")[-1]
+
+def enabled_model_ids():
+    ids=unique_free() if AI_SETTINGS["free"] else []
+    found={model_identity(m):m for m in ids}
+    if paid_approved():
+        for m in AI_SETTINGS.get("paid_ids",[]):
+            if isinstance(m,str) and m and not m.endswith(":free"):
+                found.setdefault(model_identity(m),m)
+    return set(found)
+
 def selected_votes(state,key,votes):
-    valid=[v for v in votes if v.get("strategies",{}).get(key) in ("BUY","SELL","WAIT") and v.get("model")]
+    allowed=enabled_model_ids()
+    valid=[v for v in votes if v.get("strategies",{}).get(key) in ("BUY","SELL","WAIT") and v.get("model") and model_identity(v["model"]) in allowed]
     ranked=sorted(valid,key=lambda v:(-model_rank(state,v["model"],key)[0],-model_rank(state,v["model"],key)[1],v["model"]))
-    return ranked[:MODEL_PANEL]
+    unique={}
+    for v in ranked:unique.setdefault(model_identity(v["model"]),v)
+    return list(unique.values())
 
 def record_trials(state, strategies, votes, atr, now):
     # Prospective independent shadow outcomes. No real orders, no history fitting.
@@ -519,7 +535,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                     and all(isinstance(x["pricing"].get(k),(int,float)) for k in ("input_nano_usd_per_million_tokens","output_nano_usd_per_million_tokens"))]
                 PAID_DISCOVERED=time.time()
             already={v["model"].removesuffix(":free").split("/")[-1] for v in votes if v.get("strategies")}
-            choices=sorted(set(PAID_MODELS),key=lambda m:(attempted.get(m,{}).get("time",0),m))
+            choices=sorted(set(PAID_MODELS).intersection(AI_SETTINGS.get("paid_ids",[])),key=lambda m:(attempted.get(m,{}).get("time",0),m))
             paid_count=0
             for mid in choices:
                 if not paid_approved() or time.monotonic()+45>deadline or paid_count>=2:break
@@ -633,23 +649,22 @@ async def tick(symbol):
                     votes=await ai_votes(client,fs,candidate,symbol,strategies) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
                     approved=[]
+                    total=len(enabled_model_ids())
+                    required=max(MIN_AI_MODELS,math.ceil(total*0.8))
                     for key, setup in strategies.items():
                         side=setup["candidate"]
                         panel=selected_votes(STATE,key,votes)
                         replies=[v.get("strategies",{}).get(key) for v in panel]
                         count=sum(x==side for x in replies)
                         setup["ai_confirmations"]=count
-                        if side!="WAIT" and count>=4 and not any(x in ("BUY","SELL") and x!=side for x in replies):
+                        setup["ai_total"]=total
+                        setup["ai_required"]=required
+                        setup["ai_answered"]=len(replies)
+                        setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
+                        if total>=MIN_AI_MODELS and side!="WAIT" and count>=required and not any(x in ("BUY","SELL") and x!=side for x in replies):
                             setup["signal"]=side
                             approved.append(key)
-                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(x["model"]==v.get("model") for x in panel)} for v in votes]
-                        setup["all_votes"]={d:sum(v.get("strategies",{}).get(key)==d for v in votes) for d in ("BUY","SELL","WAIT")}
-                        # All valid current votes contribute a second veto layer;
-                        # the ranked panel must also meet the existing 4-vote gate.
-                        all_valid=sum(setup["all_votes"].values())
-                        if setup["signal"]!="WAIT" and (all_valid==0 or setup["all_votes"][side]*5<all_valid*4):
-                            setup["signal"]="WAIT"
-                            approved.remove(key)
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel)} for v in votes]
                     STATE["strategies"]=strategies
                     record_trials(STATE,strategies,votes,fs["M15"]["atr"],int(time.time()))
                     directions={strategies[k]["signal"] for k in approved}
@@ -719,12 +734,14 @@ async def state(symbol:str="XAU/USD"):
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
+        view["ai_total"]=len(enabled_model_ids())
+        view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL,"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/ai-settings")
 async def read_ai_settings():
@@ -736,7 +753,9 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
         today=dt.datetime.now(dt.timezone.utc).date().isoformat()
+        paid_ids=list(dict.fromkeys(m.strip() for m in body.paid_ids if isinstance(m,str) and m.strip()))
         if body.paid:
+            if not paid_ids or any(len(m)>200 or m.endswith(":free") for m in paid_ids):raise HTTPException(400,"Pullik model API ID larini qo‘lda tanlang")
             if not body.approve_today:raise HTTPException(400,"Bugungi pullik xarajatni tasdiqlang")
             if not PAID_KEY or PAID_KEY==EXPLABS:raise HTTPException(400,"Render’da alohida EXPLABS_PAID_API_KEY kerak")
             if not math.isfinite(body.paid_budget) or not math.isfinite(PAID_LIMIT) or not 0<body.paid_budget<=PAID_LIMIT:
@@ -746,12 +765,16 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
                     r=await client.get("https://api.experientiallabs.ai/api/v1/key",headers={"Authorization":"Bearer "+PAID_KEY})
                     r.raise_for_status()
                     info=r.json()["data"]
+                    catalog_response=await client.get("https://api.experientiallabs.ai/v1/models",headers={"Authorization":"Bearer "+PAID_KEY})
+                    catalog_response.raise_for_status()
+                    known={x["id"] for x in catalog_response.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str) and text_model(x)}
+                    if not set(paid_ids)<=known:raise ValueError("model unavailable")
                     cap=info.get("limit")
                     if info.get("limit_reset")!="daily" or not isinstance(cap,(int,float)) or not 0<cap<=body.paid_budget:
                         raise ValueError("cap")
             except Exception:
                 raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
-        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0}
+        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else []}
         await asyncio.to_thread(persist_settings,updated)
         AI_SETTINGS.update(updated)
         for symbol,state in STATES.items():
