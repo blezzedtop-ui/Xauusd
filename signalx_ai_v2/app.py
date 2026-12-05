@@ -109,6 +109,16 @@ def utcnow():
 def db_url():
     return DB.replace("postgresql+psycopg://", "postgresql://", 1)
 
+def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
+    # Display-only history. Never read this field in signal or order logic.
+    if not timestamp or not isinstance(votes,list):
+        return
+    valid=[v for v in votes if isinstance(v,dict) and v.get("side") in ("BUY","SELL","WAIT") and v.get("strategies")]
+    if not valid:
+        return
+    state["last_ai_snapshot"]={"updated":timestamp,"votes":[dict(v) for v in votes if isinstance(v,dict)],
+                               "answered":len(valid),"attempted":len(votes),"timeframes":dict(timeframes or {})}
+
 def init_store():
     global STORE_OK
     if not DB:
@@ -132,6 +142,10 @@ def init_store():
             if row:
                 STATES[symbol].update(row[0])
             state=STATES[symbol]
+            # Migrate only actual retained answers with a recorded analysis time.
+            # Never infer BUY/SELL from coverage counters or stale strategy votes.
+            if not state.get("last_ai_snapshot"):
+                remember_ai_snapshot(state,state.get("votes",[]),state.get("model_coverage",{}).get("updated"))
             if state.get("engine_version") != ENGINE_VERSION:
                 state["votes"]=[]
                 state["strategies"]={}
@@ -870,6 +884,7 @@ async def tick(symbol):
                     payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
                     votes=await ai_votes(client,fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
+                    remember_ai_snapshot(STATE,votes,utcnow().isoformat(),{k:configured[k] for k in due})
                     approved=[]
                     total=len(enabled_model_ids())
                     required=max(MIN_AI_MODELS,math.ceil(total*0.8))
@@ -1036,6 +1051,7 @@ async def state(symbol:str="XAU/USD"):
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
+        view["last_ai_snapshot"]=s.get("last_ai_snapshot")
         view["autotrade"]=autotrade_view()
         view["strategy_timeframes"]=configured_timeframes(s)
         view["timeframes"]=list(TIMEFRAMES)
