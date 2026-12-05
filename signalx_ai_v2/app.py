@@ -56,9 +56,10 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "dynamic-catalog-strategies-v2"
+ENGINE_VERSION = "all-free-models-v3"
 MODEL_PANEL = 5
-MAX_FREE_CALLS = 8
+MODEL_BATCH = 4
+MODEL_SCAN_SECONDS = 120
 MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
 SYMBOLS = ("XAU/USD", "BTC/USD")
@@ -283,23 +284,11 @@ def unique_free():
     return list(found.values())
 
 def choose_models(state,strategies):
+    # Oldest attempted first: every eligible model gets a turn even if a
+    # single market scan cannot finish the entire catalog before its deadline.
     available=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time()]
-    keys=[k for k,v in strategies.items() if v["candidate"]!="WAIT"] or list(STRATEGIES)
-    ranked={k:sorted(available,key=lambda m:(-model_rank(state,m,k)[0],-model_rank(state,m,k)[1],m)) for k in keys}
-    offset=int(state.get("model_rotation",0))
-    state["model_rotation"]=offset+1
-    pool=[]
-    def add(m):
-        if m not in pool:pool.append(m)
-    # Reserve exploration capacity for newly discovered or less-tested models.
-    exploration=sorted(available,key=lambda m:(sum(sum(state.get("model_stats",{}).get(m,{}).get(k,{}).get(x,0) for x in ("wins","losses")) for k in keys),m))
-    if exploration:
-        add(exploration[offset%len(exploration)])
-    for rank in range(len(available)):
-        for key in keys:
-            if rank<len(ranked[key]):add(ranked[key][rank])
-            if len(pool)>=MAX_FREE_CALLS:return pool
-    return pool
+    attempts=state.setdefault("model_attempts",{})
+    return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
 
 def selected_votes(state,key,votes):
     valid=[v for v in votes if v.get("strategies",{}).get(key) in ("BUY","SELL","WAIT") and v.get("model")]
@@ -380,15 +369,34 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 COOLDOWN[mid]=time.time()+300
                 return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Bepul limit tugadi","billing":"APPROVAL_REQUIRED","error_code":code}
             COOLDOWN[mid]=time.time()+900
-            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE"}
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE","http_status":r.status_code}
         except Exception:
             COOLDOWN[mid]=time.time()+900
             return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki mavjud emas","billing":"FREE"}
     pool=choose_models(state,strategies)
-    votes=await asyncio.gather(*(ask(m) for m in pool[:MODEL_PANEL+1]))
-    remaining=pool[MODEL_PANEL+1:]
-    if sum(bool(v.get("strategies")) for v in votes)<MODEL_PANEL and remaining:
-        votes+=await asyncio.gather(*(ask(m) for m in remaining))
+    votes=[]
+    attempted=state.setdefault("model_attempts",{})
+    deadline=time.monotonic()+MODEL_SCAN_SECONDS
+    stop_reason=""
+    for i in range(0,len(pool),MODEL_BATCH):
+        if time.monotonic()+30>deadline:
+            stop_reason="Vaqt chegarasi; qolgan modellar keyingi tahlilda"
+            break
+        batch=pool[i:i+MODEL_BATCH]
+        # Record before request; oldest-first scheduling survives restarts.
+        for mid in batch:
+            prior=attempted.get(mid,{})
+            attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
+        await asyncio.to_thread(persist,symbol)
+        results=await asyncio.gather(*(ask(m) for m in batch))
+        votes.extend(results)
+        for v in results:
+            rec=attempted[v["model"]]
+            rec.update(status="OK" if v.get("strategies") else v.get("billing") if v.get("billing")=="APPROVAL_REQUIRED" else "UNAVAILABLE",reason=v.get("reason",""),successes=rec.get("successes",0)+int(bool(v.get("strategies"))))
+        if any(v.get("billing")=="APPROVAL_REQUIRED" or v.get("http_status")==429 for v in results):
+            stop_reason="API limitiga yetildi; qolgan modellar navbatda"
+            break
+    state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
     # Prefer all available free alternatives. Paid use is a distinct, capped,
     # owner-approved operation only after explicit quota exhaustion.
     if sum(bool(v.get("strategies")) for v in votes)<4:
@@ -505,7 +513,14 @@ async def tick(symbol):
                         if side!="WAIT" and count>=4 and not any(x in ("BUY","SELL") and x!=side for x in replies):
                             setup["signal"]=side
                             approved.append(key)
-                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE")} for v in panel]
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(x["model"]==v.get("model") for x in panel)} for v in votes]
+                        setup["all_votes"]={d:sum(v.get("strategies",{}).get(key)==d for v in votes) for d in ("BUY","SELL","WAIT")}
+                        # All valid current votes contribute a second veto layer;
+                        # the ranked panel must also meet the existing 4-vote gate.
+                        all_valid=sum(setup["all_votes"].values())
+                        if setup["signal"]!="WAIT" and (all_valid==0 or setup["all_votes"][side]*5<all_valid*4):
+                            setup["signal"]="WAIT"
+                            approved.remove(key)
                     STATE["strategies"]=strategies
                     record_trials(STATE,strategies,votes,fs["M15"]["atr"],int(time.time()))
                     directions={strategies[k]["signal"] for k in approved}
@@ -574,12 +589,13 @@ async def state(symbol:str="XAU/USD"):
         view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
+        view["model_coverage"]=s.get("model_coverage",{})
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL,"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.post("/api/scan")
 async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
