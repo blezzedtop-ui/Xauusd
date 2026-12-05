@@ -54,13 +54,12 @@ DB = os.getenv("DATABASE_URL", "").strip()
 TOKEN = os.getenv("APP_TOKEN", "").strip()
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
-MODEL_GROUPS = {
-    "GPT-6 Luna": ["gpt-6-luna"],
-    "Claude Haiku 5.5": ["claude-haiku-5.5"],
-    "DeepSeek V4 Flash": ["deepseek-v4-flash"],
-    "DeepSeek V4.1 Flash 1017": ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"],
-    "Qwen3.8 27B": ["qwen3.8-27b", "qwen3.8-27b-instruct"],
-}
+CATALOG = {"models": [], "updated": None, "error": None}
+CATALOG_LOCK = asyncio.Lock()
+MODEL_PANEL = 5
+MAX_FREE_CALLS = 8
+MIN_RANK_SAMPLES = 30
+COOLDOWN = {}
 SYMBOLS = ("XAU/USD", "BTC/USD")
 IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
@@ -68,7 +67,7 @@ def new_state():
     return {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
          "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
          "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
-         "halted": False, "updated": None, "last_poll": 0}
+         "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0}
 STATES = {symbol: new_state() for symbol in SYMBOLS}
 STORE_OK = False
 
@@ -232,62 +231,176 @@ def strategy_set(tf, fs):
         "Repeated support/resistance tests + rejection",support=lo,resistance=hi,support_touches=lows_n,resistance_touches=highs_n)
     return out
 
+def text_model(row):
+    arch=row.get("architecture") if isinstance(row.get("architecture"),dict) else {}
+    output=arch.get("output_modalities") or row.get("output_modalities")
+    if isinstance(output,list) and output and "text" not in output:
+        return False
+    kind=str(row.get("type","")).lower()
+    return kind not in ("embedding","image","audio","video","rerank","speech","transcription")
+
+async def refresh_catalog(client):
+    async with CATALOG_LOCK:
+        if CATALOG["updated"] and time.time()-CATALOG["updated"]<900:
+            return
+        if not EXPLABS:return
+        try:
+            r=await client.get("https://api.experientiallabs.ai/v1/models",headers={"Authorization":"Bearer "+EXPLABS},timeout=15)
+            r.raise_for_status()
+            rows=r.json().get("data")
+            if not isinstance(rows,list):raise ValueError("invalid catalog")
+            found={}
+            for row in rows:
+                if not isinstance(row,dict):continue
+                mid=row.get("id")
+                if not isinstance(mid,str) or not mid or len(mid)>200:continue
+                found[mid]={"id":mid,"label":str(row.get("name") or mid)[:160],"free":mid.endswith(":free"),"text":text_model(row)}
+            CATALOG.update(models=sorted(found.values(),key=lambda x:x["id"]),updated=time.time(),error=None)
+        except Exception as exc:
+            CATALOG["error"]="Catalog unavailable: "+type(exc).__name__
+
+def model_rank(state, mid, key):
+    st=state.get("model_stats",{}).get(mid,{}).get(key,{})
+    w,l=st.get("wins",0),st.get("losses",0)
+    # Prior smooths small samples; untested models get exploration slots.
+    return ((w+5)/(w+l+10),min(w+l,1000))
+
+def unique_free():
+    # Do not count bare and vendor-prefixed aliases of the same slug as separate votes.
+    found={}
+    for row in CATALOG["models"]:
+        if row["free"] and row["text"]:
+            canonical=row["id"].removesuffix(":free").split("/")[-1]
+            if canonical not in found:found[canonical]=row["id"]
+    return list(found.values())
+
+def choose_models(state,strategies):
+    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time()]
+    keys=[k for k,v in strategies.items() if v["candidate"]!="WAIT"] or list(STRATEGIES)
+    ranked={k:sorted(available,key=lambda m:(-model_rank(state,m,k)[0],-model_rank(state,m,k)[1],m)) for k in keys}
+    offset=int(state.get("model_rotation",0))
+    state["model_rotation"]=offset+1
+    pool=[]
+    def add(m):
+        if m not in pool:pool.append(m)
+    # Reserve exploration capacity for newly discovered or less-tested models.
+    exploration=sorted(available,key=lambda m:(sum(sum(state.get("model_stats",{}).get(m,{}).get(k,{}).get(x,0) for x in ("wins","losses")) for k in keys),m))
+    if exploration:
+        add(exploration[offset%len(exploration)])
+    for rank in range(len(available)):
+        for key in keys:
+            if rank<len(ranked[key]):add(ranked[key][rank])
+            if len(pool)>=MAX_FREE_CALLS:return pool
+    return pool
+
+def selected_votes(state,key,votes):
+    valid=[v for v in votes if v.get("strategies",{}).get(key) in ("BUY","SELL","WAIT") and v.get("model")]
+    ranked=sorted(valid,key=lambda v:(-model_rank(state,v["model"],key)[0],-model_rank(state,v["model"],key)[1],v["model"]))
+    return ranked[:MODEL_PANEL]
+
+def record_trials(state, strategies, votes, atr, now):
+    # Prospective independent shadow outcomes. No real orders, no history fitting.
+    trials=state.setdefault("model_trials",[])
+    for key,setup in strategies.items():
+        if setup["candidate"]=="WAIT":continue
+        for side in ("BUY","SELL"):
+            mids=sorted({v["model"] for v in votes if v.get("model") and v.get("strategies",{}).get(key)==side})
+            if mids:
+                trials.append({"key":key,"side":side,"models":mids,"after":now,"atr":atr,"entry":None})
+    # At most 24h of unresolved trials; old unresolved trials are not scored.
+    state["model_trials"]=trials[-1200:]
+
+def advance_trials(state,bar,symbol):
+    t,o,h,l,c=bar
+    last=state.get("last_bar",0)
+    if last and t-last!=300:
+        state["model_trials"]=[]
+        return
+    retained=[]
+    for trial in state.get("model_trials",[]):
+        if t+300<=trial["after"]:
+            retained.append(trial);continue
+        if t+300-trial["after"]>86400:continue
+        if trial["entry"] is None:
+            if t+300-trial["after"]>900:continue
+            d=max(trial["atr"]*1.5,.50 if symbol=="XAU/USD" else c*.001)
+            trial.update(entry=c,entry_time=t+300,sl=c-d if trial["side"]=="BUY" else c+d,tp=c+d*1.5 if trial["side"]=="BUY" else c-d*1.5)
+            retained.append(trial);continue
+        if t+300<=trial["entry_time"]:
+            retained.append(trial);continue
+        buy=trial["side"]=="BUY"
+        stop=l<=trial["sl"] if buy else h>=trial["sl"]
+        target=h>=trial["tp"] if buy else l<=trial["tp"]
+        if not (stop or target):
+            retained.append(trial);continue
+        price=(min(o,trial["sl"]) if buy else max(o,trial["sl"])) if stop else trial["tp"]
+        cost=.30 if symbol=="XAU/USD" else (trial["entry"]+price)*.001
+        pnl=(price-trial["entry"])*(1 if buy else -1)-cost
+        for mid in trial["models"]:
+            stats=state.setdefault("model_stats",{}).setdefault(mid,{}).setdefault(trial["key"],{"wins":0,"losses":0})
+            stats["wins" if pnl>0 else "losses"]+=1
+    state["model_trials"]=retained
+
 async def ai_votes(client, fs, candidate, symbol, strategies):
+    await refresh_catalog(client)
+    state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    resp=await client.get(base+"/models",headers=headers)
-    resp.raise_for_status()
-    allowed={x["id"] for x in resp.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str)}
-    # The documented OpenRouter-compatible catalog may advertise additional
-    # account-entitled free aliases; never try a bare paid-capable slug.
-    try:
-        alt=await client.get("https://api.experientiallabs.ai/api/v1/models",headers=headers,timeout=10)
-        if alt.status_code==200:
-            allowed.update(x["id"] for x in alt.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str))
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        pass
-    vendors={"GPT-6 Luna":"openai","Claude Haiku 5.5":"anthropic","DeepSeek V4 Flash":"deepseek","DeepSeek V4.1 Flash 1017":"deepseek","Qwen3.8 27B":"qwen"}
     payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate,"strategies":strategies})
-    system=("You are an independent reviewer of a paper-trading signal. Use only supplied closed-candle data. "
-            "No current news or prices are supplied; do not invent them. Return one JSON object only: "
-            '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation","strategies":{"ict":"BUY|SELL|WAIT","technical":"BUY|SELL|WAIT","classic":"BUY|SELL|WAIT","trendline":"BUY|SELL|WAIT","fibonacci":"BUY|SELL|WAIT","snr":"BUY|SELL|WAIT"}}. '
-            "Choose WAIT when unclear. This is a vote, not a probability or order.")
-    async def ask(label, variants):
-        model=next((route for m in variants for route in (m+":free",vendors[label]+"/"+m+":free") if route in allowed),None)
-        if not model:
-            return {"label":label,"model":None,"side":"UNAVAILABLE","reason":"Ushbu tarif uchun bepul API yo‘nalishi topilmadi"}
+    system=("Review paper-trading setups using only supplied closed candles. No invented news or prices. "
+        "Return JSON only with side, short Uzbek reason, and strategies object containing exactly ict, technical, classic, trendline, fibonacci, snr. "
+        "Each side is BUY, SELL or WAIT. Choose WAIT when unclear; this is not a probability or order.")
+    messages=[{"role":"system","content":system},{"role":"user","content":payload}]
+    def parse(r,mid,billing):
+        answer=r.json()["choices"][0]["message"]["content"].strip()
+        if answer.startswith("```"):
+            answer=answer.split("\n",1)[1].rsplit("```",1)[0].strip()
+        obj=json.loads(answer)
+        sides=obj.get("strategies")
+        if not isinstance(sides,dict) or any(sides.get(k) not in ("BUY","SELL","WAIT") for k in STRATEGIES):
+            raise ValueError("incomplete strategy votes")
+        return {"label":mid,"model":mid,"side":obj.get("side") if obj.get("side") in ("BUY","SELL","WAIT") else "WAIT","reason":str(obj.get("reason",""))[:240],"billing":billing,"strategies":{k:sides[k] for k in STRATEGIES}}
+    async def ask(mid):
         try:
-            messages=[{"role":"system","content":system},{"role":"user","content":payload}]
-            billing="FREE"
-            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":messages,"max_tokens":650},timeout=35)
-            if r.status_code!=200:
-                try:
-                    error=r.json().get("error",{})
-                    code=error.get("code","") if isinstance(error,dict) else ""
-                except ValueError:
-                    code=""
-                if code in FREE_EXHAUSTED:
-                    fallback, why=await paid_fallback(client,model,messages)
-                    if fallback is None:
-                        return {"label":label,"model":model,"side":"UNAVAILABLE","reason":why,"billing":"APPROVAL_REQUIRED","error_code":code}
-                    r=fallback
-                    billing="PAID_AUTHORIZED"
-                else:
-                    return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE"}
-            answer=r.json()["choices"][0]["message"]["content"].strip()
-            if answer.startswith("\x60\x60\x60"):
-                answer=answer.split("\n",1)[1].rsplit("\x60\x60\x60",1)[0].strip()
-            obj=json.loads(answer)
-            side=obj.get("side")
-            if side not in ("BUY","SELL","WAIT"):
-                raise ValueError("invalid vote")
-            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240],"billing":billing,"strategies":{k:v for k,v in (obj.get("strategies") if isinstance(obj.get("strategies"),dict) else {}).items() if k in STRATEGIES and v in ("BUY","SELL","WAIT")}}
+            r=await client.post(base+"/chat/completions",headers=headers,json={"model":mid,"messages":messages,"max_tokens":650},timeout=25)
+            if r.status_code==200:return parse(r,mid,"FREE")
+            try:
+                error=r.json().get("error",{})
+                code=error.get("code","") if isinstance(error,dict) else ""
+            except ValueError:code=""
+            if code in FREE_EXHAUSTED:
+                COOLDOWN[mid]=time.time()+300
+                return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Bepul limit tugadi","billing":"APPROVAL_REQUIRED","error_code":code}
+            COOLDOWN[mid]=time.time()+900
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE"}
         except Exception:
-            return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki vaqtincha mavjud emas"}
-    return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
+            COOLDOWN[mid]=time.time()+900
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki mavjud emas","billing":"FREE"}
+    pool=choose_models(state,strategies)
+    votes=await asyncio.gather(*(ask(m) for m in pool[:MODEL_PANEL]))
+    remaining=pool[MODEL_PANEL:]
+    if sum(bool(v.get("strategies")) for v in votes)<MODEL_PANEL and remaining:
+        votes+=await asyncio.gather(*(ask(m) for m in remaining))
+    # Prefer all available free alternatives. Paid use is a distinct, capped,
+    # owner-approved operation only after explicit quota exhaustion.
+    if sum(bool(v.get("strategies")) for v in votes)<4:
+        for v in list(votes):
+            if v.get("billing")!="APPROVAL_REQUIRED":continue
+            if not paid_approved():break
+            bare=v["model"].removesuffix(":free")
+            if not any(x["id"]==bare and x["text"] for x in CATALOG["models"]):continue
+            response,why=await paid_fallback(client,v["model"],messages)
+            if response is None:
+                v["reason"]=why
+                continue
+            try:votes.append(parse(response,bare,"PAID_AUTHORIZED"))
+            except Exception:continue
+            if sum(bool(x.get("strategies")) for x in votes)>=4:break
+    return votes
 
 def advance(bar, symbol):
     STATE = STATES[symbol]
+    advance_trials(STATE,bar,symbol)
     t,o,h,l,c=bar
     day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
     if STATE["day"]!=day:
@@ -364,14 +477,16 @@ async def tick(symbol):
                     approved=[]
                     for key, setup in strategies.items():
                         side=setup["candidate"]
-                        replies=[v.get("strategies",{}).get(key) for v in votes]
+                        panel=selected_votes(STATE,key,votes)
+                        replies=[v.get("strategies",{}).get(key) for v in panel]
                         count=sum(x==side for x in replies)
                         setup["ai_confirmations"]=count
                         if side!="WAIT" and count>=4 and not any(x in ("BUY","SELL") and x!=side for x in replies):
                             setup["signal"]=side
                             approved.append(key)
-                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE")} for v in votes]
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE")} for v in panel]
                     STATE["strategies"]=strategies
+                    record_trials(STATE,strategies,votes,fs["M15"]["atr"],int(time.time()))
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
@@ -392,6 +507,9 @@ async def tick(symbol):
 
 async def worker():
     while True:
+        if EXPLABS:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await refresh_catalog(client)
         if AUTO:
             for symbol in SYMBOLS:
                 await tick(symbol)
@@ -429,7 +547,13 @@ async def state(symbol:str="XAU/USD"):
         s = STATES[symbol]
         view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
         view["strategies"]=s.get("strategies",{})
+        view["model_stats"]=s.get("model_stats",{})
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
+
+@app.get("/api/models")
+async def model_catalog(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    return JSONResponse({"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL},headers={"Cache-Control":"no-store"})
 
 @app.post("/api/scan")
 async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
