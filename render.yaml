@@ -1,0 +1,25 @@
+# Temporary demo deployment; configure secrets in Render, never in Git.
+services:
+  - type: web
+    name: signalx-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_LOGIN
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: MT5_BRIDGE_TOKEN
+        generateValue: true
+      - key: MT5_AUTO_TRADING
+        value: "false"
+      - key: TELEGRAM_BOT_ENABLED
+        value: "false"
+      - key: ALLOW_DEMO
+        value: "false"
