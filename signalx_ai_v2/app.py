@@ -44,7 +44,7 @@ async def paid_fallback(client, free_model, messages):
                 return None, "Pullik ruxsat muddati tugagan"
             paid_model = free_model.removesuffix(":free")
             response = await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers=headers,
-                        json={"model":paid_model,"messages":messages,"max_tokens":300},timeout=35)
+                        json={"model":paid_model,"messages":messages,"max_tokens":650},timeout=35)
             if response.status_code != 200:
                 return None, "Pullik API xatosi: " + str(response.status_code)
             return response, None
@@ -162,7 +162,77 @@ def features(rows):
             "choch_proxy":bos!="WAIT" and bos!=previous,"fvg":fvg,"ob_proxy":ob,
             "support":lo,"resistance":hi,"recent_ohlc":rows[-8:]}
 
-async def ai_votes(client, fs, candidate, symbol):
+STRATEGIES = {
+    "ict": "ICT Trade", "technical": "Technical Trade",
+    "classic": "Classic Trade", "trendline": "Trendline Trade",
+    "fibonacci": "Fibonacci Trade", "snr": "SNR Trade"
+}
+
+def strategy_set(tf, fs):
+    """Closed-candle research rules, not empirically ranked strategies."""
+    bars = tf["M15"]
+    c = bars[-1]
+    close, atr = c[4], fs["M15"]["atr"]
+    prev = bars[-21:-1]
+    hi, lo = max(b[2] for b in prev), min(b[3] for b in prev)
+    trend = fs["H1"]["trend"] if fs["H1"]["trend"] == fs["H4"]["trend"] else "WAIT"
+    out = {}
+    def put(key, side, reason, **levels):
+        out[key] = {"name":STRATEGIES[key],"candidate":side,"signal":"WAIT",
+                    "reason":reason,"levels":levels,"ai_confirmations":0}
+    # ICT-inspired liquidity sweep followed by displacement and imbalance.
+    sweep_hi = max(b[2] for b in bars[-23:-3])
+    sweep_lo = min(b[3] for b in bars[-23:-3])
+    a,b = bars[-3],bars[-2]
+    buy = b[3]<sweep_lo and b[4]>sweep_lo and close>b[2] and c[3]>a[2] and close-c[1]>.5*atr
+    sell = b[2]>sweep_hi and b[4]<sweep_hi and close<b[3] and c[2]<a[3] and c[1]-close>.5*atr
+    put("ict","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
+        "Liquidity sweep + displacement + FVG + H1/H4",liquidity_high=sweep_hi,liquidity_low=sweep_lo)
+    # Technical: EMA pullback and RSI momentum.
+    closes=[b[4] for b in bars]; ds=[closes[i]-closes[i-1] for i in range(len(closes)-14,len(closes))]
+    gains=sum(max(d,0) for d in ds); losses=sum(max(-d,0) for d in ds)
+    rsi=100*gains/(gains+losses) if gains+losses else 50
+    fast,slow=ema(closes[-80:],8),ema(closes[-80:],21)
+    buy=fast>slow and c[3]<=fast and close>fast and 50<rsi<72
+    sell=fast<slow and c[2]>=fast and close<fast and 28<rsi<50
+    put("technical","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
+        "EMA 8/21 pullback + RSI 14 + higher-timeframe trend",ema8=fast,ema21=slow,rsi=round(rsi,2))
+    # Classic: breakout followed by retest of prior range.
+    h0=max(b[2] for b in bars[-23:-3]); l0=min(b[3] for b in bars[-23:-3])
+    buy=bars[-2][4]>h0 and c[3]<=h0+.15*atr and close>h0 and close>c[1]
+    sell=bars[-2][4]<l0 and c[2]>=l0-.15*atr and close<l0 and close<c[1]
+    put("classic","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
+        "Range breakout + retest + candle confirmation",resistance=h0,support=l0)
+    # Trendline: two confirmed swing pivots, no future bars.
+    def pivots(which):
+        return [(i,bars[i][which]) for i in range(max(2,len(bars)-70),len(bars)-3)
+            if (all(bars[i][which]<bars[j][which] for j in (i-2,i-1,i+1,i+2)) if which==3
+                else all(bars[i][which]>bars[j][which] for j in (i-2,i-1,i+1,i+2)))]
+    lows,highs=pivots(3),pivots(2)
+    def projected(ps):
+        if len(ps)<2:return None
+        (i,a),(j,b)=ps[-2:];return b+(b-a)/(j-i)*(len(bars)-1-j)
+    support,resistance=projected(lows),projected(highs)
+    buy=support is not None and lows[-1][1]>lows[-2][1] and abs(c[3]-support)<=.3*atr and close>support and close>c[1]
+    sell=resistance is not None and highs[-1][1]<highs[-2][1] and abs(c[2]-resistance)<=.3*atr and close<resistance and close<c[1]
+    put("trendline","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
+        "Confirmed swing trendline + rejection",support=support,resistance=resistance)
+    # Fibonacci: chronological impulse then 50–61.8% retracement.
+    sample=bars[-41:-1]; imin=min(range(len(sample)),key=lambda i:sample[i][3]); imax=max(range(len(sample)),key=lambda i:sample[i][2])
+    top,bot=sample[imax][2],sample[imin][3]; span=top-bot
+    z1,z2=(top-.618*span,top-.5*span) if trend=="BUY" else (bot+.5*span,bot+.618*span)
+    buy=trend=="BUY" and imin<imax and span>2*atr and z1<=c[3]<=z2 and close>c[1] and close>=z1
+    sell=trend=="SELL" and imax<imin and span>2*atr and z1<=c[2]<=z2 and close<c[1] and close<=z2
+    put("fibonacci","BUY" if buy else "SELL" if sell else "WAIT","50–61.8% impulse retracement + rejection",zone_low=z1,zone_high=z2,swing_high=top,swing_low=bot)
+    # SNR: horizontal support/resistance rejection with repeated touches.
+    lows_n=sum(abs(b[3]-lo)<.3*atr for b in prev); highs_n=sum(abs(b[2]-hi)<.3*atr for b in prev)
+    buy=lows_n>=2 and abs(c[3]-lo)<.35*atr and close>lo and close>c[1] and close-c[3]>.5*atr
+    sell=highs_n>=2 and abs(c[2]-hi)<.35*atr and close<hi and close<c[1] and c[2]-close>.5*atr
+    put("snr","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
+        "Repeated support/resistance tests + rejection",support=lo,resistance=hi,support_touches=lows_n,resistance_touches=highs_n)
+    return out
+
+async def ai_votes(client, fs, candidate, symbol, strategies):
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
     resp=await client.get(base+"/models",headers=headers)
@@ -177,10 +247,10 @@ async def ai_votes(client, fs, candidate, symbol):
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         pass
     vendors={"GPT-6 Luna":"openai","Claude Haiku 5.5":"anthropic","DeepSeek V4 Flash":"deepseek","DeepSeek V4.1 Flash 1017":"deepseek","Qwen3.8 27B":"qwen"}
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate})
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate,"strategies":strategies})
     system=("You are an independent reviewer of a paper-trading signal. Use only supplied closed-candle data. "
             "No current news or prices are supplied; do not invent them. Return one JSON object only: "
-            '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation"}. '
+            '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation","strategies":{"ict":"BUY|SELL|WAIT","technical":"BUY|SELL|WAIT","classic":"BUY|SELL|WAIT","trendline":"BUY|SELL|WAIT","fibonacci":"BUY|SELL|WAIT","snr":"BUY|SELL|WAIT"}}. '
             "Choose WAIT when unclear. This is a vote, not a probability or order.")
     async def ask(label, variants):
         model=next((route for m in variants for route in (m+":free",vendors[label]+"/"+m+":free") if route in allowed),None)
@@ -189,7 +259,7 @@ async def ai_votes(client, fs, candidate, symbol):
         try:
             messages=[{"role":"system","content":system},{"role":"user","content":payload}]
             billing="FREE"
-            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":messages,"max_tokens":300},timeout=35)
+            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":messages,"max_tokens":650},timeout=35)
             if r.status_code!=200:
                 try:
                     error=r.json().get("error",{})
@@ -211,7 +281,7 @@ async def ai_votes(client, fs, candidate, symbol):
             side=obj.get("side")
             if side not in ("BUY","SELL","WAIT"):
                 raise ValueError("invalid vote")
-            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240],"billing":billing}
+            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240],"billing":billing,"strategies":{k:v for k,v in (obj.get("strategies") if isinstance(obj.get("strategies"),dict) else {}).items() if k in STRATEGIES and v in ("BUY","SELL","WAIT")}}
         except Exception:
             return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki vaqtincha mavjud emas"}
     return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
@@ -233,7 +303,7 @@ def advance(bar, symbol):
             cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
             pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2))
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]))
             STATE["position"]=None
     pending=STATE["pending"]
     if pending and t+300>pending["after"]:
@@ -245,7 +315,7 @@ def advance(bar, symbol):
             cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
             qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
             buy=pending["side"]=="BUY"
-            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300}
+            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[])}
             STATE["day_trades"]+=1
             entry(STATE,"OPEN",**STATE["position"])
     STATE["last_bar"]=t
@@ -288,15 +358,27 @@ async def tick(symbol):
                         candidate="WAIT"
                     # Record the scan before making billable/limited external requests.
                     await asyncio.to_thread(persist,symbol)
-                    votes=await ai_votes(client,fs,candidate,symbol)
+                    strategies=strategy_set(tf,fs)
+                    votes=await ai_votes(client,fs,candidate,symbol,strategies)
                     STATE["votes"]=votes
-                    agreed=sum(v["side"]==candidate for v in votes)
-                    signal=candidate if candidate!="WAIT" and agreed>=4 and not any(v["side"] in ("BUY","SELL") and v["side"]!=candidate for v in votes) else "WAIT"
+                    approved=[]
+                    for key, setup in strategies.items():
+                        side=setup["candidate"]
+                        replies=[v.get("strategies",{}).get(key) for v in votes]
+                        count=sum(x==side for x in replies)
+                        setup["ai_confirmations"]=count
+                        if side!="WAIT" and count>=4 and not any(x in ("BUY","SELL") and x!=side for x in replies):
+                            setup["signal"]=side
+                            approved.append(key)
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE")} for v in votes]
+                    STATE["strategies"]=strategies
+                    directions={strategies[k]["signal"] for k in approved}
+                    signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    STATE["note"]=f"{agreed}/5 votes for rule candidate {candidate}; not a win probability"
-                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"])
+                    STATE["note"]="AI tasdig‘i: "+(", ".join(STRATEGIES[k] for k in approved) if approved else "yetarli emas") + (" | Qarama-qarshi signal bloklandi" if len(directions)>1 else "")
+                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved)
                     if AUTO and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
-                        STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time())}
+                        STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time()),"strategies":approved}
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
         except Exception as exc:
@@ -346,6 +428,7 @@ async def state(symbol:str="XAU/USD"):
     async with LOCK:
         s = STATES[symbol]
         view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
+        view["strategies"]=s.get("strategies",{})
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 @app.post("/api/scan")
