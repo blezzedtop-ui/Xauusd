@@ -56,7 +56,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "all-free-models-v3"
+ENGINE_VERSION = "free-api-adapters-v4"
 MODEL_PANEL = 5
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -344,23 +344,61 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
     payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate,"strategies":strategies})
-    system=("Review paper-trading setups using only supplied closed candles. No invented news or prices. "
-        "Return JSON only with side, short Uzbek reason, and strategies object containing exactly ict, technical, classic, trendline, fibonacci, snr. "
-        "Each side is BUY, SELL or WAIT. Choose WAIT when unclear; this is not a probability or order.")
+    system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
+        "Output ONLY a JSON object, without markdown. Keep reasoning short. "
+        'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
+        "Evaluate each strategy independently. Allowed choices: BUY, SELL, WAIT. Choose WAIT if unclear. Never invent missing data.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
+    def decision_model(mid):
+        slug=mid.removesuffix(":free").split("/")[-1]
+        return slug in ("gpt-6-luna-decisions","gemini-decision-1")
     def parse(r,mid,billing):
-        answer=r.json()["choices"][0]["message"]["content"].strip()
-        if answer.startswith("```"):
-            answer=answer.split("\n",1)[1].rsplit("```",1)[0].strip()
-        obj=json.loads(answer)
-        sides=obj.get("strategies")
-        if not isinstance(sides,dict) or any(sides.get(k) not in ("BUY","SELL","WAIT") for k in STRATEGIES):
-            raise ValueError("incomplete strategy votes")
-        return {"label":mid,"model":mid,"side":obj.get("side") if obj.get("side") in ("BUY","SELL","WAIT") else "WAIT","reason":str(obj.get("reason",""))[:240],"billing":billing,"strategies":{k:sides[k] for k in STRATEGIES}}
+        body=r.json()
+        if decision_model(mid):
+            answers=body.get("answers",[])
+            sides={x.get("name"):x.get("choice") for x in answers if isinstance(x,dict) and x.get("type")=="choice"}
+            reason="Decisions API orqali oltita strategiya alohida baholandi."
+            overall=sides.get("overall","WAIT")
+        else:
+            message=body["choices"][0]["message"]
+            answer=message.get("content")
+            if isinstance(answer,list):
+                answer="".join(x.get("text","") for x in answer if isinstance(x,dict) and isinstance(x.get("text"),str))
+            if not isinstance(answer,str) or not answer.strip():raise ValueError("empty final content")
+            # Decode the JSON object even when a model adds a markdown fence or preface.
+            # Never derive a vote from hidden reasoning or incomplete text.
+            obj=None
+            decoder=json.JSONDecoder()
+            for pos,ch in enumerate(answer):
+                if ch!="{":continue
+                try:
+                    test,_=decoder.raw_decode(answer[pos:])
+                    if isinstance(test,dict) and isinstance(test.get("strategies"),dict):
+                        obj=test
+                        break
+                except (ValueError,TypeError):continue
+            if obj is None:raise ValueError("missing strategy JSON")
+            sides=obj["strategies"]
+            reason=str(obj.get("reason",""))[:240]
+            overall=obj.get("side","WAIT")
+        def normalize(x):
+            return x.strip().upper() if isinstance(x,str) else ""
+        valid={k:normalize(sides.get(k)) for k in STRATEGIES if normalize(sides.get(k)) in ("BUY","SELL","WAIT")}
+        if not valid:raise ValueError("no valid strategy votes")
+        # Missing answers are never imputed as BUY, SELL or WAIT.
+        return {"label":mid,"model":mid,"side":normalize(overall) if normalize(overall) in ("BUY","SELL","WAIT") else "WAIT","reason":reason,"billing":billing,"strategies":valid}
     async def ask(mid):
         try:
-            r=await client.post(base+"/chat/completions",headers=headers,json={"model":mid,"messages":messages,"max_tokens":650},timeout=25)
-            if r.status_code==200:return parse(r,mid,"FREE")
+            if decision_model(mid):
+                questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only the supplied data. Choose WAIT if the setup is unclear or invalid. This is a paper-trading review, not an order.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
+                r=await client.post(base+"/decisions",headers=headers,json={"model":mid,"input":payload,"questions":questions},timeout=25)
+            else:
+                r=await client.post(base+"/chat/completions",headers=headers,json={"model":mid,"messages":messages,"max_tokens":1500},timeout=25)
+            if r.status_code==200:
+                try:return parse(r,mid,"FREE")
+                except (ValueError,TypeError,KeyError,IndexError,AttributeError) as exc:
+                    COOLDOWN[mid]=time.time()+300
+                    return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi: "+str(exc)[:100] if isinstance(exc,ValueError) and str(exc) in ("empty final content","missing strategy JSON","no valid strategy votes") else "AI javob formati mos emas","billing":"FREE"}
             try:
                 error=r.json().get("error",{})
                 code=error.get("code","") if isinstance(error,dict) else ""
@@ -368,11 +406,12 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             if code in FREE_EXHAUSTED:
                 COOLDOWN[mid]=time.time()+300
                 return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Bepul limit tugadi","billing":"APPROVAL_REQUIRED","error_code":code}
-            COOLDOWN[mid]=time.time()+900
-            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE","http_status":r.status_code}
-        except Exception:
-            COOLDOWN[mid]=time.time()+900
-            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki mavjud emas","billing":"FREE"}
+            COOLDOWN[mid]=time.time()+300
+            safe_code=code if isinstance(code,str) and len(code)<80 and all(c.isalnum() or c in "_-" for c in code) else ""
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code)+(" ("+safe_code+")" if safe_code else ""),"billing":"FREE","http_status":r.status_code}
+        except (httpx.HTTPError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+            COOLDOWN[mid]=time.time()+300
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI ulanishi yoki javob formati xatosi","billing":"FREE"}
     pool=choose_models(state,strategies)
     votes=[]
     attempted=state.setdefault("model_attempts",{})
@@ -403,6 +442,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         for v in list(votes):
             if v.get("billing")!="APPROVAL_REQUIRED":continue
             if not paid_approved():break
+            if decision_model(v["model"]):continue
             bare=v["model"].removesuffix(":free")
             if not any(x["id"]==bare and x["text"] for x in CATALOG["models"]):continue
             response,why=await paid_fallback(client,v["model"],messages)
