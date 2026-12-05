@@ -5,11 +5,12 @@ import json
 import math
 import random
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 tree=ast.parse(Path("app.py").read_text())
-names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal"}
+names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
-ns={"math":math,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
+ns={"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
     "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
@@ -65,3 +66,20 @@ assert len(feed["strategy_signal_history"]["technical"]["M15"])==1
 assert "ict" not in feed["strategy_signal_history"]
 json.dumps(feed,allow_nan=False)
 print("Chart OHLC, EMA parity and deduplicated signal history smoke checks passed.")
+
+# Gold session filtering: standard NY hours, including summer DST.
+def ts(value):return int(dt.datetime.fromisoformat(value).timestamp())
+check=ns["gold_session_open"]
+assert check(ts("2026-12-04T21:55:00+00:00"))
+assert not check(ts("2026-12-04T22:00:00+00:00"))
+assert not check(ts("2026-12-05T23:10:00+00:00"))
+assert not check(ts("2026-12-06T22:55:00+00:00"))
+assert check(ts("2026-12-06T23:00:00+00:00"))
+assert not check(ts("2026-07-10T21:00:00+00:00"))
+assert check(ts("2026-07-12T22:00:00+00:00"))
+assert not check(ts("2026-12-07T22:30:00+00:00"))
+assert check(ts("2026-12-07T23:00:00+00:00"))
+weekend=ts("2026-12-05T23:10:00+00:00")
+assert not ns["valid_market_bar"]("XAU/USD",weekend,weekend+300)
+assert ns["valid_market_bar"]("BTC/USD",weekend,weekend+300)
+print("Gold session and weekend filtering checks passed.")
