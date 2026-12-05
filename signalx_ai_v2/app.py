@@ -2,6 +2,7 @@
 import asyncio, datetime as dt, json, math, os, secrets, time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
 import httpx
@@ -76,7 +77,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "dynamic-free-consensus-v7"
+ENGINE_VERSION = "strategy-timeframes-v8"
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -85,11 +86,13 @@ COOLDOWN = {}
 SYMBOLS = ("XAU/USD", "BTC/USD")
 IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
+TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
+TF_CACHE = {}
 def new_state():
     return {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
          "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
          "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
-         "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0}
+         "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0,"strategy_timeframes":{},"strategy_scans":{}}
 STATES = {symbol: new_state() for symbol in SYMBOLS}
 STORE_OK = False
 
@@ -209,6 +212,76 @@ def aggregate(rows, sec):
         out.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
     return out
 
+def configured_timeframes(state):
+    return {k:state.get("strategy_timeframes",{}).get(k,"M15") if state.get("strategy_timeframes",{}).get(k,"M15") in TIMEFRAMES else "M15" for k in STRATEGIES}
+
+def trend_context(frame):
+    seconds=TIMEFRAMES[frame][1]
+    if seconds<3600:return ("H1","H4")
+    if seconds<14400:return ("H4","D1")
+    if seconds<86400:return ("D1","W1")
+    if frame=="D1":return ("W1","MN1")
+    if frame=="W1":return ("W1","MN1")
+    return ("MN1","MN1")
+
+async def native_bars(client,symbol,frame):
+    interval,seconds=TIMEFRAMES[frame]
+    now=time.time()
+    # Cache by interval. Market worker still polls at most every five minutes.
+    bucket=int(now)//max(300,min(seconds,3600 if seconds>=86400 else seconds))
+    key=(symbol,frame)
+    old=TF_CACHE.get(key)
+    if old and old[0]==bucket:return old[1:]
+    resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":180,"timezone":"UTC","apikey":MARKET},timeout=15)
+    data=resp.json()
+    if resp.status_code!=200 or not isinstance(data.get("values"),list):
+        raise ValueError("Selected timeframe feed unavailable")
+    meta=data.get("meta") or {}
+    zone=dt.timezone.utc
+    if seconds>=86400:
+        try:zone=ZoneInfo(meta.get("exchange_timezone") or "UTC")
+        except Exception:zone=dt.timezone.utc
+    by_time={}
+    for x in data["values"]:
+        try:
+            stamp=dt.datetime.fromisoformat(x["datetime"].replace("Z","+00:00"))
+            if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=zone)
+            if seconds>=86400:
+                date=stamp.date()
+                if frame=="W1":date-=dt.timedelta(days=date.weekday())
+                if frame=="MN1":date=date.replace(day=1)
+                stamp=dt.datetime.combine(date,dt.time.min,tzinfo=zone)
+                if frame=="MN1":
+                    end=stamp.replace(year=stamp.year+(stamp.month==12),month=stamp.month%12+1)
+                else:end=stamp+dt.timedelta(days=7 if frame=="W1" else 1)
+                end_ts=int(end.timestamp())
+            else:end_ts=int(stamp.timestamp())+seconds
+            t=int(stamp.timestamp())
+            o,h,l,c=[float(x[k]) for k in ("open","high","low","close")]
+            if end_ts<=now and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
+                by_time[t]=([t,o,h,l,c],end_ts)
+        except (ValueError,KeyError,TypeError,OverflowError):continue
+    ordered=[by_time[t] for t in sorted(by_time)]
+    if len(ordered)<24:raise ValueError("Not enough closed timeframe candles")
+    rows=[x[0] for x in ordered];close_ts=ordered[-1][1]
+    TF_CACHE[key]=(bucket,rows,close_ts)
+    return rows,close_ts
+
+async def timeframe_data(client,symbol,base,frames):
+    tf={"M5":base}
+    ends={"M5":base[-1][0]+300}
+    for frame in sorted(frames|{"M15","H1","H4"},key=lambda k:TIMEFRAMES[k][1]):
+        if frame=="M5":continue
+        seconds=TIMEFRAMES[frame][1]
+        # Reuse the existing M5 feed whenever it has enough complete bars.
+        agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
+        if len(agg)>=24:
+            tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
+        else:
+            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
+            except (ValueError,httpx.HTTPError,KeyError,TypeError):continue
+    return tf,ends
+
 def ema(values, n):
     v=values[0]
     for x in values[1:]:
@@ -243,14 +316,15 @@ STRATEGIES = {
     "fibonacci": "Fibonacci Trade", "snr": "SNR Trade"
 }
 
-def strategy_set(tf, fs):
+def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4")):
     """Closed-candle research rules, not empirically ranked strategies."""
-    bars = tf["M15"]
+    bars = tf[entry_tf]
     c = bars[-1]
-    close, atr = c[4], fs["M15"]["atr"]
+    close, atr = c[4], fs[entry_tf]["atr"]
     prev = bars[-21:-1]
     hi, lo = max(b[2] for b in prev), min(b[3] for b in prev)
-    trend = fs["H1"]["trend"] if fs["H1"]["trend"] == fs["H4"]["trend"] else "WAIT"
+    trend_a,trend_b=(fs[k]["trend"] for k in trend_frames)
+    trend = trend_a if trend_a==trend_b else "WAIT"
     out = {}
     def put(key, side, reason, **levels):
         out[key] = {"name":STRATEGIES[key],"candidate":side,"signal":"WAIT",
@@ -262,7 +336,7 @@ def strategy_set(tf, fs):
     buy = b[3]<sweep_lo and b[4]>sweep_lo and close>b[2] and c[3]>a[2] and close-c[1]>.5*atr
     sell = b[2]>sweep_hi and b[4]<sweep_hi and close<b[3] and c[2]<a[3] and c[1]-close>.5*atr
     put("ict","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "Liquidity sweep + displacement + FVG + H1/H4",liquidity_high=sweep_hi,liquidity_low=sweep_lo)
+        "Liquidity sweep + displacement + FVG + higher-timeframe trend",liquidity_high=sweep_hi,liquidity_low=sweep_lo)
     # Technical: EMA pullback and RSI momentum.
     closes=[b[4] for b in bars]; ds=[closes[i]-closes[i-1] for i in range(len(closes)-14,len(closes))]
     gains=sum(max(d,0) for d in ds); losses=sum(max(-d,0) for d in ds)
@@ -385,7 +459,7 @@ def record_trials(state, strategies, votes, atr, now):
         for side in ("BUY","SELL"):
             mids=sorted({v["model"] for v in votes if v.get("model") and v.get("strategies",{}).get(key)==side})
             if mids:
-                trials.append({"key":key,"side":side,"models":mids,"after":now,"atr":atr,"entry":None})
+                trials.append({"key":key,"side":side,"models":mids,"after":now,"atr":setup.get("atr",atr),"entry":None,"timeframe":setup.get("timeframe","M15")})
     # At most 24h of unresolved trials; old unresolved trials are not scored.
     state["model_trials"]=trials[-1200:]
 
@@ -577,7 +651,7 @@ def advance(bar, symbol):
             cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
             pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]))
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}))
             STATE["position"]=None
     pending=STATE["pending"]
     if pending and t+300>pending["after"]:
@@ -589,7 +663,7 @@ def advance(bar, symbol):
             cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
             qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
             buy=pending["side"]=="BUY"
-            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[])}
+            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[]),"timeframes":pending.get("timeframes",{})}
             STATE["day_trades"]+=1
             entry(STATE,"OPEN",**STATE["position"])
     STATE["last_bar"]=t
@@ -621,66 +695,75 @@ async def tick(symbol):
                 if STATE["halted"]:
                     await asyncio.to_thread(persist,symbol)
                     return
-                tf={"M5":rows,"M15":aggregate(rows,900),"H1":aggregate(rows,3600),"H4":aggregate(rows,14400)}
-                fs={k:features(v) for k,v in tf.items()}
+                configured=configured_timeframes(STATE)
+                frames=set(configured.values())
+                for frame in list(frames):frames.update(trend_context(frame))
+                tf,ends=await timeframe_data(client,symbol,rows,frames)
+                fs={k:features(v) for k,v in tf.items() if len(v)>=24}
                 STATE["features"]=fs
-                scan=tf["M15"][-1][0]
-                fresh=0 <= time.time()-(scan+900)<900
+                previous=STATE.get("strategies",{})
+                strategies={}
+                due={}
+                scans=STATE.setdefault("strategy_scans",{})
+                now=time.time()
                 changed=STATE.get("engine_version")!=ENGINE_VERSION
-                new_scan=scan!=STATE["last_scan"]
-                if not fresh:
-                    STATE["strategies"]=strategy_set(tf,fs)
-                    STATE["votes"]=[]
-                    STATE["signal"]="WAIT"
-                    STATE["note"]="Yangi yopilgan M15 sham kutilmoqda; savdo signali yo‘q"
-                if (new_scan or changed) and fresh:
-                    STATE["last_scan"]=scan
-                    STATE["engine_version"]=ENGINE_VERSION
-                    STATE["strategies"]=strategy_set(tf,fs)
-                    STATE["votes"]=[]
-                    STATE["signal"]="WAIT"
-                    STATE["note"]="AI modellari tekshirilmoqda"
-                    candidate=fs["M15"]["trend"]
-                    if candidate=="WAIT" or any(fs[k]["trend"]!=candidate for k in ("H1","H4","M5")) or not (fs["M15"]["bos"]==candidate or fs["M15"]["fvg"] and fs["M15"]["fvg"]["side"]==candidate):
-                        candidate="WAIT"
-                    # Record the scan before making billable/limited external requests.
+                for key,frame in configured.items():
+                    context=trend_context(frame)
+                    empty={"name":STRATEGIES[key],"candidate":"WAIT","signal":"WAIT","reason":"Timeframe ma’lumoti kutilmoqda","levels":{},"ai_confirmations":0,"timeframe":frame,"trend_frames":list(context)}
+                    if frame not in fs or any(k not in fs for k in context):
+                        strategies[key]=empty;continue
+                    setup=strategy_set(tf,fs,frame,context)[key]
+                    close_ts=ends[frame]
+                    setup.update(timeframe=frame,trend_frames=list(context),candle_close=close_ts,atr=fs[frame]["atr"])
+                    # M1 is sampled on the shared five-minute worker; longer frames
+                    # have a conservative freshness window. No unclosed candles.
+                    age=now-close_ts
+                    fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
+                    old=previous.get(key,{})
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame
+                    if fresh and (is_new or changed):
+                        due[key]=setup
+                        scans[key]={"frame":frame,"close":close_ts}
+                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts:
+                        setup=old
+                    else:
+                        setup["signal"]="WAIT";setup["reason"]="Yangi yopilgan "+frame+" sham kutilmoqda"
+                    strategies[key]=setup
+                STATE["strategies"]=strategies
+                STATE["engine_version"]=ENGINE_VERSION
+                STATE["signal"]="WAIT"
+                if due:
+                    STATE["note"]="Tanlangan timeframe bo‘yicha AI tahlili"
                     await asyncio.to_thread(persist,symbol)
-                    strategies=STATE["strategies"]
-                    votes=await ai_votes(client,fs,candidate,symbol,strategies) if AI_SETTINGS["free"] or paid_approved() else []
+                    # Include only the newly due setups in the actionable vote set.
+                    payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
+                    votes=await ai_votes(client,fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
                     approved=[]
                     total=len(enabled_model_ids())
                     required=max(MIN_AI_MODELS,math.ceil(total*0.8))
-                    for key, setup in strategies.items():
+                    for key,setup in due.items():
                         side=setup["candidate"]
                         panel=selected_votes(STATE,key,votes)
                         replies=[v.get("strategies",{}).get(key) for v in panel]
                         count=sum(x==side for x in replies)
-                        setup["ai_confirmations"]=count
-                        setup["ai_total"]=total
-                        setup["ai_required"]=required
-                        setup["ai_answered"]=len(replies)
+                        setup.update(ai_confirmations=count,ai_total=total,ai_required=required,ai_answered=len(replies))
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
                         if total>=MIN_AI_MODELS and side!="WAIT" and count>=required and not any(x in ("BUY","SELL") and x!=side for x in replies):
-                            setup["signal"]=side
-                            approved.append(key)
+                            setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel)} for v in votes]
-                    STATE["strategies"]=strategies
-                    record_trials(STATE,strategies,votes,fs["M15"]["atr"],int(time.time()))
+                    record_trials(STATE,due,votes,0,int(time.time()))
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    if approved:
-                        STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k] for k in approved)+(" | Qarama-qarshi signal bloklandi" if len(directions)>1 else "")
-                    elif total<MIN_AI_MODELS:
-                        STATE["note"]="AI modellari yetarli emas; kamida 2 ta yoqilgan model kerak"
-                    elif all(v["candidate"]=="WAIT" for v in strategies.values()):
-                        STATE["note"]="WAIT: texnik kirish shartlari bajarilmagan; AI mosligi savdo signali emas"
-                    else:
-                        STATE["note"]=f"AI tasdig‘i yetarli emas: {total} ta yoqilgan modeldan {required} ta mos ovoz talab qilinadi"
-                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved)
-                    if AUTO and new_scan and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
-                        STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time()),"strategies":approved}
+                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: tanlangan timeframe shartlari yoki AI tasdig‘i yetarli emas"
+                    if len(directions)>1:STATE["note"]+=" | Qarama-qarshi signal bloklandi"
+                    chosen_frames={k:configured[k] for k in approved}
+                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved,timeframes=chosen_frames)
+                    if AUTO and not changed and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
+                        STATE["pending"]={"side":signal,"atr":max(strategies[k]["atr"] for k in approved),"after":int(time.time()),"strategies":approved,"timeframes":chosen_frames}
+                elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
+                    STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
         except Exception as exc:
@@ -741,9 +824,35 @@ async def state(symbol:str="XAU/USD"):
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
+        view["strategy_timeframes"]=configured_timeframes(s)
+        view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
         view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
+
+class TimeframeControl(BaseModel):
+    symbol:str
+    strategy:str
+    timeframe:str
+
+@app.post("/api/strategy-timeframe")
+async def change_timeframe(body:TimeframeControl,authorization:str|None=Header(default=None)):
+    await guard(authorization)
+    if body.symbol not in STATES or body.strategy not in STRATEGIES or body.timeframe not in TIMEFRAMES:
+        raise HTTPException(400,"Instrument, strategiya yoki timeframe noto‘g‘ri")
+    async with LOCK:
+        state=STATES[body.symbol]
+        if configured_timeframes(state)[body.strategy]!=body.timeframe:
+            state.setdefault("strategy_timeframes",{})[body.strategy]=body.timeframe
+            state.setdefault("strategy_scans",{}).pop(body.strategy,None)
+            state.get("strategies",{}).pop(body.strategy,None)
+            if state.get("pending") and body.strategy in state["pending"].get("strategies",[]):
+                state["pending"]=None
+            state["signal"]="WAIT"
+            state["last_poll"]=0
+            state["note"]=STRATEGIES[body.strategy]+" "+body.timeframe+": yangi tahlil kutilmoqda"
+            await asyncio.to_thread(persist,body.symbol)
+        return {"ok":True,"strategy_timeframes":configured_timeframes(state)}
 
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
