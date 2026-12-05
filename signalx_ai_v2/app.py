@@ -1,0 +1,279 @@
+"""SignalX AI v2 - isolated, paper-only research terminal."""
+import asyncio, datetime as dt, json, math, os, secrets, time
+from contextlib import asynccontextmanager
+from pathlib import Path
+import httpx
+import psycopg
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+
+ROOT = Path(__file__).parent
+EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
+MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+DB = os.getenv("DATABASE_URL", "").strip()
+TOKEN = os.getenv("APP_TOKEN", "").strip()
+AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
+READY = bool(EXPLABS and MARKET and DB and len(TOKEN) >= 24)
+MODEL_GROUPS = {
+    "GPT-6 Luna": ["gpt-6-luna"],
+    "Claude Haiku 5.5": ["claude-haiku-5.5"],
+    "DeepSeek V4 Flash": ["deepseek-v4-flash"],
+    "DeepSeek V4.1 Flash 1017": ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"],
+    "Qwen3.8 27B": ["qwen3.8-27b", "qwen3.8-27b-instruct"],
+}
+LOCK = asyncio.Lock()
+STATE = {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
+         "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
+         "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
+         "halted": False, "updated": None, "last_poll": 0}
+STORE_OK = False
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+def db_url():
+    return DB.replace("postgresql+psycopg://", "postgresql://", 1)
+
+def init_store():
+    global STORE_OK
+    if not DB:
+        return
+    with psycopg.connect(db_url(), connect_timeout=8) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
+        row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=1").fetchone()
+        if row:
+            STATE.update(row[0])
+        STORE_OK = True
+
+def persist():
+    with psycopg.connect(db_url(), connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (1,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                     (json.dumps(STATE, allow_nan=False),))
+
+def guard(auth):
+    if len(TOKEN) < 24 or not secrets.compare_digest(auth or "", "Bearer " + TOKEN):
+        raise HTTPException(401, "Configure APP_TOKEN and authenticate")
+
+def entry(kind, **fields):
+    STATE["journal"] = ([{"time": utcnow().isoformat(), "kind": kind, **fields}] + STATE["journal"])[:150]
+
+async def candles(client):
+    r = await client.get("https://api.twelvedata.com/time_series", params={
+        "symbol": "XAU/USD", "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
+    d = r.json()
+    if r.status_code != 200 or not isinstance(d.get("values"), list):
+        raise ValueError("Market feed unavailable")
+    now = time.time()
+    rows = {}
+    for x in d["values"]:
+        stamp = dt.datetime.fromisoformat(x["datetime"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        t = int(stamp.timestamp())
+        o, h, l, c = [float(x[k]) for k in ("open", "high", "low", "close")]
+        if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now:
+            rows[t] = [t,o,h,l,c]
+    out = [rows[t] for t in sorted(rows)]
+    if len(out) < 100 or now - (out[-1][0]+300) > 600:
+        raise ValueError("No fresh closed market candle")
+    return out
+
+def aggregate(rows, sec):
+    groups = {}
+    for b in rows:
+        groups.setdefault(b[0]//sec*sec, []).append(b)
+    out = []
+    for t, g in sorted(groups.items()):
+        if len(g) != sec//300 or g[0][0] != t or g[-1][0] != t+sec-300:
+            continue
+        out.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
+    return out
+
+def ema(values, n):
+    v=values[0]
+    for x in values[1:]:
+        v += (x-v)*2/(n+1)
+    return v
+
+def features(rows):
+    if len(rows)<24:
+        raise ValueError("Not enough complete candles")
+    closes=[x[4] for x in rows]
+    e8,e21=ema(closes[-80:],8),ema(closes[-80:],21)
+    prev=rows[-11:-1]
+    hi,lo=max(x[2] for x in prev),min(x[3] for x in prev)
+    bos="BUY" if closes[-1]>hi else "SELL" if closes[-1]<lo else "WAIT"
+    previous="BUY" if ema(closes[:-1],8)>ema(closes[:-1],21) else "SELL"
+    trend="BUY" if e8>e21 else "SELL" if e8<e21 else "WAIT"
+    atr=sum(max(rows[i][2]-rows[i][3],abs(rows[i][2]-rows[i-1][4]),abs(rows[i][3]-rows[i-1][4])) for i in range(len(rows)-14,len(rows)))/14
+    a,b,c=rows[-3:]
+    fvg={"side":"BUY","zone":[a[2],c[3]]} if c[3]>a[2] else {"side":"SELL","zone":[c[2],a[3]]} if c[2]<a[3] else None
+    ob=None
+    if bos!="WAIT":
+        for x in reversed(prev):
+            if (bos=="BUY" and x[4]<x[1]) or (bos=="SELL" and x[4]>x[1]):
+                ob={"side":bos,"zone":[x[3],x[2]]}; break
+    return {"trend":trend,"close":closes[-1],"atr":round(atr,4),"bos":bos,
+            "choch_proxy":bos!="WAIT" and bos!=previous,"fvg":fvg,"ob_proxy":ob,
+            "support":lo,"resistance":hi,"recent_ohlc":rows[-8:]}
+
+async def ai_votes(client, fs, candidate):
+    headers={"Authorization":"Bearer "+EXPLABS}
+    base="https://api.experientiallabs.ai/v1"
+    resp=await client.get(base+"/models",headers=headers)
+    resp.raise_for_status()
+    allowed={x.get("id") for x in resp.json().get("data",[]) if isinstance(x,dict)}
+    payload=json.dumps({"symbol":"XAU/USD","closed_candle_features":fs,"rule_candidate":candidate})
+    system=("You are an independent reviewer of a paper-trading signal. Use only supplied closed-candle data. "
+            "No current news or prices are supplied; do not invent them. Return one JSON object only: "
+            '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation"}. '
+            "Choose WAIT when unclear. This is a vote, not a probability or order.")
+    async def ask(label, variants):
+        model=next((m+":free" for m in variants if m+":free" in allowed),None)
+        if not model:
+            return {"label":label,"model":None,"side":"UNAVAILABLE","reason":"Free route not listed for this key"}
+        try:
+            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":[{"role":"system","content":system},{"role":"user","content":payload}]},timeout=35)
+            if r.status_code!=200:
+                return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API status "+str(r.status_code)}
+            answer=r.json()["choices"][0]["message"]["content"].strip()
+            if answer.startswith("\x60\x60\x60"):
+                answer=answer.split("\n",1)[1].rsplit("\x60\x60\x60",1)[0].strip()
+            obj=json.loads(answer)
+            side=obj.get("side")
+            if side not in ("BUY","SELL","WAIT"):
+                raise ValueError("invalid vote")
+            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240]}
+        except Exception:
+            return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"Invalid or unavailable response"}
+    return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
+
+def advance(bar):
+    t,o,h,l,c=bar
+    day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
+    if STATE["day"]!=day:
+        STATE.update(day=day,day_start=STATE["balance"],day_trades=0)
+    p=STATE["position"]
+    if p and t+300>p["entry_time"]:
+        buy=p["side"]=="BUY"
+        hit_sl=l<=p["sl"] if buy else h>=p["sl"]
+        hit_tp=h>=p["tp"] if buy else l<=p["tp"]
+        if hit_sl or hit_tp:
+            # Stop wins an ambiguous bar; adverse opening gaps are included.
+            price=(min(o,p["sl"]) if buy else max(o,p["sl"])) if hit_sl else p["tp"]
+            pnl=((price-p["entry"])*(1 if buy else -1)-0.30)*p["units"]
+            STATE["balance"]=round(STATE["balance"]+pnl,2)
+            entry("SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2))
+            STATE["position"]=None
+    pending=STATE["pending"]
+    if pending and t+300>pending["after"]:
+        STATE["pending"]=None
+        if time.time()-(t+300)>600 or t+300-pending["after"]>900:
+            entry("CANCEL",reason="Entry expired")
+        elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and AUTO:
+            d=max(pending["atr"]*1.5,0.50)
+            qty=min(STATE["balance"]*.005/(d+.30),STATE["balance"]/c)
+            buy=pending["side"]=="BUY"
+            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300}
+            STATE["day_trades"]+=1
+            entry("OPEN",**STATE["position"])
+    STATE["last_bar"]=t
+
+async def tick():
+    global STORE_OK
+    async with LOCK:
+        if not READY or not STORE_OK or STATE["halted"]:
+            return
+        bucket=int(time.time())//300
+        if STATE["last_poll"]==bucket:
+            return
+        STATE["last_poll"]=bucket
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                rows=await candles(client)
+                last=STATE["last_bar"]
+                new=[b for b in rows if b[0]>last] if last else [rows[-1]]
+                for b in new:
+                    if last and b[0]-last!=300 and (STATE["position"] or STATE["pending"]):
+                        STATE["halted"]=True
+                        STATE["note"]="Market candle gap: paper execution halted for review"
+                        entry("HALT",reason=STATE["note"])
+                        break
+                    advance(b)
+                    last=b[0]
+                STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                if STATE["halted"]:
+                    await asyncio.to_thread(persist)
+                    return
+                tf={"M5":rows,"M15":aggregate(rows,900),"H1":aggregate(rows,3600),"H4":aggregate(rows,14400)}
+                fs={k:features(v) for k,v in tf.items()}
+                STATE["features"]=fs
+                scan=tf["M15"][-1][0]
+                if scan!=STATE["last_scan"] and time.time()-(scan+900)<900:
+                    STATE["last_scan"]=scan
+                    candidate=fs["M15"]["trend"]
+                    if candidate=="WAIT" or any(fs[k]["trend"]!=candidate for k in ("H1","H4","M5")) or not (fs["M15"]["bos"]==candidate or fs["M15"]["fvg"] and fs["M15"]["fvg"]["side"]==candidate):
+                        candidate="WAIT"
+                    # Record the scan before making billable/limited external requests.
+                    await asyncio.to_thread(persist)
+                    votes=await ai_votes(client,fs,candidate)
+                    STATE["votes"]=votes
+                    agreed=sum(v["side"]==candidate for v in votes)
+                    signal=candidate if candidate!="WAIT" and agreed>=4 and not any(v["side"] in ("BUY","SELL") and v["side"]!=candidate for v in votes) else "WAIT"
+                    STATE["signal"]=signal
+                    STATE["note"]=f"{agreed}/5 votes for rule candidate {candidate}; not a win probability"
+                    entry("SIGNAL",side=signal,reason=STATE["note"])
+                    if AUTO and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
+                        STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time())}
+                STATE["updated"]=utcnow().isoformat()
+            await asyncio.to_thread(persist)
+        except Exception as exc:
+            STATE["signal"]="WAIT"
+            STATE["note"]="Analysis paused: "+type(exc).__name__+" (check market/API/DB settings)"
+            STATE["pending"]=None
+            try:
+                await asyncio.to_thread(persist)
+            except Exception:
+                STORE_OK=False
+
+async def worker():
+    while True:
+        if AUTO:
+            await tick()
+        await asyncio.sleep(30)
+
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        await asyncio.to_thread(init_store)
+    except Exception:
+        STATE["note"]="Database unavailable"
+    task=asyncio.create_task(worker())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+
+app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+@app.get("/")
+def home():
+    return FileResponse(ROOT/"index.html")
+
+@app.get("/api/health")
+def health():
+    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":bool(AUTO and READY and STORE_OK and not STATE["halted"])}
+
+@app.get("/api/state")
+async def state(authorization:str|None=Header(default=None)):
+    guard(authorization)
+    async with LOCK:
+        return JSONResponse(STATE)
+
+@app.post("/api/scan")
+async def scan(authorization:str|None=Header(default=None)):
+    guard(authorization)
+    if not READY or not STORE_OK:
+        raise HTTPException(503,"Configure market, AI, and database credentials")
+    await tick()
+    return {"ok":True}
