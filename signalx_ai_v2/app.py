@@ -80,7 +80,7 @@ SESSION_SECONDS=7*86400
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "smart-budget-v9"
+ENGINE_VERSION = "strategy-v3-closed-bars-v1"
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -275,8 +275,11 @@ def aggregate(rows, sec):
         out.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
     return out
 
+STRATEGY_DEFAULTS={"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}
+
 def configured_timeframes(state):
-    return {k:state.get("strategy_timeframes",{}).get(k,"M15") if state.get("strategy_timeframes",{}).get(k,"M15") in TIMEFRAMES else "M15" for k in STRATEGIES}
+    saved=state.get("strategy_timeframes",{})
+    return {k:saved.get(k,STRATEGY_DEFAULTS[k]) if saved.get(k,STRATEGY_DEFAULTS[k]) in TIMEFRAMES else STRATEGY_DEFAULTS[k] for k in STRATEGIES}
 
 def trend_context(frame):
     seconds=TIMEFRAMES[frame][1]
@@ -295,7 +298,7 @@ async def native_bars(client,symbol,frame):
     key=(symbol,frame)
     old=TF_CACHE.get(key)
     if old and old[0]==bucket:return old[1:]
-    resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":180,"timezone":"UTC","apikey":MARKET},timeout=15)
+    resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":400,"timezone":"UTC","apikey":MARKET},timeout=15)
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
         raise ValueError("Selected timeframe feed unavailable")
@@ -330,6 +333,9 @@ async def native_bars(client,symbol,frame):
     TF_CACHE[key]=(bucket,rows,close_ts)
     return rows,close_ts
 
+def configured_technical_frame(symbol):
+    return configured_timeframes(STATES[symbol])["technical"]
+
 async def timeframe_data(client,symbol,base,frames):
     tf={"M5":base}
     ends={"M5":base[-1][0]+300}
@@ -338,7 +344,7 @@ async def timeframe_data(client,symbol,base,frames):
         seconds=TIMEFRAMES[frame][1]
         # Reuse the existing M5 feed whenever it has enough complete bars.
         agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
-        if len(agg)>=24:
+        if len(agg)>= (220 if frame==configured_technical_frame(symbol) else 24):
             tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
         else:
             try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
@@ -379,69 +385,191 @@ STRATEGIES = {
     "fibonacci": "Fibonacci Trade", "snr": "SNR Trade"
 }
 
+def confirmed_pivots(bars, field, lookback=100):
+    """Only pivots with two already closed bars on either side."""
+    return [(i,bars[i][field]) for i in range(max(2,len(bars)-lookback),len(bars)-2)
+            if all((bars[i][field]<bars[j][field] if field==3 else bars[i][field]>bars[j][field])
+                   for j in (i-2,i-1,i+1,i+2))]
+
+def momentum_indicators(bars):
+    # Wilder RSI and ADX; EMA200 needs at least 200 observed closes.
+    closes=[b[4] for b in bars]
+    period=14
+    changes=[b-a for a,b in zip(closes,closes[1:])]
+    gains=[max(v,0) for v in changes]; losses=[max(-v,0) for v in changes]
+    up=sum(gains[:period])/period; down=sum(losses[:period])/period
+    for g,l in zip(gains[period:],losses[period:]):
+        up=(up*(period-1)+g)/period;down=(down*(period-1)+l)/period
+    rsi=100*up/(up+down) if up+down else 50
+    tr=[];plus=[];minus=[]
+    for a,b in zip(bars,bars[1:]):
+        tr.append(max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])))
+        u,d=b[2]-a[2],a[3]-b[3]
+        plus.append(u if u>max(0,d) else 0);minus.append(d if d>max(0,u) else 0)
+    adx=None
+    if len(tr)>=2*period-1:
+        t,p,m=sum(tr[:period]),sum(plus[:period]),sum(minus[:period]);dx=[]
+        for i in range(period-1,len(tr)):
+            if i>=period:
+                t=t-t/period+tr[i];p=p-p/period+plus[i];m=m-m/period+minus[i]
+            dx.append(100*abs(p-m)/(p+m) if t>0 and p+m>0 else 0)
+        adx=sum(dx[:period])/period
+        for d in dx[period:]:adx=(adx*(period-1)+d)/period
+    return ema(closes,20),ema(closes,50) if len(closes)>=50 else None,ema(closes,200) if len(closes)>=200 else None,rsi,adx
+
 def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4")):
-    """Closed-candle research rules, not empirically ranked strategies."""
-    bars = tf[entry_tf]
-    c = bars[-1]
-    close, atr = c[4], fs[entry_tf]["atr"]
-    prev = bars[-21:-1]
-    hi, lo = max(b[2] for b in prev), min(b[3] for b in prev)
+    """Version 3: deterministic closed-candle hypotheses, not backtested rankings."""
+    bars=tf[entry_tf]; c=bars[-1]; close=c[4]; atr=max(fs[entry_tf]["atr"],1e-9)
     trend_a,trend_b=(fs[k]["trend"] for k in trend_frames)
-    trend = trend_a if trend_a==trend_b else "WAIT"
-    out = {}
-    def put(key, side, reason, **levels):
-        out[key] = {"name":STRATEGIES[key],"candidate":side,"signal":"WAIT",
-                    "reason":reason,"levels":levels,"ai_confirmations":0}
-    # ICT-inspired liquidity sweep followed by displacement and imbalance.
-    sweep_hi = max(b[2] for b in bars[-23:-3])
-    sweep_lo = min(b[3] for b in bars[-23:-3])
-    a,b = bars[-3],bars[-2]
-    buy = b[3]<sweep_lo and b[4]>sweep_lo and close>b[2] and c[3]>a[2] and close-c[1]>.5*atr
-    sell = b[2]>sweep_hi and b[4]<sweep_hi and close<b[3] and c[2]<a[3] and c[1]-close>.5*atr
-    put("ict","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "Liquidity sweep + displacement + FVG + higher-timeframe trend",liquidity_high=sweep_hi,liquidity_low=sweep_lo)
-    # Technical: EMA pullback and RSI momentum.
-    closes=[b[4] for b in bars]; ds=[closes[i]-closes[i-1] for i in range(len(closes)-14,len(closes))]
-    gains=sum(max(d,0) for d in ds); losses=sum(max(-d,0) for d in ds)
-    rsi=100*gains/(gains+losses) if gains+losses else 50
-    fast,slow=ema(closes[-80:],8),ema(closes[-80:],21)
-    buy=fast>slow and c[3]<=fast and close>fast and 50<rsi<72
-    sell=fast<slow and c[2]>=fast and close<fast and 28<rsi<50
-    put("technical","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "EMA 8/21 pullback + RSI 14 + higher-timeframe trend",ema8=fast,ema21=slow,rsi=round(rsi,2))
-    # Classic: breakout followed by retest of prior range.
-    h0=max(b[2] for b in bars[-23:-3]); l0=min(b[3] for b in bars[-23:-3])
-    buy=bars[-2][4]>h0 and c[3]<=h0+.15*atr and close>h0 and close>c[1]
-    sell=bars[-2][4]<l0 and c[2]>=l0-.15*atr and close<l0 and close<c[1]
-    put("classic","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "Range breakout + retest + candle confirmation",resistance=h0,support=l0)
-    # Trendline: two confirmed swing pivots, no future bars.
-    def pivots(which):
-        return [(i,bars[i][which]) for i in range(max(2,len(bars)-70),len(bars)-3)
-            if (all(bars[i][which]<bars[j][which] for j in (i-2,i-1,i+1,i+2)) if which==3
-                else all(bars[i][which]>bars[j][which] for j in (i-2,i-1,i+1,i+2)))]
-    lows,highs=pivots(3),pivots(2)
-    def projected(ps):
-        if len(ps)<2:return None
-        (i,a),(j,b)=ps[-2:];return b+(b-a)/(j-i)*(len(bars)-1-j)
-    support,resistance=projected(lows),projected(highs)
-    buy=support is not None and lows[-1][1]>lows[-2][1] and abs(c[3]-support)<=.3*atr and close>support and close>c[1]
-    sell=resistance is not None and highs[-1][1]<highs[-2][1] and abs(c[2]-resistance)<=.3*atr and close<resistance and close<c[1]
-    put("trendline","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "Confirmed swing trendline + rejection",support=support,resistance=resistance)
-    # Fibonacci: chronological impulse then 50–61.8% retracement.
-    sample=bars[-41:-1]; imin=min(range(len(sample)),key=lambda i:sample[i][3]); imax=max(range(len(sample)),key=lambda i:sample[i][2])
-    top,bot=sample[imax][2],sample[imin][3]; span=top-bot
-    z1,z2=(top-.618*span,top-.5*span) if trend=="BUY" else (bot+.5*span,bot+.618*span)
-    buy=trend=="BUY" and imin<imax and span>2*atr and z1<=c[3]<=z2 and close>c[1] and close>=z1
-    sell=trend=="SELL" and imax<imin and span>2*atr and z1<=c[2]<=z2 and close<c[1] and close<=z2
-    put("fibonacci","BUY" if buy else "SELL" if sell else "WAIT","50–61.8% impulse retracement + rejection",zone_low=z1,zone_high=z2,swing_high=top,swing_low=bot)
-    # SNR: horizontal support/resistance rejection with repeated touches.
-    lows_n=sum(abs(b[3]-lo)<.3*atr for b in prev); highs_n=sum(abs(b[2]-hi)<.3*atr for b in prev)
-    buy=lows_n>=2 and abs(c[3]-lo)<.35*atr and close>lo and close>c[1] and close-c[3]>.5*atr
-    sell=highs_n>=2 and abs(c[2]-hi)<.35*atr and close<hi and close<c[1] and c[2]-close>.5*atr
-    put("snr","BUY" if buy and trend=="BUY" else "SELL" if sell and trend=="SELL" else "WAIT",
-        "Repeated support/resistance tests + rejection",support=lo,resistance=hi,support_touches=lows_n,resistance_touches=highs_n)
+    trend=trend_a if trend_a==trend_b else "WAIT"
+    out={}; prior=bars[:-1]
+    def put(key, side, reason, stop=None, **levels):
+        # Indicative price plan, separate from the existing virtual execution.
+        if side in ("BUY","SELL") and stop is not None:
+            direction=1 if side=="BUY" else -1
+            risk=(close-stop)*direction
+            if risk<=0 or risk>4*atr or risk<.15*atr:
+                side="WAIT";reason+=" | SL masofasi mos emas"
+            else:
+                levels.update(entry=close,sl=stop,tp1=close+direction*risk*1.5,tp2=close+direction*risk*2,rr_tp1=1.5,rr_tp2=2.0)
+        out[key]={"name":STRATEGIES[key],"candidate":side,"signal":"WAIT","reason":reason,"levels":levels,"ai_confirmations":0}
+    def rejection(side,bar):
+        o,h,l,p=bar[1:];body=abs(p-o);span=h-l
+        return span>0 and (p>o and p-l>=.55*span and min(o,p)-l>=.35*body if side=="BUY" else p<o and h-p>=.55*span and h-max(o,p)>=.35*body)
+    def touches(low,high,bar):
+        return low is not None and high is not None and bar[3]<=high and bar[2]>=low
+    def gap_at(i,side):
+        if i<2:return None
+        a,b=bars[i-2],bars[i]
+        if side=="BUY" and b[3]-a[2]>=.08*atr:return (a[2],b[3])
+        if side=="SELL" and a[3]-b[2]>=.08*atr:return (b[2],a[3])
+        return None
+    def order_block(i,side):
+        # Last opposite candle preceding a directional displacement.
+        for j in range(i-1,max(-1,i-7),-1):
+            x=bars[j]
+            if (side=="BUY" and x[4]<x[1]) or (side=="SELL" and x[4]>x[1]):return (x[3],x[2])
+        return None
+    # ICT: sweep, later structure break with displacement, FVG/OB retest.
+    ict=None
+    for j in range(len(bars)-3,max(20,len(bars)-19),-1):
+        x=bars[j];before=bars[j-20:j]
+        lo=min(b[3] for b in before);hi=max(b[2] for b in before)
+        side="BUY" if x[3]<lo and x[4]>lo else "SELL" if x[2]>hi and x[4]<hi else None
+        if side!=trend:continue
+        mss=max(b[2] for b in bars[max(0,j-6):j+1]) if side=="BUY" else min(b[3] for b in bars[max(0,j-6):j+1])
+        for i in range(j+1,min(j+7,len(bars)-1)):
+            b=bars[i];direction=1 if side=="BUY" else -1
+            if (b[4]-mss)*direction<=0 or (b[4]-b[1])*direction<.65*atr:continue
+            fvg=gap_at(i,side) or (gap_at(i+1,side) if i+1<len(bars)-1 else None)
+            ob=order_block(i,side)
+            if not fvg or not ob:continue
+            if any((q[3]<x[3] if side=="BUY" else q[2]>x[2]) for q in bars[i+1:-1]):continue
+            ict=(side,x,mss,fvg,ob);break
+        if ict:break
+    if ict:
+        side,x,mss,fvg,ob=ict
+        valid=(touches(*fvg,c) or touches(*ob,c)) and rejection(side,c) and (close>x[3] if side=="BUY" else close<x[2])
+        put("ict",side if valid else "WAIT","Sweep + MSS + displacement + FVG/OB retest" if valid else "MSS va zona topildi; retest/rejection kutilmoqda",x[3]-.15*atr if side=="BUY" else x[2]+.15*atr,
+            sweep_price=x[3] if side=="BUY" else x[2],sweep_time=x[0],mss=mss,fvg_low=fvg[0],fvg_high=fvg[1],ob_low=ob[0],ob_high=ob[1])
+    else:put("ict","WAIT","Trendga mos sweep + MSS + FVG/OB hali tasdiqlanmadi")
+    # Technical: true EMA20/50/200, Wilder RSI and ADX, closed pullback.
+    e20,e50,e200,rsi,adx=momentum_indicators(bars)
+    side="WAIT"
+    if e50 is not None and e200 is not None and adx is not None and adx>=25:
+        if trend=="BUY" and close>e200 and e20>e50>e200 and c[3]<=e20 and close>e20 and 50<rsi<72 and rejection("BUY",c):side="BUY"
+        if trend=="SELL" and close<e200 and e20<e50<e200 and c[2]>=e20 and close<e20 and 28<rsi<50 and rejection("SELL",c):side="SELL"
+    sl=min(b[3] for b in bars[-6:])-.15*atr if side=="BUY" else max(b[2] for b in bars[-6:])+.15*atr
+    put("technical",side,"EMA 20/50/200 + Wilder RSI14 + ADX14 >=25 + pullback" if e200 is not None else "EMA200 uchun kamida 200 yopilgan sham kerak",sl,ema20=e20,ema50=e50,ema200=e200,rsi=rsi,adx=adx)
+    # Classic: closed range break then retest in following 1–8 candles.
+    classic=None
+    for i in range(len(bars)-2,max(20,len(bars)-10),-1):
+        window=bars[i-20:i];hi=max(b[2] for b in window);lo=min(b[3] for b in window);b=bars[i]
+        side="BUY" if b[4]>hi+.1*atr and b[4]-b[1]>=.55*atr else "SELL" if b[4]<lo-.1*atr and b[1]-b[4]>=.55*atr else None
+        if side!=trend:continue
+        level=hi if side=="BUY" else lo
+        if any((q[4]<level-.2*atr if side=="BUY" else q[4]>level+.2*atr) for q in bars[i+1:-1]):continue
+        classic=(side,level,b[0]);break
+    if classic:
+        side,level,t=classic;valid=(c[3]<=level+.2*atr and close>level if side=="BUY" else c[2]>=level-.2*atr and close<level) and rejection(side,c)
+        put("classic",side if valid else "WAIT","Breakout + retest + price action" if valid else "Breakout topildi; retest kutilmoqda",min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,breakout_level=level,breakout_time=t)
+    else:put("classic","WAIT","Yopilgan sham bilan kuchli range breakout topilmadi",resistance=max(b[2] for b in prior[-20:]),support=min(b[3] for b in prior[-20:]))
+    # Trendline: three distinct confirmed pivots, no close through line before break.
+    lines=[];n=len(bars)
+    for field,side in ((3,"SELL"),(2,"BUY")):
+        ps=confirmed_pivots(prior,field)[-14:]
+        for ai,(i,a) in enumerate(ps[:-2]):
+            for j,b in ps[ai+1:-1]:
+                if j-i<4 or (b-a)*(1 if field==3 else -1)<=0:continue
+                slope=(b-a)/(j-i)
+                line=lambda k:a+slope*(k-i)
+                hits=[k for k,p in ps if k>=i and abs(p-line(k))<=.25*atr]
+                distinct=[]
+                for k in hits:
+                    if not distinct or k-distinct[-1]>=3:distinct.append(k)
+                if len(distinct)<3:continue
+                last_touch=distinct[-1]
+                for k in range(last_touch+1,n-1):
+                    if (bars[k][4]-line(k))*(1 if side=="BUY" else -1)>.15*atr and abs(bars[k][4]-bars[k][1])>=.4*atr:
+                        if any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)>.2*atr for q in range(i+1,k)):break
+                        if n-1-k<=8 and not any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)<-.25*atr for q in range(k+1,n-1)):
+                            now_line=line(n-1)
+                            valid=side==trend and (c[3]<=now_line+.25*atr and close>now_line if side=="BUY" else c[2]>=now_line-.25*atr and close<now_line) and rejection(side,c)
+                            lines.append((valid,len(distinct),k,side,i,a,j,b,now_line))
+                        break
+                else:
+                    if not any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)>.2*atr for q in range(i+1,n-1)):
+                        lines.append((False,len(distinct),0,side,i,a,j,b,line(n-1)))
+    if lines:
+        valid,hits,k,side,i,a,j,b,level=max(lines,key=lambda z:(z[0],z[2]>0,z[1],z[2],z[6]))
+        put("trendline",side if valid else "WAIT","3 touch + close breakout + retest" if valid else "Kuchli trendline topildi; breakout/retest kutilmoqda",min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,
+            anchor1_time=bars[i][0],anchor1_price=a,anchor2_time=bars[j][0],anchor2_price=b,trendline_now=level,touches=hits,breakout_time=bars[k][0] if k else None)
+    else:put("trendline","WAIT","3 ta tasdiqlangan swing touch kutilmoqda")
+    # Fibonacci: most recent confirmed impulse, OTE 61.8–78.6, valid OB/FVG confluence.
+    fib=None
+    if trend in ("BUY","SELL"):
+        first=confirmed_pivots(prior,3 if trend=="BUY" else 2,80)
+        second=confirmed_pivots(prior,2 if trend=="BUY" else 3,80)
+        for j,b in reversed(second):
+            starts=[(i,a) for i,a in first if 2<=j-i<=50 and abs(b-a)>2*atr]
+            if not starts:continue
+            i,a=starts[-1];direction=1 if trend=="BUY" else -1
+            if (b-a)*direction<=0 or any((q[3]<a if direction==1 else q[2]>a) for q in bars[j+1:]):continue
+            fib=(i,a,j,b);break
+    if fib:
+        i,a,j,b=fib;span=b-a;z1,z2=sorted((b-.618*span,b-.786*span))
+        zones=[]
+        for k in range(i+2,j+1):
+            if (bars[k][4]-bars[k][1])*(1 if trend=="BUY" else -1)<.5*atr:continue
+            for zone in (gap_at(k,trend),order_block(k,trend)):
+                if zone and max(z1,zone[0])<=min(z2,zone[1]) and not any((q[4]<zone[0] if trend=="BUY" else q[4]>zone[1]) for q in bars[k+1:]):zones.append(zone)
+        confluence=next((z for z in reversed(zones) if touches(*z,c)),None)
+        valid=touches(z1,z2,c) and confluence is not None and rejection(trend,c)
+        levels={"swing_start":a,"swing_start_time":bars[i][0],"swing_end":b,"swing_end_time":bars[j][0],"ote_low":z1,"ote_high":z2}
+        for ratio in (0,.236,.382,.5,.618,.705,.786,1,1.272,1.618):
+            levels["fib_"+str(ratio)]=b-ratio*span if ratio<=1 else a+ratio*span
+        if confluence:levels.update(confluence_low=confluence[0],confluence_high=confluence[1])
+        put("fibonacci",trend if valid else "WAIT","OTE 61.8–78.6% + OB/FVG + rejection" if valid else "OTE zona topildi; OB/FVG retest va rejection kutilmoqda",min(c[3],z1)-.2*atr if trend=="BUY" else max(c[2],z2)+.2*atr,**levels)
+    else:put("fibonacci","WAIT","Trendga mos tasdiqlangan impuls kutilmoqda")
+    # SNR: cluster separate confirmed pivots on higher timeframes.
+    def zones_for(field):
+        points=[]
+        for frame in set(trend_frames):
+            for i,p in confirmed_pivots(tf[frame],field,80):
+                points.append((frame,tf[frame][i][0],p))
+        zones=[]
+        for _,_,p in points:
+            group=[(f,t,q) for f,t,q in points if abs(q-p)<=.45*atr]
+            unique={t:q for f,t,q in group}
+            if len(unique)>=2:
+                vals=list(unique.values());zones.append((sum(vals)/len(vals),len(unique)))
+        return zones
+    lows=[z for z in zones_for(3) if z[0]<=close+.25*atr];highs=[z for z in zones_for(2) if z[0]>=close-.25*atr]
+    support,nt=max(lows,key=lambda z:z[0]) if lows else (None,0)
+    resistance,nh=min(highs,key=lambda z:z[0]) if highs else (None,0)
+    buy=support is not None and abs(c[3]-support)<=.45*atr and close>support and rejection("BUY",c) and trend=="BUY"
+    sell=resistance is not None and abs(c[2]-resistance)<=.45*atr and close<resistance and rejection("SELL",c) and trend=="SELL"
+    put("snr","BUY" if buy else "SELL" if sell else "WAIT","Higher timeframe S/R clusters + rejection + trend filter",min(c[3],support)-.2*atr if buy else max(c[2],resistance)+.2*atr if sell else None,support=support,resistance=resistance,support_touches=nt,resistance_touches=nh)
     return out
 
 def text_model(row):
