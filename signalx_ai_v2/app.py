@@ -2,6 +2,7 @@
 import asyncio, datetime as dt, json, math, os, secrets, time, hashlib, hmac
 from contextlib import asynccontextmanager
 from pathlib import Path
+from technical_views import build_views
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
@@ -147,6 +148,14 @@ def save_strategy_chart_feed(state, tf, ends, configured):
             cache[frame]=record
     for frame in list(cache):
         if frame not in configured.values():cache.pop(frame,None)
+
+def update_technical_views(state,tf,ends):
+    try:
+        result=build_views(tf,ends)
+        if result is not None:state["technical_views"]=result
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        # The independent report must not interrupt existing trading strategies.
+        pass
 
 def remember_strategy_signal(state,key,setup):
     # These are AI-confirmed technical signal plans, not fills or backtested trades.
@@ -415,7 +424,7 @@ async def timeframe_data(client,symbol,base,frames):
         seconds=TIMEFRAMES[frame][1]
         # Reuse the existing M5 feed whenever it has enough complete bars.
         agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
-        if len(agg)>= (220 if frame==configured_technical_frame(symbol) else 24):
+        if len(agg)>= max(220 if frame==configured_technical_frame(symbol) else 24,120 if frame=="M30" else 50 if frame=="H4" else 24):
             tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
         else:
             try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
@@ -1013,9 +1022,10 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()):
-                        closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values()))
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views"):
+                        closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
+                        update_technical_views(STATE,closed_tf,closed_ends)
                         STATE["chart_stale_base"]=rows[-1][0]
                     STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                     STATE["signal"]="WAIT"
@@ -1032,8 +1042,9 @@ async def tick(symbol):
                     cfg=configured_timeframes(STATE)
                     cached_feed=STATE.get("strategy_chart_feed",{})
                     if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()):
-                        stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values()))
+                        stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
+                        update_technical_views(STATE,stale_tf,stale_ends)
                         STATE["chart_stale_base"]=rows[-1][0]
                     raise ValueError("No fresh closed market candle")
                 last=STATE["last_bar"]
@@ -1053,8 +1064,9 @@ async def tick(symbol):
                 configured=configured_timeframes(STATE)
                 frames=set(configured.values())
                 for frame in list(frames):frames.update(trend_context(frame))
-                tf,ends=await timeframe_data(client,symbol,rows,frames)
+                tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1"})
                 save_strategy_chart_feed(STATE,tf,ends,configured)
+                update_technical_views(STATE,tf,ends)
                 fs={k:features(v) for k,v in tf.items() if len(v)>=24}
                 STATE["features"]=fs
                 previous=STATE.get("strategies",{})
@@ -1317,6 +1329,17 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
+
+@app.get("/api/technical-views")
+async def technical_views_report(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    s=STATES[symbol]
+    closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views"),"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
+
+@app.get("/assets/technical-views.js")
+def technical_views_script():
+    return FileResponse(ROOT/"technical_views.js",media_type="application/javascript")
 
 @app.get("/assets/strategy-charts.js")
 def strategy_chart_script():
