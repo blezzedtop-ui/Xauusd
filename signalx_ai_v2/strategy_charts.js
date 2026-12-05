@@ -9,6 +9,7 @@ const fmt=v=>finite(v)?v.toFixed(2):'—';
 const stamp=t=>t?new Date(typeof t==='number'?t*1000:t).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent',hour12:false}):'—';
 const clock=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Asia/Tashkent',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
+let retryTimer=null,activeRequest=null;
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
 function libraryLoad(){
  if(window.LightweightCharts)return Promise.resolve(window.LightweightCharts);
@@ -68,7 +69,7 @@ function clean(){
  if(chart){chart.remove();chart=null;}
  candle=null;primitive=null;markerApi=null;emaSeries=[];lastPayload=null;lastBarsKey='';lastDrawKey='';requestFrame='';picked='current';hadBars=false;
 }
-function leave(){generation++;scope='';busy=false;lastRequest=0;clean();}
+function leave(){generation++;scope='';busy=false;lastRequest=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
  chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:clock},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
@@ -86,7 +87,7 @@ function barsOf(p){
 }
 function draw(p,L){
  if(!chart)create(L);
- const bars=barsOf(p),last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&x.timeframe===p.timeframe);
+ const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&x.timeframe===p.timeframe);
  const barKey=p.timeframe+':'+(p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
@@ -175,19 +176,19 @@ function draw(p,L){
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
 async function render(symbol,strategy,timeframe,fetcher){
  const next=symbol+':'+strategy+':'+timeframe;
- if(scope!==next){leave();scope=next;$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';}
+ if(scope!==next){leave();scope=next;$('lw-empty').hidden=false;$('lw-empty-text').textContent='Grafik ma’lumotlari yuklanmoqda…';$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';}
  if(busy||Date.now()-lastRequest<5000)return;
- busy=true;lastRequest=Date.now();const g=generation;
+ clearTimeout(retryTimer);retryTimer=null;busy=true;lastRequest=Date.now();const g=generation;let delay=5000;
  try{
    const L=await libraryLoad();if(g!==generation)return;
-   const res=await fetcher('/api/strategy-chart?symbol='+encodeURIComponent(symbol)+'&strategy='+encodeURIComponent(strategy));
+   const controller=new AbortController();activeRequest=controller;const timeout=setTimeout(()=>controller.abort(),12000);let res;try{res=await fetcher('/api/strategy-chart?symbol='+encodeURIComponent(symbol)+'&strategy='+encodeURIComponent(strategy),{signal:controller.signal});}finally{clearTimeout(timeout);if(activeRequest===controller)activeRequest=null;}
    if(g!==generation)return;
    if(!res.ok)throw Error('Grafik ma’lumoti mavjud emas');
    const p=await res.json();if(g!==generation)return;
    if(p.symbol!==symbol||p.strategy!==strategy||p.timeframe!==timeframe){$('lw-status').textContent='Tanlangan timeframe uchun yangi ma’lumot kutilmoqda.';return;}
-   lastPayload=p;draw(p,L);
- }catch(e){if(g===generation)$('lw-status').textContent='Grafik yuklanmadi: '+e.message;}
- finally{if(g===generation)busy=false;}
+   lastPayload=p;draw(p,L);delay=barsOf(p).length?15000:5000;
+ }catch(e){if(g===generation){$('lw-status').textContent='Ma’lumot olinmadi; avtomatik qayta tekshirilmoqda.';if(!hadBars){$('lw-empty').hidden=false;$('lw-empty-text').textContent='Server ma’lumoti kutilmoqda…';}}}
+ finally{if(g===generation){busy=false;retryTimer=setTimeout(()=>render(symbol,strategy,timeframe,fetcher),delay+100);}}
 }
 function init(){
  $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.LightweightCharts)draw(lastPayload,window.LightweightCharts);};
