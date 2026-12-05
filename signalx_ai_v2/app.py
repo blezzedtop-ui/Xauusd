@@ -738,13 +738,14 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
-        "Evaluate each strategy independently. Allowed choices: BUY, SELL, WAIT. Choose WAIT if unclear. Never invent missing data.")
+        "Evaluate each strategy independently. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
     def decision_model(mid):
         slug=mid.removesuffix(":free").split("/")[-1]
         return slug in ("gpt-6-luna-decisions","gemini-decision-1")
     def parse(r,mid,billing):
         body=r.json()
+        strategy_reasons={}
         if decision_model(mid):
             answers=body.get("answers",[])
             sides={x.get("name"):x.get("choice") for x in answers if isinstance(x,dict) and x.get("type")=="choice"}
@@ -770,6 +771,8 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 except (ValueError,TypeError):continue
             if obj is None:raise ValueError("missing strategy JSON")
             sides=obj["strategies"]
+            reasons=obj.get("strategy_reasons",{})
+            if isinstance(reasons,dict):strategy_reasons={k:v[:220] for k,v in reasons.items() if k in STRATEGIES and isinstance(v,str)}
             reason=str(obj.get("reason",""))[:240]
             overall=obj.get("side","WAIT")
         def normalize(x):
@@ -777,7 +780,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         valid={k:normalize(sides.get(k)) for k in STRATEGIES if normalize(sides.get(k)) in ("BUY","SELL","WAIT")}
         if not valid:raise ValueError("no valid strategy votes")
         # Missing answers are never imputed as BUY, SELL or WAIT.
-        return {"label":mid,"model":mid,"side":normalize(overall) if normalize(overall) in ("BUY","SELL","WAIT") else "WAIT","reason":reason,"billing":billing,"strategies":valid}
+        return {"label":mid,"model":mid,"side":normalize(overall) if normalize(overall) in ("BUY","SELL","WAIT") else "WAIT","reason":reason,"billing":billing,"strategies":valid,"strategy_reasons":strategy_reasons}
     async def ask(mid):
         try:
             if decision_model(mid):
@@ -1025,7 +1028,10 @@ async def tick(symbol):
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
                         if total>=MIN_AI_MODELS and side!="WAIT" and count>=required and not any(x in ("BUY","SELL") and x!=side for x in replies):
                             setup["signal"]=side;approved.append(key)
-                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel)} for v in votes]
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
+                        setup["ai_analyzed_at"]=utcnow().isoformat()
+                        if any(x["side"] in ("BUY","SELL","WAIT") for x in setup["ai_votes"]):
+                            STATE.setdefault("strategy_ai_history",{})[key]={"timeframe":configured[key],"updated":setup["ai_analyzed_at"],"candle_close":setup["candle_close"],"votes":setup["ai_votes"],"all_votes":setup["all_votes"],"candidate":setup["candidate"]}
                     record_trials(STATE,due,votes,0,int(time.time()))
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
@@ -1182,6 +1188,8 @@ async def state(symbol:str="XAU/USD"):
         view["last_ai_snapshot"]=s.get("last_ai_snapshot")
         view["autotrade"]=autotrade_view()
         view["strategy_timeframes"]=configured_timeframes(s)
+        view["strategy_ai_history"]=s.get("strategy_ai_history",{})
+        view["strategy_defaults"]=STRATEGY_DEFAULTS
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
         view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
