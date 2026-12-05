@@ -13,7 +13,7 @@ MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 DB = os.getenv("DATABASE_URL", "").strip()
 TOKEN = os.getenv("APP_TOKEN", "").strip()
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
-READY = bool(EXPLABS and MARKET and DB and len(TOKEN) >= 24)
+READY = bool(EXPLABS and MARKET and DB)
 MODEL_GROUPS = {
     "GPT-6 Luna": ["gpt-6-luna"],
     "Claude Haiku 5.5": ["claude-haiku-5.5"],
@@ -276,12 +276,14 @@ def health():
     return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":bool(AUTO and READY and STORE_OK and not all(s["halted"] for s in STATES.values())), "symbols": list(SYMBOLS), "symbol_auto": {k:bool(AUTO and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
 
 @app.get("/api/state")
-async def state(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
-    guard(authorization)
+async def state(symbol:str="XAU/USD"):
+    # Public, read-only paper dashboard. No credentials or private broker data.
+    if symbol not in STATES:
+        raise HTTPException(400,"Unsupported symbol")
     async with LOCK:
-        if symbol not in STATES:
-            raise HTTPException(400,"Unsupported symbol")
-        return JSONResponse({**STATES[symbol],"symbol":symbol})
+        s = STATES[symbol]
+        view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
+        return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 @app.post("/api/scan")
 async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
