@@ -1,5 +1,5 @@
 """SignalX AI v2 - isolated, paper-only research terminal."""
-import asyncio, datetime as dt, json, math, os, secrets, time
+import asyncio, datetime as dt, json, math, os, secrets, time, hashlib, hmac
 from contextlib import asynccontextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -7,8 +7,8 @@ from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
 import httpx
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
 
 ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
@@ -74,6 +74,9 @@ MIN_OWNER_TOKEN_LENGTH = 6
 AUTH_WINDOW_SECONDS = 1800
 AUTH_MAX_FAILURES = 5
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
+AUTO_SETTINGS = {"enabled":AUTO,"strategies":{k:True for k in ("ict","technical","classic","trendline","fibonacci","snr")}}
+SESSION_COOKIE="signalx_session"
+SESSION_SECONDS=7*86400
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
@@ -113,6 +116,13 @@ def init_store():
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_auth_guard (id integer PRIMARY KEY, failures integer NOT NULL, window_start double precision NOT NULL, blocked_until double precision NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_sessions (digest text PRIMARY KEY, expires double precision NOT NULL)")
+        auto=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=3").fetchone()
+        if auto and isinstance(auto[0],dict):
+            AUTO_SETTINGS["enabled"]=auto[0].get("enabled") is True
+            saved=auto[0].get("strategies",{})
+            if isinstance(saved,dict):
+                for k in AUTO_SETTINGS["strategies"]:AUTO_SETTINGS["strategies"][k]=saved.get(k,True) is True
         settings=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=0").fetchone()
         if settings and isinstance(settings[0],dict):
             for k in AI_SETTINGS:
@@ -138,6 +148,37 @@ def persist(symbol):
 def persist_settings(settings):
     with psycopg.connect(db_url(),connect_timeout=8) as conn:
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
+
+def autotrade_view():
+    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,
+            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
+
+def auto_allowed(keys):
+    return bool(AUTO_SETTINGS["enabled"] and keys and all(AUTO_SETTINGS["strategies"].get(k,False) for k in keys))
+
+def persist_auto(settings):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (3,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
+
+def session_digest(raw):
+    return hmac.new(raw.encode("utf-8"),TOKEN.encode("utf-8"),hashlib.sha256).hexdigest()
+
+def create_session():
+    raw=secrets.token_urlsafe(32)
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("DELETE FROM signalx_v2_sessions WHERE expires<=%s",(time.time(),))
+        conn.execute("INSERT INTO signalx_v2_sessions (digest,expires) VALUES (%s,%s)",(session_digest(raw),time.time()+SESSION_SECONDS))
+    return raw
+
+def session_valid(raw):
+    if not STORE_OK or len(TOKEN)<MIN_OWNER_TOKEN_LENGTH or not raw or len(raw)>128:return False
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        return conn.execute("SELECT 1 FROM signalx_v2_sessions WHERE digest=%s AND expires>%s",(session_digest(raw),time.time())).fetchone() is not None
+
+def revoke_session(raw):
+    if raw and len(raw)<=128 and STORE_OK:
+        with psycopg.connect(db_url(),connect_timeout=8) as conn:
+            conn.execute("DELETE FROM signalx_v2_sessions WHERE digest=%s",(session_digest(raw),))
 
 def ai_mode():
     return AI_SETTINGS.get("ai_mode") if AI_SETTINGS.get("ai_mode") in AI_MODES else "SMART"
@@ -718,9 +759,11 @@ def advance(bar, symbol):
     pending=STATE["pending"]
     if pending and t+300>pending["after"]:
         STATE["pending"]=None
-        if time.time()-(t+300)>600 or t+300-pending["after"]>900:
+        if not auto_allowed(pending.get("strategies",[])):
+            entry(STATE,"CANCEL",reason="AutoTrade o‘chirilgan")
+        elif time.time()-(t+300)>600 or t+300-pending["after"]>900:
             entry(STATE,"CANCEL",reason="Entry expired")
-        elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and AUTO:
+        elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and auto_allowed(pending.get("strategies",[])):
             d=max(pending["atr"]*1.5,0.50 if symbol == "XAU/USD" else c*0.001)
             cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
             qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
@@ -848,8 +891,11 @@ async def tick(symbol):
                     if len(directions)>1:STATE["note"]+=" | Qarama-qarshi signal bloklandi"
                     chosen_frames={k:configured[k] for k in approved}
                     entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved,timeframes=chosen_frames)
-                    if AUTO and not changed and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
-                        STATE["pending"]={"side":signal,"atr":max(strategies[k]["atr"] for k in approved),"after":int(time.time()),"strategies":approved,"timeframes":chosen_frames}
+                    auto_keys=[k for k in approved if AUTO_SETTINGS["strategies"].get(k,False)]
+                    auto_directions={strategies[k]["signal"] for k in auto_keys}
+                    if auto_allowed(auto_keys) and not changed and len(auto_directions)==1 and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
+                        auto_signal=next(iter(auto_directions))
+                        STATE["pending"]={"side":auto_signal,"atr":max(strategies[k]["atr"] for k in auto_keys),"after":int(time.time()),"strategies":auto_keys,"timeframes":{k:configured[k] for k in auto_keys}}
                 elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
                     STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
                 STATE["updated"]=utcnow().isoformat()
@@ -873,7 +919,7 @@ async def worker():
         if EXPLABS:
             async with httpx.AsyncClient(timeout=15) as client:
                 await refresh_catalog(client)
-        if AUTO:
+        if READY and STORE_OK:
             for symbol in SYMBOLS:
                 await tick(symbol)
         if EXPLABS:
@@ -896,13 +942,88 @@ async def lifespan(app):
         await asyncio.gather(task,return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:#0a1018;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #33435a;border-radius:18px;background:#111a27}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:#d9b46a;color:#111827;font-weight:bold;cursor:pointer}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
+
+class LoginBody(BaseModel):
+    password:str=Field(max_length=512)
+
+@app.middleware("http")
+async def private_site(request:Request,call_next):
+    # All application pages and data require an opaque, HttpOnly session.
+    # Same-origin checks apply to every mutation, including login/logout.
+    path=request.url.path
+    if request.method not in ("GET","HEAD","OPTIONS"):
+        origin=request.headers.get("origin","")
+        host=request.headers.get("host","")
+        if not host or origin!="https://"+host:
+            return JSONResponse({"detail":"Faqat saytning o‘zidan yuborilgan so‘rovlar"},status_code=403,headers={"Cache-Control":"no-store"})
+    if path!="/login":
+        try:valid=await asyncio.to_thread(session_valid,request.cookies.get(SESSION_COOKIE,""))
+        except Exception:
+            return JSONResponse({"detail":"Sessiya bazasi vaqtincha mavjud emas"},status_code=503,headers={"Cache-Control":"no-store"})
+        if not valid:
+            if path=="/" and request.method=="GET":
+                return RedirectResponse("/login",status_code=303,headers={"Cache-Control":"no-store"})
+            return JSONResponse({"detail":"Saytga kiring"},status_code=401,headers={"Cache-Control":"no-store"})
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="same-origin"
+    return response
+
+@app.get("/login")
+def login_page():
+    return HTMLResponse(LOGIN_HTML,headers={"Cache-Control":"no-store"})
+
+@app.post("/login")
+async def login(body:LoginBody):
+    await guard("Bearer "+body.password)
+    raw=await asyncio.to_thread(create_session)
+    response=JSONResponse({"ok":True})
+    response.set_cookie(SESSION_COOKIE,raw,max_age=SESSION_SECONDS,httponly=True,secure=True,samesite="strict",path="/")
+    return response
+
+@app.post("/api/logout")
+async def logout(request:Request):
+    await asyncio.to_thread(revoke_session,request.cookies.get(SESSION_COOKIE,""))
+    response=JSONResponse({"ok":True})
+    response.delete_cookie(SESSION_COOKIE,path="/",secure=True,httponly=True,samesite="strict")
+    return response
+
 @app.get("/")
 def home():
     return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
 
 @app.get("/api/health")
 def health():
-    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":bool(AUTO and READY and STORE_OK and not all(s["halted"] for s in STATES.values())), "symbols": list(SYMBOLS), "symbol_auto": {k:bool(AUTO and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
+    view=autotrade_view()
+    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view}
+
+class AutoControl(BaseModel):
+    enabled:StrictBool
+    strategies:dict[str,StrictBool]
+
+@app.get("/api/autotrade")
+def read_autotrade():
+    return autotrade_view()
+
+@app.post("/api/autotrade")
+async def write_autotrade(body:AutoControl):
+    if set(body.strategies)!=set(STRATEGIES):
+        raise HTTPException(400,"Barcha 6 ta strategiya sozlamalari kerak")
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        updated={"enabled":body.enabled,"strategies":dict(body.strategies)}
+        await asyncio.to_thread(persist_auto,updated)
+        AUTO_SETTINGS.update(updated)
+        for symbol,state in STATES.items():
+            pending=state.get("pending")
+            if pending and not auto_allowed(pending.get("strategies",[])):
+                state["pending"]=None
+                entry(state,"CANCEL",reason="AutoTrade sozlamasi o‘zgardi")
+                await asyncio.to_thread(persist,symbol)
+        return autotrade_view()
 
 @app.get("/api/state")
 async def state(symbol:str="XAU/USD"):
@@ -915,6 +1036,7 @@ async def state(symbol:str="XAU/USD"):
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
+        view["autotrade"]=autotrade_view()
         view["strategy_timeframes"]=configured_timeframes(s)
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
@@ -927,8 +1049,7 @@ class TimeframeControl(BaseModel):
     timeframe:str
 
 @app.post("/api/strategy-timeframe")
-async def change_timeframe(body:TimeframeControl,authorization:str|None=Header(default=None)):
-    await guard(authorization)
+async def change_timeframe(body:TimeframeControl):
     if body.symbol not in STATES or body.strategy not in STRATEGIES or body.timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument, strategiya yoki timeframe noto‘g‘ri")
     async with LOCK:
@@ -955,8 +1076,7 @@ async def read_ai_settings():
     return JSONResponse(settings_view(),headers={"Cache-Control":"no-store"})
 
 @app.post("/api/ai-settings")
-async def write_ai_settings(body:AIControl,authorization:str|None=Header(default=None)):
-    await guard(authorization)
+async def write_ai_settings(body:AIControl):
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
         today=dt.datetime.now(dt.timezone.utc).date().isoformat()
@@ -998,15 +1118,13 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
     return settings_view()
 
 @app.post("/api/ai-settings/discover")
-async def discover_now(authorization:str|None=Header(default=None)):
-    await guard(authorization)
+async def discover_now():
     async with httpx.AsyncClient(timeout=15) as client:
         await refresh_catalog(client,force=True)
     return {"ok":not bool(CATALOG["error"]),"count":len(CATALOG["models"])}
 
 @app.post("/api/scan")
-async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
-    await guard(authorization)
+async def scan(symbol:str="XAU/USD"):
     if not READY or not STORE_OK:
         raise HTTPException(503,"Configure market, AI, and database credentials")
     if symbol not in STATES:
