@@ -127,20 +127,29 @@ async def ai_votes(client, fs, candidate, symbol):
     base="https://api.experientiallabs.ai/v1"
     resp=await client.get(base+"/models",headers=headers)
     resp.raise_for_status()
-    allowed={x.get("id") for x in resp.json().get("data",[]) if isinstance(x,dict)}
+    allowed={x["id"] for x in resp.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str)}
+    # The documented OpenRouter-compatible catalog may advertise additional
+    # account-entitled free aliases; never try a bare paid-capable slug.
+    try:
+        alt=await client.get("https://api.experientiallabs.ai/api/v1/models",headers=headers,timeout=10)
+        if alt.status_code==200:
+            allowed.update(x["id"] for x in alt.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str))
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        pass
+    vendors={"GPT-6 Luna":"openai","Claude Haiku 5.5":"anthropic","DeepSeek V4 Flash":"deepseek","DeepSeek V4.1 Flash 1017":"deepseek","Qwen3.8 27B":"qwen"}
     payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate})
     system=("You are an independent reviewer of a paper-trading signal. Use only supplied closed-candle data. "
             "No current news or prices are supplied; do not invent them. Return one JSON object only: "
             '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation"}. '
             "Choose WAIT when unclear. This is a vote, not a probability or order.")
     async def ask(label, variants):
-        model=next((m+":free" for m in variants if m+":free" in allowed),None)
+        model=next((route for m in variants for route in (m+":free",vendors[label]+"/"+m+":free") if route in allowed),None)
         if not model:
-            return {"label":label,"model":None,"side":"UNAVAILABLE","reason":"Free route not listed for this key"}
+            return {"label":label,"model":None,"side":"UNAVAILABLE","reason":"Ushbu tarif uchun bepul API yo‘nalishi topilmadi"}
         try:
             r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":[{"role":"system","content":system},{"role":"user","content":payload}]},timeout=35)
             if r.status_code!=200:
-                return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API status "+str(r.status_code)}
+                return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code)}
             answer=r.json()["choices"][0]["message"]["content"].strip()
             if answer.startswith("\x60\x60\x60"):
                 answer=answer.split("\n",1)[1].rsplit("\x60\x60\x60",1)[0].strip()
@@ -150,7 +159,7 @@ async def ai_votes(client, fs, candidate, symbol):
                 raise ValueError("invalid vote")
             return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240]}
         except Exception:
-            return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"Invalid or unavailable response"}
+            return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki vaqtincha mavjud emas"}
     return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
 
 def advance(bar, symbol):
