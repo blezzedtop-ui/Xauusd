@@ -14,7 +14,7 @@ ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
-AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[]}
+AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[],"ai_mode":"SMART"}
 PAID_MODELS = []
 PAID_DISCOVERED = 0
 try:
@@ -77,7 +77,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "strategy-timeframes-v8"
+ENGINE_VERSION = "smart-budget-v9"
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -88,6 +88,10 @@ IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
+BASE_CACHE = {}
+AI_MODES = ("ECO","SMART","MAX_POWER")
+FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
+QUOTA_LOCK = asyncio.Lock()
 def new_state():
     return {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
          "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
@@ -135,8 +139,11 @@ def persist_settings(settings):
     with psycopg.connect(db_url(),connect_timeout=8) as conn:
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
 
+def ai_mode():
+    return AI_SETTINGS.get("ai_mode") if AI_SETTINGS.get("ai_mode") in AI_MODES else "SMART"
+
 def settings_view():
-    return {**AI_SETTINGS,"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
+    return {**AI_SETTINGS,"ai_mode":ai_mode(),"free_quota":dict(FREE_QUOTA),"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
             "paid_key_configured":bool(PAID_KEY and PAID_KEY!=EXPLABS),
             "max_daily_usd":PAID_LIMIT if math.isfinite(PAID_LIMIT) and PAID_LIMIT>0 else 0,
             "utc_day":dt.datetime.now(dt.timezone.utc).date().isoformat()}
@@ -148,6 +155,7 @@ class AIControl(BaseModel):
     paid_budget:float=Field(default=0,ge=0)
     approve_today:StrictBool=False
     paid_ids:list[str]=Field(default_factory=list,max_length=20)
+    ai_mode:str="SMART"
 
 def check_owner_auth(auth):
     if len(TOKEN)<MIN_OWNER_TOKEN_LENGTH:return 401
@@ -228,7 +236,7 @@ async def native_bars(client,symbol,frame):
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
     # Cache by interval. Market worker still polls at most every five minutes.
-    bucket=int(now)//max(300,min(seconds,3600 if seconds>=86400 else seconds))
+    bucket=int(now)//max(60,min(seconds,3600 if seconds>=86400 else seconds))
     key=(symbol,frame)
     old=TF_CACHE.get(key)
     if old and old[0]==bucket:return old[1:]
@@ -494,12 +502,56 @@ def advance_trials(state,bar,symbol):
             stats["wins" if pnl>0 else "losses"]+=1
     state["model_trials"]=retained
 
+async def refresh_free_quota(client,force=False):
+    # Read the actual organization shared allowance, never infer it from credits.
+    async with QUOTA_LOCK:
+        if not force and FREE_QUOTA["updated"] and time.time()-FREE_QUOTA["updated"]<60:
+            return dict(FREE_QUOTA)
+        try:
+            r=await client.get("https://api.experientiallabs.ai/api/v1/credits",headers={"Authorization":"Bearer "+EXPLABS},timeout=10)
+            r.raise_for_status()
+            body=r.json()
+            core=(body.get("data",body).get("plan") or {}).get("free_core")
+            today=core["today"]
+            limit,used,remaining=(today[k] for k in ("limit_tokens","used_tokens","remaining_tokens"))
+            if not all(type(v) is int and v>=0 for v in (limit,used,remaining)) or not limit or remaining>limit:
+                raise ValueError("invalid token quota")
+            reset=today.get("resets_at")
+            if not isinstance(reset,str) or not reset:raise ValueError("reset missing")
+            FREE_QUOTA.update(available=True,limit=limit,used=used,remaining=remaining,reset=reset,updated=time.time(),error=None)
+        except Exception:
+            FREE_QUOTA.update(available=False,updated=time.time(),error="Provayder token qoldig‘i tasdiqlanmadi; bepul AI vaqtincha bloklandi")
+        return dict(FREE_QUOTA)
+
+def quota_high(q):
+    return bool(q.get("available") and q["remaining"]<=q["limit"]*.1)
+
+def quota_reserve(payload,system,models):
+    # Deliberately conservative estimate, not a measured bill: UTF-8 bytes
+    # plus protocol/question overhead and completion caps for every model.
+    return sum(len(payload.encode("utf-8"))+len(system.encode("utf-8"))+4096+
+               (8192 if ai_mode()=="MAX_POWER" else 4096) for _ in models)
+
+def ai_scope(fs,strategies):
+    frames=set()
+    for setup in strategies.values():
+        if setup.get("reason")=="Not due; ignore":continue
+        frames.add(setup.get("timeframe","M15"))
+        frames.update(setup.get("trend_frames",[]))
+    out={}
+    for k,v in fs.items():
+        if k not in frames:continue
+        item=dict(v)
+        if ai_mode()=="ECO":item["recent_ohlc"]=item.get("recent_ohlc",[])[-3:]
+        out[k]=item
+    return out
+
 async def ai_votes(client, fs, candidate, symbol, strategies):
     await refresh_catalog(client)
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate,"strategies":strategies})
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
@@ -549,10 +601,10 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only the supplied data. Choose WAIT if the setup is unclear or invalid. This is a paper-trading review, not an order.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
                 r=await client.post(base+"/decisions",headers=headers,json={"model":mid,"input":payload,"questions":questions},timeout=25)
             else:
-                request={"model":mid,"messages":messages,"max_tokens":1500}
+                request={"model":mid,"messages":messages,"max_tokens":2500 if ai_mode()=="MAX_POWER" else 1000 if ai_mode()=="ECO" else 1500}
                 deepseek=mid.removesuffix(":free").split("/")[-1]=="deepseek-v4.1-flash"
                 if deepseek:
-                    request.update(max_tokens=4096,reasoning_effort="low")
+                    request.update(max_tokens=8192 if ai_mode()=="MAX_POWER" else 4096,reasoning_effort="high" if ai_mode()=="MAX_POWER" else "low")
                 r=await client.post(base+"/chat/completions",headers=headers,json=request,timeout=40 if deepseek else 25)
             if r.status_code==200:
                 try:return parse(r,mid,"FREE")
@@ -577,17 +629,27 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     attempted=state.setdefault("model_attempts",{})
     deadline=time.monotonic()+MODEL_SCAN_SECONDS
     stop_reason=""
+    if pool:
+        q=await refresh_free_quota(client,force=True)
+        if not q["available"] or q["remaining"]<quota_reserve(payload,system,pool):
+            stop_reason=q.get("error") or "Bepul token qoldig‘i to‘liq model tahlili uchun yetarli emas"
+            pool=[]
     for i in range(0,len(pool),MODEL_BATCH):
         if time.monotonic()+45>deadline:
             stop_reason="Vaqt chegarasi; qolgan modellar keyingi tahlilda"
             break
         batch=pool[i:i+MODEL_BATCH]
+        q=await refresh_free_quota(client,force=True)
+        if not q["available"] or q["remaining"]<quota_reserve(payload,system,batch):
+            stop_reason=q.get("error") or "Bepul token himoyasi: yangi so‘rov yuborilmadi"
+            break
         # Record before request; oldest-first scheduling survives restarts.
         for mid in batch:
             prior=attempted.get(mid,{})
             attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
         await asyncio.to_thread(persist,symbol)
         results=await asyncio.gather(*(ask(m) for m in batch))
+        await refresh_free_quota(client,force=True)
         votes.extend(results)
         for v in results:
             rec=attempted[v["model"]]
@@ -597,7 +659,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
     # Explicit owner-approved paid mode supplements free votes, or works alone.
-    if paid_approved() and time.monotonic()+30<deadline:
+    if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
         global PAID_MODELS, PAID_DISCOVERED
         try:
             if not PAID_MODELS or time.time()-PAID_DISCOVERED>=900:
@@ -674,13 +736,19 @@ async def tick(symbol):
     async with LOCK:
         if not READY or not STORE_OK or STATE["halted"]:
             return
-        bucket=int(time.time())//300
+        poll_seconds=60 if "M1" in configured_timeframes(STATE).values() else 300
+        bucket=int(time.time())//poll_seconds
         if STATE["last_poll"]==bucket:
             return
         STATE["last_poll"]=bucket
         try:
             async with httpx.AsyncClient(timeout=25) as client:
-                rows=await candles(client,symbol)
+                base_bucket=int(time.time())//300
+                cached=BASE_CACHE.get(symbol)
+                if cached and cached[0]==base_bucket:rows=cached[1]
+                else:
+                    rows=await candles(client,symbol)
+                    BASE_CACHE[symbol]=(base_bucket,rows)
                 last=STATE["last_bar"]
                 new=[b for b in rows if b[0]>last] if last else [rows[-1]]
                 for b in new:
@@ -733,6 +801,26 @@ async def tick(symbol):
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
                 if due:
+                    q=await refresh_free_quota(client) if AI_SETTINGS["free"] else dict(FREE_QUOTA)
+                    mode=ai_mode()
+                    actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
+                    # SMART/ECO skip WAIT; MAX reviews WAIT only while quota is healthy.
+                    selected=due if mode=="MAX_POWER" and not quota_high(q) else actionable
+                    if quota_high(q):
+                        # Reserve final 10% for aligned independent technical setups.
+                        counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
+                        selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
+                    if not selected:
+                        for setup in due.values():
+                            setup["reason"]+=" | AI so‘rovi tejaldi"
+                            setup["ai_total"]=len(enabled_model_ids())
+                            setup["ai_required"]=max(MIN_AI_MODELS,math.ceil(setup["ai_total"]*.8))
+                        STATE["votes"]=[]
+                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi"
+                        STATE["updated"]=utcnow().isoformat()
+                        await asyncio.to_thread(persist,symbol)
+                        return
+                    due=selected
                     STATE["note"]="Tanlangan timeframe bo‘yicha AI tahlili"
                     await asyncio.to_thread(persist,symbol)
                     # Include only the newly due setups in the actionable vote set.
@@ -788,7 +876,10 @@ async def worker():
         if AUTO:
             for symbol in SYMBOLS:
                 await tick(symbol)
-        await asyncio.sleep(30)
+        if EXPLABS:
+            async with httpx.AsyncClient(timeout=12) as client:
+                await refresh_free_quota(client)
+        await asyncio.sleep(10)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -869,6 +960,7 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
         today=dt.datetime.now(dt.timezone.utc).date().isoformat()
+        if body.ai_mode not in AI_MODES:raise HTTPException(400,"AI rejimi noto‘g‘ri")
         paid_ids=list(dict.fromkeys(m.strip() for m in body.paid_ids if isinstance(m,str) and m.strip()))
         if body.paid:
             if not paid_ids or any(len(m)>200 or m.endswith(":free") for m in paid_ids):raise HTTPException(400,"Pullik model API ID larini qo‘lda tanlang")
@@ -890,7 +982,7 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
                         raise ValueError("cap")
             except Exception:
                 raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
-        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else []}
+        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else [],"ai_mode":body.ai_mode}
         await asyncio.to_thread(persist_settings,updated)
         AI_SETTINGS.update(updated)
         for symbol,state in STATES.items():
@@ -899,6 +991,7 @@ async def write_ai_settings(body:AIControl,authorization:str|None=Header(default
             state["votes"]=[]
             state["strategies"]={}
             state["engine_version"]=""
+            state["strategy_scans"]={}
             state["last_poll"]=0
             state["note"]="AI sozlamalari yangilandi; keyingi tahlil kutilmoqda"
             await asyncio.to_thread(persist,symbol)
