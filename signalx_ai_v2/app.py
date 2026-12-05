@@ -263,7 +263,7 @@ def model_rank(state, mid, key):
     st=state.get("model_stats",{}).get(mid,{}).get(key,{})
     w,l=st.get("wins",0),st.get("losses",0)
     # Prior smooths small samples; untested models get exploration slots.
-    return ((w+5)/(w+l+10),min(w+l,1000))
+    return ((w+5)/(w+l+10) if w+l>=MIN_RANK_SAMPLES else 0.5,min(w+l,1000))
 
 def unique_free():
     # Do not count bare and vendor-prefixed aliases of the same slug as separate votes.
@@ -377,8 +377,8 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             COOLDOWN[mid]=time.time()+900
             return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki mavjud emas","billing":"FREE"}
     pool=choose_models(state,strategies)
-    votes=await asyncio.gather(*(ask(m) for m in pool[:MODEL_PANEL]))
-    remaining=pool[MODEL_PANEL:]
+    votes=await asyncio.gather(*(ask(m) for m in pool[:MODEL_PANEL+1]))
+    remaining=pool[MODEL_PANEL+1:]
     if sum(bool(v.get("strategies")) for v in votes)<MODEL_PANEL and remaining:
         votes+=await asyncio.gather(*(ask(m) for m in remaining))
     # Prefer all available free alternatives. Paid use is a distinct, capped,
