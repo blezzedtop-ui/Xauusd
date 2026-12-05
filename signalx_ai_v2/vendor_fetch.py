@@ -22,9 +22,11 @@ assert digest in meta["dist"]["integrity"].split()
 out=Path("vendor");out.mkdir(exist_ok=True)
 with tarfile.open(fileobj=io.BytesIO(data),mode="r:gz") as package:
     files={"dist/lightweight-charts.standalone.production.js":"lightweight-charts.standalone.production.js",
-           "LICENSE":"LICENSE","NOTICE":"NOTICE"}
+           "LICENSE":"LICENSE"}
     for source,destination in files.items():
         member=package.getmember("package/"+source)
         assert member.isfile() and member.size<=5_000_000
         (out/destination).write_bytes(package.extractfile(member).read())
+# Official v5.0.9 NOTICE (the npm package may omit this repository file).
+(out/"NOTICE").write_text("TradingView Lightweight Charts™\nCopyright (с) 2025 TradingView, Inc. https://www.tradingview.com/\n",encoding="utf-8")
 print("Pinned Lightweight Charts",version,"verified and vendored.")
