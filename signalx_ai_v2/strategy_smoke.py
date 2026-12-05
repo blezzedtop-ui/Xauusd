@@ -1,14 +1,15 @@
 """Offline deterministic smoke test of strategy logic; no credentials or market requests."""
 import ast
+import datetime as dt
 import json
 import math
 import random
 from pathlib import Path
 
 tree=ast.parse(Path("app.py").read_text())
-names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes"}
+names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
-ns={"math":math,"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
+ns={"math":math,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
     "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
@@ -46,3 +47,21 @@ for price in (0.1,100,4000):
     result=ns["strategy_set"](tf,fs,"M5",("H1","H4"))
     assert all(x["candidate"]=="WAIT" for x in result.values())
 print("Strategy V3 smoke checks passed (synthetic data only; no profitability claims).")
+
+# The chart is a display-only consumer and must exactly reuse the source series.
+rows=candles(500,17,.1,1)
+feed={}
+ns["save_strategy_chart_feed"](feed,{"M15":rows},{"M15":rows[-1][0]+900},{"technical":"M15"})
+cached=feed["strategy_chart_feed"]["M15"]
+assert cached["bars"]==rows[-400:]
+for n in (20,50,200):
+    assert cached["ema"][str(n)][-1][1]==ns["ema"]([b[4] for b in rows],n)
+    assert len(cached["ema"][str(n)])<=400
+test={"timeframe":"M15","candle_open":rows[-1][0],"candle_close":rows[-1][0]+900,"signal":"BUY","levels":{"entry":100,"sl":99,"tp1":101.5,"tp2":102},"atr":1}
+ns["remember_strategy_signal"](feed,"technical",test)
+ns["remember_strategy_signal"](feed,"technical",test)
+ns["remember_strategy_signal"](feed,"ict",{**test,"signal":"WAIT"})
+assert len(feed["strategy_signal_history"]["technical"]["M15"])==1
+assert "ict" not in feed["strategy_signal_history"]
+json.dumps(feed,allow_nan=False)
+print("Chart OHLC, EMA parity and deduplicated signal history smoke checks passed.")
