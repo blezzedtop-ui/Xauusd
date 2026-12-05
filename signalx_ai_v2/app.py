@@ -2,6 +2,8 @@
 import asyncio, datetime as dt, json, math, os, secrets, time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
+from pydantic import BaseModel, StrictBool, Field
 import httpx
 import psycopg
 from fastapi import FastAPI, Header, HTTPException
@@ -11,7 +13,9 @@ ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
-PAID_DATE = os.getenv("AI_PAID_APPROVAL_UTC", "").strip()
+AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0}
+PAID_MODELS = []
+PAID_DISCOVERED = 0
 try:
     PAID_LIMIT = float(os.getenv("AI_PAID_DAILY_USD", "0"))
 except ValueError:
@@ -20,8 +24,9 @@ PAID_LOCK = asyncio.Lock()
 FREE_EXHAUSTED = {"free_limit_reached", "promo_credits_now"}
 
 def paid_approved():
-    return bool(PAID_KEY and PAID_KEY != EXPLABS and PAID_DATE == dt.datetime.now(dt.timezone.utc).date().isoformat()
-                and math.isfinite(PAID_LIMIT) and PAID_LIMIT > 0)
+    return bool(STORE_OK and AI_SETTINGS["paid"] and PAID_KEY and PAID_KEY != EXPLABS
+                and AI_SETTINGS["paid_day"] == dt.datetime.now(dt.timezone.utc).date().isoformat()
+                and math.isfinite(PAID_LIMIT) and 0 < AI_SETTINGS["paid_budget"] <= PAID_LIMIT)
 
 async def paid_fallback(client, free_model, messages):
     # Only the owner can authorize via server env; the public UI cannot spend.
@@ -37,14 +42,26 @@ async def paid_fallback(client, free_model, messages):
             info = cap.json()["data"]
             limit, remaining = info.get("limit"), info.get("limit_remaining")
             if (info.get("limit_reset") != "daily" or not isinstance(limit,(float,int))
-                or isinstance(limit,bool) or not math.isfinite(limit) or not 0 < limit <= PAID_LIMIT
+                or isinstance(limit,bool) or not math.isfinite(limit) or not 0 < limit <= AI_SETTINGS["paid_budget"]
                 or not isinstance(remaining,(int,float)) or not math.isfinite(remaining) or remaining <= 0):
                 return None, "Provayderdagi kunlik xarajat limiti tekshiruvdan o‘tmadi"
             if not paid_approved():
                 return None, "Pullik ruxsat muddati tugagan"
             paid_model = free_model.removesuffix(":free")
+            # Only a platform-funded, pinned route is allowed. BYOK charges are
+            # outside the gateway's credit budget, so never silently use them.
+            routes=await client.get("https://api.experientiallabs.ai/api/models/"+quote(paid_model,safe="")+"/providers",headers=headers,timeout=10)
+            routes.raise_for_status()
+            rows=routes.json().get("providers",[])
+            eligible=[x for x in rows if isinstance(x,dict) and x.get("status")=="active"
+                and x.get("routable") is True and isinstance(x.get("route_id"),str) and x["route_id"]
+                and x.get("billing_source") in ("platform_managed","platform_funded","platform")
+                and not x.get("provider_connection_id") and not x.get("owning_org_id")]
+            if not eligible:return None,"Xavfsiz pullik platforma yo‘nalishi topilmadi (BYOK bloklangan)"
+            if not paid_approved():return None,"Pullik ruxsat tugadi"
             response = await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers=headers,
-                        json={"model":paid_model,"messages":messages,"max_tokens":650},timeout=35)
+                        json={"model":paid_model,"messages":messages,"max_tokens":1500,
+                        "gateway":{"routing":{"route_id":eligible[0]["route_id"],"allow_fallbacks":False},"retry":{"max_total_attempts":1,"max_attempts_per_route":1}}},timeout=25)
             if response.status_code != 200:
                 return None, "Pullik API xatosi: " + str(response.status_code)
             return response, None
@@ -56,7 +73,7 @@ AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "free-api-adapters-v4"
+ENGINE_VERSION = "central-ai-settings-v5"
 MODEL_PANEL = 5
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -85,6 +102,10 @@ def init_store():
         return
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
+        settings=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=0").fetchone()
+        if settings and isinstance(settings[0],dict):
+            for k in AI_SETTINGS:
+                if k in settings[0]:AI_SETTINGS[k]=settings[0][k]
         for symbol, ident in IDS.items():
             row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=%s", (ident,)).fetchone()
             if row:
@@ -102,6 +123,23 @@ def persist(symbol):
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
                      (IDS[symbol], json.dumps(STATES[symbol], allow_nan=False)))
+
+def persist_settings(settings):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
+
+def settings_view():
+    return {**AI_SETTINGS,"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=24,
+            "paid_key_configured":bool(PAID_KEY and PAID_KEY!=EXPLABS),
+            "max_daily_usd":PAID_LIMIT if math.isfinite(PAID_LIMIT) and PAID_LIMIT>0 else 0,
+            "utc_day":dt.datetime.now(dt.timezone.utc).date().isoformat()}
+
+class AIControl(BaseModel):
+    free:StrictBool
+    paid:StrictBool
+    discovery:StrictBool
+    paid_budget:float=Field(default=0,ge=0)
+    approve_today:StrictBool=False
 
 def guard(auth):
     if len(TOKEN) < 24 or not secrets.compare_digest(auth or "", "Bearer " + TOKEN):
@@ -248,9 +286,9 @@ def text_model(row):
     kind=str(row.get("type","")).lower()
     return kind not in ("embedding","image","audio","video","rerank","speech","transcription")
 
-async def refresh_catalog(client):
+async def refresh_catalog(client, force=False):
     async with CATALOG_LOCK:
-        if CATALOG["updated"] and time.time()-CATALOG["updated"]<900:
+        if not force and CATALOG["updated"] and (not AI_SETTINGS["discovery"] or time.time()-CATALOG["updated"]<900):
             return
         if not EXPLABS:return
         try:
@@ -286,7 +324,7 @@ def unique_free():
 def choose_models(state,strategies):
     # Oldest attempted first: every eligible model gets a turn even if a
     # single market scan cannot finish the entire catalog before its deadline.
-    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time()]
+    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time()] if AI_SETTINGS["free"] else []
     attempts=state.setdefault("model_attempts",{})
     return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
 
@@ -436,22 +474,41 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             stop_reason="API limitiga yetildi; qolgan modellar navbatda"
             break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
-    # Prefer all available free alternatives. Paid use is a distinct, capped,
-    # owner-approved operation only after explicit quota exhaustion.
-    if sum(bool(v.get("strategies")) for v in votes)<4:
-        for v in list(votes):
-            if v.get("billing")!="APPROVAL_REQUIRED":continue
-            if not paid_approved():break
-            if decision_model(v["model"]):continue
-            bare=v["model"].removesuffix(":free")
-            if not any(x["id"]==bare and x["text"] for x in CATALOG["models"]):continue
-            response,why=await paid_fallback(client,v["model"],messages)
-            if response is None:
-                v["reason"]=why
-                continue
-            try:votes.append(parse(response,bare,"PAID_AUTHORIZED"))
-            except Exception:continue
-            if sum(bool(x.get("strategies")) for x in votes)>=4:break
+    # Explicit owner-approved paid mode supplements free votes, or works alone.
+    if paid_approved() and time.monotonic()+30<deadline:
+        global PAID_MODELS, PAID_DISCOVERED
+        try:
+            if not PAID_MODELS or time.time()-PAID_DISCOVERED>=900:
+                paid_catalog=await client.get(base+"/models",headers={"Authorization":"Bearer "+PAID_KEY},timeout=10)
+                paid_catalog.raise_for_status()
+                PAID_MODELS=[x["id"] for x in paid_catalog.json().get("data",[]) if isinstance(x,dict)
+                    and isinstance(x.get("id"),str) and not x["id"].endswith(":free") and text_model(x)
+                    and not decision_model(x["id"]) and isinstance(x.get("pricing"),dict)
+                    and all(isinstance(x["pricing"].get(k),(int,float)) for k in ("input_nano_usd_per_million_tokens","output_nano_usd_per_million_tokens"))]
+                PAID_DISCOVERED=time.time()
+            already={v["model"].removesuffix(":free").split("/")[-1] for v in votes if v.get("strategies")}
+            choices=sorted(set(PAID_MODELS),key=lambda m:(attempted.get(m,{}).get("time",0),m))
+            paid_count=0
+            for mid in choices:
+                if not paid_approved() or time.monotonic()+45>deadline or paid_count>=2:break
+                if mid.split("/")[-1] in already or COOLDOWN.get(mid,0)>time.time():continue
+                prior=attempted.get(mid,{})
+                attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
+                await asyncio.to_thread(persist,symbol)
+                paid_count+=1
+                response,why=await paid_fallback(client,mid,messages)
+                if response is None:
+                    result={"label":mid,"model":mid,"side":"UNAVAILABLE","reason":why,"billing":"PAID_BLOCKED"}
+                    COOLDOWN[mid]=time.time()+900
+                else:
+                    try:result=parse(response,mid,"PAID_AUTHORIZED")
+                    except Exception:result={"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Pullik AI javob formati mos emas","billing":"PAID_AUTHORIZED"}
+                votes.append(result)
+                rec=attempted[mid]
+                rec.update(status="OK" if result.get("strategies") else "UNAVAILABLE",reason=result.get("reason",""),successes=rec.get("successes",0)+int(bool(result.get("strategies"))))
+                if result.get("strategies"):already.add(mid.split("/")[-1])
+        except Exception:
+            state["model_coverage"]["note"]="Pullik katalog yoki xavfsizlik tekshiruvi bajarilmadi"
     return votes
 
 def advance(bar, symbol):
@@ -541,7 +598,7 @@ async def tick(symbol):
                     # Record the scan before making billable/limited external requests.
                     await asyncio.to_thread(persist,symbol)
                     strategies=STATE["strategies"]
-                    votes=await ai_votes(client,fs,candidate,symbol,strategies)
+                    votes=await ai_votes(client,fs,candidate,symbol,strategies) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
                     approved=[]
                     for key, setup in strategies.items():
@@ -635,7 +692,53 @@ async def state(symbol:str="XAU/USD"):
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL,"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":MODEL_PANEL,"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+
+@app.get("/api/ai-settings")
+async def read_ai_settings():
+    return JSONResponse(settings_view(),headers={"Cache-Control":"no-store"})
+
+@app.post("/api/ai-settings")
+async def write_ai_settings(body:AIControl,authorization:str|None=Header(default=None)):
+    guard(authorization)
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        today=dt.datetime.now(dt.timezone.utc).date().isoformat()
+        if body.paid:
+            if not body.approve_today:raise HTTPException(400,"Bugungi pullik xarajatni tasdiqlang")
+            if not PAID_KEY or PAID_KEY==EXPLABS:raise HTTPException(400,"Render’da alohida EXPLABS_PAID_API_KEY kerak")
+            if not math.isfinite(body.paid_budget) or not math.isfinite(PAID_LIMIT) or not 0<body.paid_budget<=PAID_LIMIT:
+                raise HTTPException(400,"Kunlik summa Render dagi AI_PAID_DAILY_USD chegarasidan oshmasin")
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    r=await client.get("https://api.experientiallabs.ai/api/v1/key",headers={"Authorization":"Bearer "+PAID_KEY})
+                    r.raise_for_status()
+                    info=r.json()["data"]
+                    cap=info.get("limit")
+                    if info.get("limit_reset")!="daily" or not isinstance(cap,(int,float)) or not 0<cap<=body.paid_budget:
+                        raise ValueError("cap")
+            except Exception:
+                raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
+        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0}
+        await asyncio.to_thread(persist_settings,updated)
+        AI_SETTINGS.update(updated)
+        for symbol,state in STATES.items():
+            state["pending"]=None
+            state["signal"]="WAIT"
+            state["votes"]=[]
+            state["strategies"]={}
+            state["engine_version"]=""
+            state["last_poll"]=0
+            state["note"]="AI sozlamalari yangilandi; keyingi tahlil kutilmoqda"
+            await asyncio.to_thread(persist,symbol)
+    return settings_view()
+
+@app.post("/api/ai-settings/discover")
+async def discover_now(authorization:str|None=Header(default=None)):
+    guard(authorization)
+    async with httpx.AsyncClient(timeout=15) as client:
+        await refresh_catalog(client,force=True)
+    return {"ok":not bool(CATALOG["error"]),"count":len(CATALOG["models"])}
 
 @app.post("/api/scan")
 async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
