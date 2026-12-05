@@ -21,11 +21,15 @@ MODEL_GROUPS = {
     "DeepSeek V4.1 Flash 1017": ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"],
     "Qwen3.8 27B": ["qwen3.8-27b", "qwen3.8-27b-instruct"],
 }
+SYMBOLS = ("XAU/USD", "BTC/USD")
+IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
-STATE = {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
+def new_state():
+    return {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
          "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
          "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
          "halted": False, "updated": None, "last_poll": 0}
+STATES = {symbol: new_state() for symbol in SYMBOLS}
 STORE_OK = False
 
 def utcnow():
@@ -40,26 +44,27 @@ def init_store():
         return
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
-        row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=1").fetchone()
-        if row:
-            STATE.update(row[0])
+        for symbol, ident in IDS.items():
+            row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=%s", (ident,)).fetchone()
+            if row:
+                STATES[symbol].update(row[0])
         STORE_OK = True
 
-def persist():
+def persist(symbol):
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
-        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (1,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-                     (json.dumps(STATE, allow_nan=False),))
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                     (IDS[symbol], json.dumps(STATES[symbol], allow_nan=False)))
 
 def guard(auth):
     if len(TOKEN) < 24 or not secrets.compare_digest(auth or "", "Bearer " + TOKEN):
         raise HTTPException(401, "Configure APP_TOKEN and authenticate")
 
-def entry(kind, **fields):
+def entry(STATE, kind, **fields):
     STATE["journal"] = ([{"time": utcnow().isoformat(), "kind": kind, **fields}] + STATE["journal"])[:150]
 
-async def candles(client):
+async def candles(client, symbol):
     r = await client.get("https://api.twelvedata.com/time_series", params={
-        "symbol": "XAU/USD", "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
+        "symbol": symbol, "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
     d = r.json()
     if r.status_code != 200 or not isinstance(d.get("values"), list):
         raise ValueError("Market feed unavailable")
@@ -117,13 +122,13 @@ def features(rows):
             "choch_proxy":bos!="WAIT" and bos!=previous,"fvg":fvg,"ob_proxy":ob,
             "support":lo,"resistance":hi,"recent_ohlc":rows[-8:]}
 
-async def ai_votes(client, fs, candidate):
+async def ai_votes(client, fs, candidate, symbol):
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
     resp=await client.get(base+"/models",headers=headers)
     resp.raise_for_status()
     allowed={x.get("id") for x in resp.json().get("data",[]) if isinstance(x,dict)}
-    payload=json.dumps({"symbol":"XAU/USD","closed_candle_features":fs,"rule_candidate":candidate})
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":fs,"rule_candidate":candidate})
     system=("You are an independent reviewer of a paper-trading signal. Use only supplied closed-candle data. "
             "No current news or prices are supplied; do not invent them. Return one JSON object only: "
             '{"side":"BUY|SELL|WAIT","reason":"short Uzbek explanation"}. '
@@ -148,7 +153,8 @@ async def ai_votes(client, fs, candidate):
             return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"Invalid or unavailable response"}
     return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
 
-def advance(bar):
+def advance(bar, symbol):
+    STATE = STATES[symbol]
     t,o,h,l,c=bar
     day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
     if STATE["day"]!=day:
@@ -161,26 +167,29 @@ def advance(bar):
         if hit_sl or hit_tp:
             # Stop wins an ambiguous bar; adverse opening gaps are included.
             price=(min(o,p["sl"]) if buy else max(o,p["sl"])) if hit_sl else p["tp"]
-            pnl=((price-p["entry"])*(1 if buy else -1)-0.30)*p["units"]
+            cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
+            pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry("SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2))
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2))
             STATE["position"]=None
     pending=STATE["pending"]
     if pending and t+300>pending["after"]:
         STATE["pending"]=None
         if time.time()-(t+300)>600 or t+300-pending["after"]>900:
-            entry("CANCEL",reason="Entry expired")
+            entry(STATE,"CANCEL",reason="Entry expired")
         elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and AUTO:
-            d=max(pending["atr"]*1.5,0.50)
-            qty=min(STATE["balance"]*.005/(d+.30),STATE["balance"]/c)
+            d=max(pending["atr"]*1.5,0.50 if symbol == "XAU/USD" else c*0.001)
+            cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
+            qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
             buy=pending["side"]=="BUY"
             STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300}
             STATE["day_trades"]+=1
-            entry("OPEN",**STATE["position"])
+            entry(STATE,"OPEN",**STATE["position"])
     STATE["last_bar"]=t
 
-async def tick():
+async def tick(symbol):
     global STORE_OK
+    STATE = STATES[symbol]
     async with LOCK:
         if not READY or not STORE_OK or STATE["halted"]:
             return
@@ -190,20 +199,20 @@ async def tick():
         STATE["last_poll"]=bucket
         try:
             async with httpx.AsyncClient(timeout=25) as client:
-                rows=await candles(client)
+                rows=await candles(client,symbol)
                 last=STATE["last_bar"]
                 new=[b for b in rows if b[0]>last] if last else [rows[-1]]
                 for b in new:
                     if last and b[0]-last!=300 and (STATE["position"] or STATE["pending"]):
                         STATE["halted"]=True
                         STATE["note"]="Market candle gap: paper execution halted for review"
-                        entry("HALT",reason=STATE["note"])
+                        entry(STATE,"HALT",reason=STATE["note"])
                         break
-                    advance(b)
+                    advance(b,symbol)
                     last=b[0]
                 STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                 if STATE["halted"]:
-                    await asyncio.to_thread(persist)
+                    await asyncio.to_thread(persist,symbol)
                     return
                 tf={"M5":rows,"M15":aggregate(rows,900),"H1":aggregate(rows,3600),"H4":aggregate(rows,14400)}
                 fs={k:features(v) for k,v in tf.items()}
@@ -215,31 +224,32 @@ async def tick():
                     if candidate=="WAIT" or any(fs[k]["trend"]!=candidate for k in ("H1","H4","M5")) or not (fs["M15"]["bos"]==candidate or fs["M15"]["fvg"] and fs["M15"]["fvg"]["side"]==candidate):
                         candidate="WAIT"
                     # Record the scan before making billable/limited external requests.
-                    await asyncio.to_thread(persist)
-                    votes=await ai_votes(client,fs,candidate)
+                    await asyncio.to_thread(persist,symbol)
+                    votes=await ai_votes(client,fs,candidate,symbol)
                     STATE["votes"]=votes
                     agreed=sum(v["side"]==candidate for v in votes)
                     signal=candidate if candidate!="WAIT" and agreed>=4 and not any(v["side"] in ("BUY","SELL") and v["side"]!=candidate for v in votes) else "WAIT"
                     STATE["signal"]=signal
                     STATE["note"]=f"{agreed}/5 votes for rule candidate {candidate}; not a win probability"
-                    entry("SIGNAL",side=signal,reason=STATE["note"])
+                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"])
                     if AUTO and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
                         STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time())}
                 STATE["updated"]=utcnow().isoformat()
-            await asyncio.to_thread(persist)
+            await asyncio.to_thread(persist,symbol)
         except Exception as exc:
             STATE["signal"]="WAIT"
             STATE["note"]="Analysis paused: "+type(exc).__name__+" (check market/API/DB settings)"
             STATE["pending"]=None
             try:
-                await asyncio.to_thread(persist)
+                await asyncio.to_thread(persist,symbol)
             except Exception:
                 STORE_OK=False
 
 async def worker():
     while True:
         if AUTO:
-            await tick()
+            for symbol in SYMBOLS:
+                await tick(symbol)
         await asyncio.sleep(30)
 
 @asynccontextmanager
@@ -247,7 +257,8 @@ async def lifespan(app):
     try:
         await asyncio.to_thread(init_store)
     except Exception:
-        STATE["note"]="Database unavailable"
+        for state in STATES.values():
+            state["note"]="Database unavailable"
     task=asyncio.create_task(worker())
     try:
         yield
@@ -262,18 +273,22 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":bool(AUTO and READY and STORE_OK and not STATE["halted"])}
+    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":bool(AUTO and READY and STORE_OK and not all(s["halted"] for s in STATES.values())), "symbols": list(SYMBOLS), "symbol_auto": {k:bool(AUTO and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
 
 @app.get("/api/state")
-async def state(authorization:str|None=Header(default=None)):
+async def state(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
     guard(authorization)
     async with LOCK:
-        return JSONResponse(STATE)
+        if symbol not in STATES:
+            raise HTTPException(400,"Unsupported symbol")
+        return JSONResponse({**STATES[symbol],"symbol":symbol})
 
 @app.post("/api/scan")
-async def scan(authorization:str|None=Header(default=None)):
+async def scan(symbol:str="XAU/USD", authorization:str|None=Header(default=None)):
     guard(authorization)
     if not READY or not STORE_OK:
         raise HTTPException(503,"Configure market, AI, and database credentials")
-    await tick()
+    if symbol not in STATES:
+        raise HTTPException(400,"Unsupported symbol")
+    await tick(symbol)
     return {"ok":True}
