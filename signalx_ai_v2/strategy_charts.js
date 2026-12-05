@@ -8,6 +8,7 @@ const finite=Number.isFinite;
 const fmt=v=>finite(v)?v.toFixed(2):'—';
 const stamp=t=>t?new Date(typeof t==='number'?t*1000:t).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent',hour12:false}):'—';
 const clock=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Asia/Tashkent',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const tick=(t,type)=>{const d=new Date(t*1000),z={timeZone:'Asia/Tashkent'};return type===0?d.toLocaleString('en-GB',{...z,year:'numeric'}):type===1?d.toLocaleString('en-GB',{...z,month:'short'}):type===2?d.toLocaleString('en-GB',{...z,day:'2-digit',month:'short'}):d.toLocaleString('en-GB',{...z,hour:'2-digit',minute:'2-digit',hour12:false});};
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
 let retryTimer=null,activeRequest=null;
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
@@ -72,7 +73,7 @@ function clean(){
 function leave(){generation++;scope='';busy=false;lastRequest=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
- chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:clock},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
+ chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
  candle=chart.addSeries(L.CandlestickSeries,{upColor:chartColors.green,downColor:chartColors.red,borderVisible:false,wickUpColor:chartColors.green,wickDownColor:chartColors.red,priceFormat:{type:'price',precision:2,minMove:.01}});
  primitive=new AnalysisPrimitive();candle.attachPrimitive(primitive);
  markerApi=L.createSeriesMarkers(candle,[]);
@@ -146,7 +147,7 @@ function draw(p,L){
    }
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
- const side=historical?historical.side:p.halted?'WAIT':st.signal;
+ const side=historical?historical.side:(p.halted||p.market_closed)?'WAIT':st.signal;
  const confirmed=['BUY','SELL'].includes(side);
  if(confirmed){const suffix=historical?' · tarix':'';
    line(levels.entry,'ENTRY'+suffix,chartColors.gold,scopeStart,null,false);
@@ -165,11 +166,12 @@ function draw(p,L){
  $('lw-signal').textContent=historical?historical.side+' · TARIX':confirmed?side+' · AI TASDIQ':'WAIT';
  $('lw-signal').className='lw-signal '+(confirmed?side:'WAIT');
  const age=finite(p.candle_close)?(Date.now()/1000-p.candle_close):Infinity;
- const timing=p.halted?'Ijro to‘xtatilgan':age>Math.max(600,frameSeconds(p.timeframe)*2)?'Eski / oxirgi yopilgan sham':'Yopilgan sham';
+ const timing=p.market_closed?'BOZOR YOPIQ · oxirgi sessiya':p.halted?'Ijro to‘xtatilgan':age>Math.max(600,frameSeconds(p.timeframe)*2)?'Eski / oxirgi yopilgan sham':'Yopilgan sham';
  $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham':'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
+ if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
  if(p.strategy==='technical')$('lw-legend').textContent+=' EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  requestFrame=picked;
 }
