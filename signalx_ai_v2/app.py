@@ -670,7 +670,14 @@ async def tick(symbol):
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    STATE["note"]="AI tasdig‘i: "+(", ".join(STRATEGIES[k] for k in approved) if approved else "yetarli emas") + (" | Qarama-qarshi signal bloklandi" if len(directions)>1 else "")
+                    if approved:
+                        STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k] for k in approved)+(" | Qarama-qarshi signal bloklandi" if len(directions)>1 else "")
+                    elif total<MIN_AI_MODELS:
+                        STATE["note"]="AI modellari yetarli emas; kamida 2 ta yoqilgan model kerak"
+                    elif all(v["candidate"]=="WAIT" for v in strategies.values()):
+                        STATE["note"]="WAIT: texnik kirish shartlari bajarilmagan; AI mosligi savdo signali emas"
+                    else:
+                        STATE["note"]=f"AI tasdig‘i yetarli emas: {total} ta yoqilgan modeldan {required} ta mos ovoz talab qilinadi"
                     entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved)
                     if AUTO and new_scan and signal!="WAIT" and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
                         STATE["pending"]={"side":signal,"atr":fs["M15"]["atr"],"after":int(time.time()),"strategies":approved}
