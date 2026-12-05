@@ -803,6 +803,7 @@ async def tick(symbol):
                     advance(b,symbol)
                     last=b[0]
                 STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                STATE["chart_series"]={"M5":rows[-320:]}
                 if STATE["halted"]:
                     await asyncio.to_thread(persist,symbol)
                     return
@@ -810,6 +811,8 @@ async def tick(symbol):
                 frames=set(configured.values())
                 for frame in list(frames):frames.update(trend_context(frame))
                 tf,ends=await timeframe_data(client,symbol,rows,frames)
+                # Dashboard consumes only the existing closed-candle feed; no extra market requests.
+                STATE["chart_series"].update({k:v[-320:] for k,v in tf.items() if v})
                 fs={k:features(v) for k,v in tf.items() if len(v)>=24}
                 STATE["features"]=fs
                 previous=STATE.get("strategies",{})
@@ -1036,6 +1039,7 @@ async def state(symbol:str="XAU/USD"):
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
+        view["chart_series"]=s.get("chart_series",{})
         view["autotrade"]=autotrade_view()
         view["strategy_timeframes"]=configured_timeframes(s)
         view["timeframes"]=list(TIMEFRAMES)
