@@ -10,6 +10,46 @@ from fastapi.responses import FileResponse, JSONResponse
 ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
+PAID_DATE = os.getenv("AI_PAID_APPROVAL_UTC", "").strip()
+try:
+    PAID_LIMIT = float(os.getenv("AI_PAID_DAILY_USD", "0"))
+except ValueError:
+    PAID_LIMIT = 0.0
+PAID_LOCK = asyncio.Lock()
+FREE_EXHAUSTED = {"free_limit_reached", "promo_credits_now"}
+
+def paid_approved():
+    return bool(PAID_KEY and PAID_KEY != EXPLABS and PAID_DATE == dt.datetime.now(dt.timezone.utc).date().isoformat()
+                and math.isfinite(PAID_LIMIT) and PAID_LIMIT > 0)
+
+async def paid_fallback(client, free_model, messages):
+    # Only the owner can authorize via server env; the public UI cannot spend.
+    if not paid_approved():
+        return None, "Pullik rejim uchun egasining ruxsati kerak"
+    async with PAID_LOCK:
+        if not paid_approved():
+            return None, "Pullik ruxsat muddati tugagan"
+        headers = {"Authorization": "Bearer " + PAID_KEY}
+        try:
+            cap = await client.get("https://api.experientiallabs.ai/api/v1/key", headers=headers, timeout=10)
+            cap.raise_for_status()
+            info = cap.json()["data"]
+            limit, remaining = info.get("limit"), info.get("limit_remaining")
+            if (info.get("limit_reset") != "daily" or not isinstance(limit,(float,int))
+                or isinstance(limit,bool) or not math.isfinite(limit) or not 0 < limit <= PAID_LIMIT
+                or not isinstance(remaining,(int,float)) or not math.isfinite(remaining) or remaining <= 0):
+                return None, "Provayderdagi kunlik xarajat limiti tekshiruvdan o‘tmadi"
+            if not paid_approved():
+                return None, "Pullik ruxsat muddati tugagan"
+            paid_model = free_model.removesuffix(":free")
+            response = await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers=headers,
+                        json={"model":paid_model,"messages":messages,"max_tokens":300},timeout=35)
+            if response.status_code != 200:
+                return None, "Pullik API xatosi: " + str(response.status_code)
+            return response, None
+        except Exception:
+            return None, "Pullik so‘rov tekshiruvdan o‘tmadi yoki javob bermadi"
 DB = os.getenv("DATABASE_URL", "").strip()
 TOKEN = os.getenv("APP_TOKEN", "").strip()
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
@@ -147,9 +187,23 @@ async def ai_votes(client, fs, candidate, symbol):
         if not model:
             return {"label":label,"model":None,"side":"UNAVAILABLE","reason":"Ushbu tarif uchun bepul API yo‘nalishi topilmadi"}
         try:
-            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":[{"role":"system","content":system},{"role":"user","content":payload}]},timeout=35)
+            messages=[{"role":"system","content":system},{"role":"user","content":payload}]
+            billing="FREE"
+            r=await client.post(base+"/chat/completions",headers=headers,json={"model":model,"messages":messages,"max_tokens":300},timeout=35)
             if r.status_code!=200:
-                return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code)}
+                try:
+                    error=r.json().get("error",{})
+                    code=error.get("code","") if isinstance(error,dict) else ""
+                except ValueError:
+                    code=""
+                if code in FREE_EXHAUSTED:
+                    fallback, why=await paid_fallback(client,model,messages)
+                    if fallback is None:
+                        return {"label":label,"model":model,"side":"UNAVAILABLE","reason":why,"billing":"APPROVAL_REQUIRED","error_code":code}
+                    r=fallback
+                    billing="PAID_AUTHORIZED"
+                else:
+                    return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code),"billing":"FREE"}
             answer=r.json()["choices"][0]["message"]["content"].strip()
             if answer.startswith("\x60\x60\x60"):
                 answer=answer.split("\n",1)[1].rsplit("\x60\x60\x60",1)[0].strip()
@@ -157,7 +211,7 @@ async def ai_votes(client, fs, candidate, symbol):
             side=obj.get("side")
             if side not in ("BUY","SELL","WAIT"):
                 raise ValueError("invalid vote")
-            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240]}
+            return {"label":label,"model":model,"side":side,"reason":str(obj.get("reason",""))[:240],"billing":billing}
         except Exception:
             return {"label":label,"model":model,"side":"UNAVAILABLE","reason":"AI javobi yaroqsiz yoki vaqtincha mavjud emas"}
     return await asyncio.gather(*(ask(k,v) for k,v in MODEL_GROUPS.items()))
