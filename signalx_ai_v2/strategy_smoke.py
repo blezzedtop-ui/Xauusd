@@ -1,0 +1,48 @@
+"""Offline deterministic smoke test of strategy logic; no credentials or market requests."""
+import ast
+import json
+import math
+import random
+from pathlib import Path
+
+tree=ast.parse(Path("app.py").read_text())
+names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes"}
+nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+ns={"math":math,"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
+    "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
+    "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}}
+exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
+def candles(n,seed,drift,scale):
+    rng=random.Random(seed)
+    rows=[];c=2000.0
+    for i in range(n):
+        o=c;c=max(10,o+drift+rng.uniform(-scale,scale))
+        rows.append([1700000000+i*300,o,max(o,c)+rng.random()*scale,min(o,c)-rng.random()*scale,c])
+    return rows
+assert ns["configured_timeframes"]({})["ict"]=="M5"
+assert ns["configured_timeframes"]({"strategy_timeframes":{"ict":"M1"}})["ict"]=="M1"
+for length in (24,50,199,200,250,400):
+    for seed in range(12):
+        for drift in (-.3,0,.3):
+            tf={k:candles(length,seed+i,drift,1.0) for i,k in enumerate(("M5","M15","H1","H4"))}
+            fs={k:ns["features"](rows) for k,rows in tf.items()}
+            for entry in ("M5","M15","H1"):
+                output=ns["strategy_set"](tf,fs,entry,("H1","H4"))
+                assert set(output)==set(ns["STRATEGIES"])
+                json.dumps(output,allow_nan=False)
+                for item in output.values():
+                    assert item["candidate"] in ("BUY","SELL","WAIT")
+                    assert item["signal"]=="WAIT"
+                    lv=item["levels"]
+                    if item["candidate"]=="BUY":assert lv["sl"]<lv["entry"]<lv["tp1"]<lv["tp2"]
+                    if item["candidate"]=="SELL":assert lv["sl"]>lv["entry"]>lv["tp1"]>lv["tp2"]
+                    if item["candidate"]=="WAIT":assert "entry" not in lv
+                if length<200:
+                    assert output["technical"]["levels"]["ema200"] is None
+                    assert output["technical"]["candidate"]=="WAIT"
+for price in (0.1,100,4000):
+    flat=[[1700000000+i*300,price,price,price,price] for i in range(250)]
+    tf={"M5":flat,"H1":flat,"H4":flat};fs={k:ns["features"](v) for k,v in tf.items()}
+    result=ns["strategy_set"](tf,fs,"M5",("H1","H4"))
+    assert all(x["candidate"]=="WAIT" for x in result.values())
+print("Strategy V3 smoke checks passed (synthetic data only; no profitability claims).")
