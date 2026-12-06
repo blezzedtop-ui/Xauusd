@@ -207,6 +207,16 @@ with patch.dict(pro_pilot.os.environ,oneai_env,clear=True):
     with patch.dict(pro_pilot.os.environ,{"ONEAIAPIKEY_GLM_MODEL":"z-ai-glm-5.3-flash"}):
         assert next(p for p in pro_pilot.providers() if p["id"]=="oneai_glm")["status"]=="BLOCKED_FREE_POLICY"
 print("Four One AI free models, shared request lane and paid model blocking passed.")
+# The main AI Modellar page must receive external providers independently of the Experiential catalog.
+app_text=Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+model_endpoint=next(n for n in ast.parse(app_text).body if isinstance(n,ast.AsyncFunctionDef) and n.name=="model_catalog")
+assert any(isinstance(n,ast.Constant) and n.value=="external_providers" for n in ast.walk(model_endpoint))
+model_html=Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+assert model_html.count('id="external-model-rows"')==1
+assert "catalog.external_providers" in model_html and "paintExternalModels();" in model_html
+assert "Hali sinalmagan" in model_html
+print("Main AI model catalog external provider visibility checks passed.")
+
 
 
 # Regression: a provider's qualitative confidence must not expose raw JSON.
