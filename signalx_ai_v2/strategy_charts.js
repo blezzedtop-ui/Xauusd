@@ -10,7 +10,21 @@ const stamp=t=>t?new Date(typeof t==='number'?t*1000:t).toLocaleString('uz-UZ',{
 const clock=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Asia/Tashkent',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const tick=(t,type)=>{const d=new Date(t*1000),z={timeZone:'Asia/Tashkent'};return type===0?d.toLocaleString('en-GB',{...z,year:'numeric'}):type===1?d.toLocaleString('en-GB',{...z,month:'short'}):type===2?d.toLocaleString('en-GB',{...z,day:'2-digit',month:'short'}):d.toLocaleString('en-GB',{...z,hour:'2-digit',minute:'2-digit',hour12:false});};
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
-let retryTimer=null,activeRequest=null;
+let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
+function refreshAITrend(p,L,fetcher,g){
+ if(p.strategy!=='trendline'||!p.bars?.length||!p.candle_close)return;
+ if(aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
+ if(aiRequest||Date.now()-aiRequestedAt<20000)return;
+ aiRequestedAt=Date.now();const controller=new AbortController();aiRequest=controller;
+ const timeout=setTimeout(()=>controller.abort(),65000);
+ (async()=>{try{
+   const res=await fetcher('/api/strategy-chart/ai-trendlines?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{method:'POST',signal:controller.signal});
+   if(!res.ok)throw Error('AI request failed');const result=await res.json();
+   if(g!==generation||lastPayload?.candle_close!==p.candle_close)return;
+   aiTrend=result.candle_close===p.candle_close?result:{status:'AI_WAIT',candle_close:p.candle_close,lines:[]};
+ }catch(e){if(g===generation&&lastPayload?.candle_close===p.candle_close)aiTrend={status:'AI_UNAVAILABLE',candle_close:p.candle_close,lines:[]};}
+ finally{clearTimeout(timeout);if(aiRequest===controller)aiRequest=null;if(g===generation&&lastPayload)draw(lastPayload,L);}})();
+}
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
 function libraryLoad(){
  if(window.LightweightCharts)return Promise.resolve(window.LightweightCharts);
@@ -54,7 +68,7 @@ class AnalysisPrimitive{
        if(endY===null||!finite(endY))continue;
        ctx.beginPath();ctx.strokeStyle=it.color;ctx.lineWidth=it.width||1.2;ctx.setLineDash(it.dash?[5,4]:[]);
        ctx.moveTo(x1,y);ctx.lineTo(x2,endY);ctx.stroke();ctx.setLineDash([]);
-       if(it.label&&y>=0&&y<=size.height){
+       if(it.label&&(it.kind==='slope'?endY:y)>=0&&(it.kind==='slope'?endY:y)<=size.height){
          const label=it.label+(it.value?' '+fmt(it.price):'');
          const labelW=ctx.measureText(label).width+10;
          const lx=it.kind==='slope'?Math.max(4,Math.min(size.width-labelW-3,x2-labelW)):Math.max(4,size.width-labelW-5);
@@ -70,7 +84,7 @@ function clean(){
  if(chart){chart.remove();chart=null;}
  candle=null;primitive=null;markerApi=null;emaSeries=[];lastPayload=null;lastBarsKey='';lastDrawKey='';requestFrame='';picked='current';hadBars=false;
 }
-function leave(){generation++;scope='';busy=false;lastRequest=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
+function leave(){generation++;scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
  chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
@@ -121,12 +135,22 @@ function draw(p,L){
    line(levels.pivot,'PIVOT',chartColors.gold);line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
- if(p.strategy==='trendline'&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
+ let activeTrendDrawn=false,activeTrendUp=null,structure=[];
+ if(p.strategy==='trendline'&&historical&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
+     activeTrendDrawn=true;activeTrendUp=levels.anchor2_price>levels.anchor1_price;
      items.push({kind:'slope',start:a,end:b,price:levels.anchor1_price,price2:levels.anchor2_price,color,width:2});
      if(current!==null&&finite(levels.trendline_now))items.push({kind:'slope',start:b,end:current,price:levels.anchor2_price,price2:levels.trendline_now,color,width:2,label:'TRENDLINE'});
+   }
+ }
+ // Structural overlays are not signals and remain available in WAIT.
+ if(p.strategy==='trendline'&&!historical){
+   structure=aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
+   for(const t of structure){
+     const color=t.dist>2?(t.up?'#30d59a88':'#f2788688'):(t.up?chartColors.green:chartColors.red);
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.touches>=3?2:1.5,dash:t.touches<3,label:'AI '+(p.timeframe||'')+' '+(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch'});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -149,6 +173,7 @@ function draw(p,L){
    }
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
+ if(p.strategy!=='trendline'||historical){const panel=$('lw-ai-trend-panel');if(panel)panel.hidden=true;}
  const side=historical?historical.side:(p.halted||p.market_closed)?'WAIT':st.signal;
  const confirmed=['BUY','SELL'].includes(side);
  if(confirmed){const suffix=historical?' · tarix':'';
@@ -173,15 +198,24 @@ function draw(p,L){
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
- if(p.strategy==='trendline'&&!historical){$('lw-legend').textContent=finite(levels.anchor1_price)?'Faol trendline V2 · '+levels.touches+' touch · '+levels.distance_atr.toFixed(2)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'Faol trendline yo‘q · yaqinlik, 3 touch va sifat filtrlari. WAIT.';}
- if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
+ if(p.strategy==='trendline'&&!historical){
+   const result=aiTrend?.candle_close===p.candle_close?aiTrend:null;
+   const tradeText=confirmed?'AI tasdiqlangan savdo rejasi':'Savdo signali WAIT';
+   const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.up?'support':'resistance')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
+   $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
+   const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');
+   if(panel&&source&&cards){panel.hidden=false;source.textContent=visualText+(result?.provider?' · Provider: '+result.provider:'');cards.replaceChildren();
+     for(const t of structure){const el=document.createElement('div');el.className='tile';const title=document.createElement('strong');title.style.color=t.up?chartColors.green:chartColors.red;title.textContent=(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch';const details=document.createElement('p');details.className='muted';details.textContent='A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Joriy: '+fmt(t.price2)+' · '+fmt(t.dist)+' ATR';el.append(title,details);cards.append(el);}
+   }
+ }
+ if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
  requestFrame=picked;
 }
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
 async function render(symbol,strategy,timeframe,fetcher){
  const next=symbol+':'+strategy+':'+timeframe;
- if(scope!==next){leave();scope=next;$('lw-empty').hidden=false;$('lw-empty-text').textContent='Grafik ma’lumotlari yuklanmoqda…';$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';}
+ if(scope!==next){leave();scope=next;$('lw-empty').hidden=false;$('lw-empty-text').textContent='Grafik ma’lumotlari yuklanmoqda…';$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';if(strategy==='trendline'){const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');if(panel)panel.hidden=false;if(source)source.textContent='Tanlangan timeframe AI tahlili kutilmoqda';cards?.replaceChildren();}}
  if(busy||Date.now()-lastRequest<5000)return;
  clearTimeout(retryTimer);retryTimer=null;busy=true;lastRequest=Date.now();const g=generation;let delay=5000;
  try{
@@ -191,7 +225,7 @@ async function render(symbol,strategy,timeframe,fetcher){
    if(!res.ok)throw Error('Grafik ma’lumoti mavjud emas');
    const p=await res.json();if(g!==generation)return;
    if(p.symbol!==symbol||p.strategy!==strategy||p.timeframe!==timeframe){$('lw-status').textContent='Tanlangan timeframe uchun yangi ma’lumot kutilmoqda.';return;}
-   lastPayload=p;draw(p,L);delay=barsOf(p).length?15000:5000;
+   lastPayload=p;draw(p,L);refreshAITrend(p,L,fetcher,g);delay=barsOf(p).length?15000:5000;
  }catch(e){if(g===generation){$('lw-status').textContent='Ma’lumot olinmadi; avtomatik qayta tekshirilmoqda.';if(!hadBars){$('lw-empty').hidden=false;$('lw-empty-text').textContent='Server ma’lumoti kutilmoqda…';}}}
  finally{if(g===generation){busy=false;retryTimer=setTimeout(()=>render(symbol,strategy,timeframe,fetcher),delay+100);}}
 }
