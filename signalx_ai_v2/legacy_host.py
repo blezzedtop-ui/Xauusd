@@ -1,0 +1,146 @@
+"""Supervisor and HTTP proxy for the original SignalX application.
+The parent owns the session, the child binds loopback, and real orders stay off.
+"""
+import asyncio, os, re, secrets, sys, time
+from pathlib import Path
+from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
+import httpx
+import psycopg
+from fastapi.responses import HTMLResponse, JSONResponse, Response, RedirectResponse
+
+ROOT=Path(__file__).resolve().parent
+LEGACY_ROOT=ROOT/"legacy"
+CHILD_URL="http://127.0.0.1:18761"
+BRIDGE_TOKEN=secrets.token_urlsafe(48)
+INTERNAL_AUTH=secrets.token_urlsafe(48)
+CHILD=None
+STATUS="initializing"
+SEM=asyncio.Semaphore(6)
+SCHEMA="signalx_legacy"
+# A single shared API key for each explicitly permitted free provider.
+PROVIDER_ENV={
+ "groq":("GROQ_API_KEY","GROQ_MODEL"),"groq_qwen":("GROQ_API_KEY","GROQ_QWEN_MODEL"),
+ "gemini":("GEMINI_API_KEY","GEMINI_MODEL"),"openrouter":("OPENROUTER_API_KEY","OPENROUTER_MODEL"),
+ "mistral":("MISTRAL_API_KEY","MISTRAL_MODEL"),"cerebras":("CEREBRAS_API_KEY","CEREBRAS_MODEL")}
+def isolated_url(db):
+    parts=urlsplit(db.replace("postgresql+psycopg://","postgresql://",1).replace("postgres://","postgresql://",1))
+    if parts.scheme!="postgresql":raise RuntimeError("PostgreSQL required")
+    query=dict(parse_qsl(parts.query,keep_blank_values=True))
+    query["options"]="-csearch_path="+SCHEMA
+    return urlunsplit((parts.scheme,parts.netloc,parts.path,urlencode(query),parts.fragment))
+def prepare(db):
+    db=db.replace("postgresql+psycopg://","postgresql://",1).replace("postgres://","postgresql://",1)
+    with psycopg.connect(db,connect_timeout=8) as conn:
+        conn.execute("CREATE SCHEMA IF NOT EXISTS signalx_legacy")
+    isolated=isolated_url(db)
+    # Fail closed before legacy ORM performs ANY migrations.
+    with psycopg.connect(isolated,connect_timeout=8) as conn:
+        if conn.execute("SELECT current_schema()").fetchone()[0]!=SCHEMA:raise RuntimeError("Legacy schema isolation failed")
+    return isolated
+def child_env(db):
+    env={k:v for k,v in os.environ.items() if k in {"PATH","HOME","LANG","LC_ALL","TZ","SSL_CERT_FILE","SSL_CERT_DIR","PYTHONUNBUFFERED","PYTHONDONTWRITEBYTECODE"}}
+    env.update(DATABASE_URL=db,ADMIN_LOGIN="signalx_owner",ADMIN_PASSWORD=secrets.token_urlsafe(48),
+        SECRET_KEY=secrets.token_urlsafe(64),AUTOTRADE_INTERNAL_TOKEN=INTERNAL_AUTH,
+        MT5_BRIDGE_TOKEN=secrets.token_urlsafe(64),MT5_AUTO_TRADING="false",AUTO_ENTRY_ENABLED="false",
+        ALLOW_DEMO="false",ENABLE_API_DOCS="false",LEGACY_BRIDGE_TOKEN=BRIDGE_TOKEN,
+        LEGACY_PARENT_URL="http://127.0.0.1:"+str(int(os.getenv("PORT","8000"))),
+        AI_PROVIDER="auto",AI_ROUTER_MODE="score",TV_CANDLE_CACHE_TTL="15",RATE_LIMIT_MAX_REQUESTS="300")
+    approved={x.strip().lower() for x in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
+    selected=[]
+    for p,keys in PROVIDER_ENV.items():
+        if p not in approved:continue
+        if p=="openrouter":
+            model=os.getenv("OPENROUTER_MODEL","openrouter/free")
+            if model!="openrouter/free" and not model.endswith(":free"):continue
+        if not os.getenv(keys[0]):continue
+        for k in keys:
+            if os.getenv(k):env[k]=os.environ[k]
+        selected.append(p)
+    # Groq and Qwen share a key; only approved routes appear in fallback order.
+    env["AI_FALLBACK_ORDER"]=",".join(selected)
+    # No secrets from the new terminal other than the isolated DB connection.
+    return env
+
+async def supervise(db):
+    global CHILD,STATUS
+    while True:
+        try:
+            STATUS="initializing database"
+            isolated=await asyncio.to_thread(prepare,db)
+            STATUS="starting original backend"
+            CHILD=await asyncio.create_subprocess_exec(sys.executable,"-m","uvicorn","legacy_boot:app",
+                "--host","127.0.0.1","--port","18761","--no-access-log",
+                cwd=str(LEGACY_ROOT),env=child_env(isolated),
+                stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+            STATUS="starting"
+            for _ in range(30):
+                if CHILD.returncode is not None:break
+                try:
+                    async with httpx.AsyncClient(timeout=2) as client:
+                        r=await client.get(CHILD_URL+"/api/health")
+                    if r.status_code==200:STATUS="ready";break
+                except httpx.HTTPError:pass
+                await asyncio.sleep(1)
+            if STATUS!="ready":STATUS="legacy startup failed";CHILD.terminate()
+            await CHILD.wait()
+            STATUS="legacy backend stopped"
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            STATUS="legacy initialization failed: "+type(exc).__name__
+        finally:
+            if CHILD and CHILD.returncode is None:
+                try:
+                    CHILD.terminate();await asyncio.wait_for(CHILD.wait(),timeout=5)
+                except Exception:
+                    try:CHILD.kill()
+                    except ProcessLookupError:pass
+            CHILD=None
+        await asyncio.sleep(60)
+
+STATIC={"","app.js","config.js","signalx-premium-theme.css","signalx-master-clean.css","manifest.webmanifest"}
+def permitted(path,method):
+    if ".." in path or "\\" in path or any(ord(c)<32 for c in path):return False
+    if method in ("GET","HEAD"):
+        if path in STATIC or path.startswith("assets/"):return True
+        if path in ("api/auth/me","api/auth/sessions","api/health"):return True
+        # No bearer-token bridge, raw diagnostics, pair codes or order polling.
+        if path.startswith("api/v1/mt5"):
+            return path in ("api/v1/mt5/status","api/v1/mt5/gateway/accounts","api/v1/mt5/gateway/ui","api/v1/mt5/gateway/health")
+        return path.startswith(("api/v1/","api/v2/")) and not path.startswith(("api/v1/ws/","api/v1/mt5/"))
+    if method=="POST":
+        return path in ("api/v1/ai/chat","api/v1/ai/providers/control","api/v1/signals/save","api/v1/signals/save-advanced","api/v1/signals/record-module","api/v2/signal-history/refresh")
+    return False
+
+def page_html(html):
+    # API base is scoped, and the browser never receives the internal bearer.
+    banner='<div style="position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#0b1420;color:#f0c979;border:1px solid #d4ae60;padding:10px 14px;border-radius:9px;font:13px system-ui"><a href="/" style="color:#f0c979;text-decoration:none">← SignalX AI</a> · PRO · MT5 OFF</div>'
+    script='<script>window.API_BASE_URL=location.origin+"/pro";localStorage.setItem("trading_token","session-only");</script>'
+    html=html.replace("<head>","<head>"+script,1)
+    # Gateway HTML uses an absolute API path; scope it as well.
+    html=html.replace("fetch('/api/","fetch('/pro/api/").replace('fetch("/api/','fetch("/pro/api/')
+    if "</body>" in html:html=html.replace("</body>",banner+"</body>",1)
+    else:html+=banner
+    return html
+
+async def proxy(request,path,market_closed=False):
+    method=request.method.upper();path=path.lstrip("/")
+    if not permitted(path,method):
+        return JSONResponse({"detail":"PRO: real MT5/AutoTrade va eski autentifikatsiya bloklangan; umumiy SignalX sessiyasi ishlatiladi."},status_code=403)
+    if method=="POST" and market_closed and path.startswith(("api/v1/signals/","api/v2/signal-history/")):
+        return JSONResponse({"detail":"XAU/USD bozori yopiq; yangi signal saqlanmaydi."},status_code=409)
+    if STATUS!="ready":
+        if not path:return HTMLResponse('<!doctype html><meta name="viewport" content="width=device-width"><body style="background:#0d1926;color:#e6c782;font:16px system-ui;padding:24px"><h2>SignalX PRO</h2><p>Eski backend tayyorlanmagan: '+STATUS+'</p><p><a style="color:#e6c782" href="/pro/">Qayta tekshirish</a> · <a style="color:#e6c782" href="/">SignalX AI</a></p></body>',status_code=503)
+        return JSONResponse({"detail":"PRO backend unavailable","status":STATUS},status_code=503)
+    raw=await request.body() if method=="POST" else b""
+    if len(raw)>128*1024:return JSONResponse({"detail":"Request too large"},status_code=413)
+    headers={"Authorization":"Bearer "+INTERNAL_AUTH}
+    if method=="POST":headers["Content-Type"]="application/json"
+    async with SEM:
+        try:
+            async with httpx.AsyncClient(timeout=65,follow_redirects=False) as client:
+                r=await client.request(method,CHILD_URL+"/"+path,params=list(request.query_params.multi_items()),content=raw,headers=headers)
+        except httpx.HTTPError:return JSONResponse({"detail":"PRO backend timeout or unavailable"},status_code=503)
+    ct=r.headers.get("content-type","application/octet-stream")
+    if r.is_redirect:return JSONResponse({"detail":"Legacy redirect disabled"},status_code=403)
+    if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text))
+    return Response(content=r.content,status_code=r.status_code,headers={"Content-Type":ct})
