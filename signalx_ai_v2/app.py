@@ -1564,6 +1564,7 @@ def live_chart_snapshot(symbol,frame,feed,now):
     rows=feed.get("bars",[]);closed=feed.get("close")
     sec=TIMEFRAMES[frame][1]
     if not rows or not closed or sec>86400:return result
+    if q["timestamp"]<closed:return result
     # Use the last official candle's time grid; do not fabricate skipped bars.
     origin=rows[-1][0];start=origin+((q["timestamp"]-origin)//sec)*sec
     if start<closed or start<=origin or not start<=now<start+sec:return result
@@ -1585,7 +1586,7 @@ async def live_quote_worker():
             async with connect("wss://ws.twelvedata.com/v1/quotes/price",additional_headers={"X-TD-APIKEY":MARKET},open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
                 await ws.send(json.dumps({"action":"subscribe","params":{"symbols":",".join(SYMBOLS)}}))
                 deadline=time.monotonic()+10
-                subscribed=False
+                subscribed=False;seen_ticks=set()
                 while True:
                     wait=max(.1,deadline-time.monotonic())
                     try:raw=await asyncio.wait_for(ws.recv(),timeout=wait)
@@ -1601,6 +1602,9 @@ async def live_quote_worker():
                         if not subscribed:
                             delay=300;break
                     if record_live_tick(event,time.time()):
+                        sym=event['symbol']
+                        if sym not in seen_ticks and time.time()-LIVE_QUOTES[sym]['timestamp']<=30:
+                            seen_ticks.add(sym);print('LIVE_CHART_FIRST_FRESH_TICK '+sym,flush=True)
                         if not subscribed:subscribed=True
                         delay=5
                     if time.monotonic()>=deadline:
