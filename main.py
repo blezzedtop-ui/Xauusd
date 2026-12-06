@@ -2061,6 +2061,17 @@ async def _td_cached_bars(symbol: str, interval: str, limit: int):
         TD_FALLBACK_CACHE[key] = (asyncio.get_running_loop().time(), data)
         return data[-limit:]
 
+async def _twelve_startup_probe():
+    if not TWELVE_DATA_API_KEY:
+        return
+    import logging
+    logger = logging.getLogger("uvicorn.error")
+    try:
+        rows = await _td_cached_bars("XAU/USD", "5min", 2)
+        logger.info("Twelve Data XAU/USD M5 probe OK rows=%d last_candle=%s", len(rows), rows[-1]["time"])
+    except Exception as exc:
+        logger.warning("Twelve Data XAU/USD M5 probe failed: %s", str(exc)[:160] if isinstance(exc, MarketDataError) else type(exc).__name__)
+
 async def market_bars(symbol: str, interval: str, limit: int):
     key = (clean_symbol(symbol), validate_interval(interval))
     now = asyncio.get_running_loop().time()
@@ -4802,6 +4813,9 @@ def _queue_autotrade_order(*, symbol: str, source: str, interval: str, direction
     """
     if not MT5_AUTO_TRADING or _autotrade_source_excluded(source):
         return None
+    # Do not queue demo trades while the chart is using a fallback feed.
+    if TV_FALLBACK_UNTIL.get((clean_symbol(symbol), validate_interval(interval)), 0) > asyncio.get_running_loop().time():
+        return None
     # M1 is analysis/history-only. Never allow 1-minute signals into AutoTrade.
     if str(interval).strip().lower() in {"1min", "1m", "m1"}:
         print(f"[AUTO TRADE QUEUE] M1 BLOCKED market={symbol} source={source} tf={interval}")
@@ -5292,6 +5306,7 @@ async def _start_autotrade_worker() -> None:
     # ON immediately resumes signal generation without a redeploy.
     asyncio.create_task(_autotrade_worker())
     asyncio.create_task(experiential.startup_probe())
+    asyncio.create_task(_twelve_startup_probe())
 
 
 MT5_CANDLE_MAX_AGE = int(os.getenv("MT5_CANDLE_MAX_AGE", "20"))
