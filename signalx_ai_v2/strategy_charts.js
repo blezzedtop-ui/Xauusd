@@ -107,7 +107,7 @@ class AnalysisPrimitive{
    if(!this.att)return;
    target.useMediaCoordinateSpace(({context:ctx,mediaSize:size})=>{
      const xs=this.att.chart.timeScale(),series=this.att.series;
-     const X=t=>t==null?null:xs.timeToCoordinate(t);
+     const X=t=>t==null?null:(this.indices.has(t)?xs.logicalToCoordinate(this.indices.get(t)):xs.timeToCoordinate(t));
      const Y=p=>finite(p)?series.priceToCoordinate(p):null;
      ctx.save();ctx.beginPath();ctx.rect(0,0,size.width,size.height);ctx.clip();
      ctx.font='11px system-ui, sans-serif';ctx.textBaseline='middle';
@@ -165,10 +165,12 @@ function barsOf(p){
 function draw(p,L){
  if(!chart)create(L);
  const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&x.timeframe===p.timeframe);
- const barKey=p.timeframe+':'+(p.updated||'')+':'+(last?.time||'')+':'+bars.length;
+ const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
+   const priorRange=!initial&&p.strategy==='trendline'?chart.timeScale().getVisibleRange():null;
    candle.setData(bars);primitive.setBars(bars);liveBarTime=null;
+   if(priorRange&&finite(priorRange.from)&&finite(priorRange.to)&&priorRange.from<priorRange.to&&first&&last){const from=Math.max(first.time,priorRange.from),to=Math.min(last.time,priorRange.to);if(from<to)chart.timeScale().setVisibleRange({from,to});}
    for(const [n,series] of emaSeries){
      const pts=p.strategy==='technical'?(p.ema?.[String(n)]||[]).filter(x=>Array.isArray(x)&&times.has(x[0])&&finite(x[1])).map(x=>({time:x[0],value:x[1]})):[];
      series.applyOptions({visible:pts.length>0});series.setData(pts);
@@ -220,7 +222,7 @@ function draw(p,L){
    structure=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
    for(const t of structure){
      const color=t.up?'#32e7a7':'#ff6377';
-     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,trendGroup:t.group,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,trendGroup:t.group,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')+(t.historical_only?' · OLD':'')});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -261,7 +263,7 @@ function draw(p,L){
  const dk=JSON.stringify([items,marks]);if(dk!==lastDrawKey){primitive.setItems(items);markerApi.setMarkers(marks);lastDrawKey=dk;}
  trendStructure=structure;
  const allButton=$('lw-all-trends');if(allButton){allButton.hidden=p.strategy!=='trendline'||!!historical;allButton.disabled=!structure.length;}
- if(p.strategy==='trendline'&&!historical&&trendAutoFit&&structure.length){trendAutoFit=false;fitTrendlines();}
+ if(p.strategy==='trendline'&&!historical&&trendAutoFit&&structure.length){if(fitTrendlines()){trendAutoFit=false;const g=generation;requestAnimationFrame(()=>{if(g===generation&&picked==='current'&&chart)fitTrendlines();});}}
  $('lw-price').textContent=fmt(last?.close);
  $('lw-signal').textContent=historical?historical.side+' · TARIX':confirmed?side+' · AI TASDIQ':'WAIT';
  $('lw-signal').className='lw-signal '+(confirmed?side:'WAIT');
@@ -283,6 +285,7 @@ function draw(p,L){
        const title=document.createElement('strong');title.style.color=t?(t.up?chartColors.green:chartColors.red):'#95a4b5';
        title.textContent=group.replace('_',' ')+' · '+(t?(t.status==='BROKEN'?'BROKEN':t.touches<3?'2 TOUCH':'FOUND'):(result?.groups?.[group]==='NOT_FOUND'?'NOT FOUND':result?.status==='AI_UNAVAILABLE'?'AI UNAVAILABLE':'AI WAIT'));
        const details=document.createElement('p');details.className='muted';details.textContent=t?(t.span_bars||0)+' sham · '+t.touches+' touch · A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Oxiri: '+fmt(t.price2)+' · Body cross: '+(t.body_crosses??'—')+(t.break_reason?' · '+t.break_reason+' invalidation':''):(result?.groups?.[group]==='NOT_FOUND'?'Haqiqiy mos swing juftligi topilmadi.':'AI tasdig‘i kutilmoqda.');
+       if(t){details.textContent+=' · '+stamp(t.start)+' → '+stamp(t.end)+(t.historical_only?' · Eski tarixiy struktura':'');}
        el.append(title,details);
        if(t){const focus=document.createElement('button');focus.type='button';focus.textContent='Grafikda ko‘rish';focus.onclick=()=>{trendAutoFit=false;fitTrendlines(group);};el.append(focus);}
        cards.append(el);
