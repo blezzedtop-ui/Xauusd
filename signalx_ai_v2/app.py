@@ -1526,6 +1526,97 @@ async def worker():
                 await refresh_free_quota(client)
         await asyncio.sleep(10)
 
+# Display-only stream. Never enters STATE, signal analysis or paper execution.
+LIVE_QUOTES={}
+LIVE_MINUTES={s:{} for s in SYMBOLS}
+LIVE_STATUS={s:"CONNECTING" for s in SYMBOLS}
+
+def record_live_tick(event,now):
+    if event.get("event")!="price":return False
+    symbol=event.get("symbol")
+    if symbol not in LIVE_MINUTES:return False
+    try:t=int(event["timestamp"]);p=float(event["price"])
+    except (ValueError,KeyError,TypeError,OverflowError):return False
+    if not math.isfinite(p) or p<=0 or t>now+5 or t<now-86400:return False
+    if symbol=="XAU/USD" and not gold_session_open(t):return False
+    prev=LIVE_QUOTES.get(symbol)
+    if prev and t<prev["timestamp"]:return False
+    LIVE_QUOTES[symbol]={"price":p,"timestamp":t}
+    LIVE_STATUS[symbol]="STREAMING"
+    minute=t//60*60;bins=LIVE_MINUTES[symbol]
+    if minute in bins:
+        b=bins[minute];b[2]=max(b[2],p);b[3]=min(b[3],p);b[4]=p
+    else:bins[minute]=[minute,p,p,p,p]
+    for k in list(bins):
+        if k<minute-172800:del bins[k]
+    return True
+
+def live_chart_snapshot(symbol,frame,feed,now):
+    result={"symbol":symbol,"timeframe":frame,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
+    if symbol=="XAU/USD" and not gold_session_open(now):
+        result["status"]="MARKET_CLOSED";return result
+    q=LIVE_QUOTES.get(symbol)
+    if not q:return result
+    if now-q["timestamp"]>30 or result["status"]!="STREAMING":
+        result["status"]="DELAYED" if result["status"]=="STREAMING" else result["status"]
+        return result
+    result.update(status="LIVE",price=q["price"],timestamp=q["timestamp"])
+    rows=feed.get("bars",[]);closed=feed.get("close")
+    sec=TIMEFRAMES[frame][1]
+    if not rows or not closed or sec>86400:return result
+    if q["timestamp"]<closed:return result
+    # Use the last official candle's time grid; do not fabricate skipped bars.
+    origin=rows[-1][0];start=origin+((q["timestamp"]-origin)//sec)*sec
+    if start<closed or start<=origin or not start<=now<start+sec:return result
+    bins=LIVE_MINUTES[symbol]
+    obs=[bins[k] for k in sorted(bins) if start<=k<start+sec]
+    if not obs:return result
+    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True)
+    return result
+
+async def live_quote_worker():
+    if not MARKET:
+        for s in SYMBOLS:LIVE_STATUS[s]="UNAVAILABLE"
+        return
+    from websockets.asyncio.client import connect
+    delay=5
+    while True:
+        try:
+            for s in SYMBOLS:LIVE_STATUS[s]="CONNECTING"
+            async with connect("wss://ws.twelvedata.com/v1/quotes/price",additional_headers={"X-TD-APIKEY":MARKET},open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
+                await ws.send(json.dumps({"action":"subscribe","params":{"symbols":",".join(SYMBOLS)}}))
+                deadline=time.monotonic()+10
+                subscribed=False;seen_ticks=set()
+                while True:
+                    wait=max(.1,deadline-time.monotonic())
+                    try:raw=await asyncio.wait_for(ws.recv(),timeout=wait)
+                    except asyncio.TimeoutError:
+                        await ws.send('{"action":"heartbeat"}');deadline=time.monotonic()+10;continue
+                    event=json.loads(raw)
+                    if not isinstance(event,dict):continue
+                    if event.get("event")=="subscribe-status":
+                        success={x.get("symbol") for x in event.get("success",[]) if isinstance(x,dict)}
+                        for symbol in SYMBOLS:LIVE_STATUS[symbol]="WAITING_TICK" if symbol in success else "UNAVAILABLE"
+                        print("LIVE_CHART_SUBSCRIBE "+json.dumps({s:LIVE_STATUS[s] for s in SYMBOLS}),flush=True)
+                        subscribed=bool(success)
+                        if not subscribed:
+                            delay=300;break
+                    if record_live_tick(event,time.time()):
+                        sym=event['symbol']
+                        if sym not in seen_ticks and time.time()-LIVE_QUOTES[sym]['timestamp']<=30:
+                            seen_ticks.add(sym);print('LIVE_CHART_FIRST_FRESH_TICK '+sym,flush=True)
+                        if not subscribed:subscribed=True
+                        delay=5
+                    if time.monotonic()>=deadline:
+                        await ws.send('{"action":"heartbeat"}');deadline=time.monotonic()+10
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            # Never log provider messages/URLs containing credentials.
+            print("LIVE_CHART_STREAM "+type(exc).__name__,flush=True)
+            for s in SYMBOLS:LIVE_STATUS[s]="RECONNECTING"
+            delay=min(300,max(10,delay*2))
+        await asyncio.sleep(delay)
+
 @asynccontextmanager
 async def lifespan(app):
     try:
@@ -1539,14 +1630,15 @@ async def lifespan(app):
         try:await asyncio.to_thread(init_probe_history)
         except Exception:pass
     task=asyncio.create_task(worker())
+    live_task=asyncio.create_task(live_quote_worker())
     legacy_task=asyncio.create_task(legacy_host.supervise(db_url())) if STORE_OK else None
     try:
         yield
     finally:
-        task.cancel()
+        task.cancel();live_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
         if legacy_task:legacy_task.cancel()
-        await asyncio.gather(task,*RESEARCH_TASKS.values(),*([legacy_task] if legacy_task else []),return_exceptions=True)
+        await asyncio.gather(task,live_task,*RESEARCH_TASKS.values(),*([legacy_task] if legacy_task else []),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -2017,6 +2109,14 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
         return {"status":"AI_UNAVAILABLE","candle_close":close,"lines":[]}
     finally:
         CHART_AI_PENDING.discard(key)
+
+@app.get("/api/strategy-chart/live")
+async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15"):
+    if symbol not in STATES or timeframe!=configured_timeframes(STATES[symbol])["trendline"]:
+        raise HTTPException(400,"Instrument yoki timeframe noto‘g‘ri")
+    state=STATES[symbol];feed=state.get("trendline_chart_feed",{})
+    if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
+    return JSONResponse(live_chart_snapshot(symbol,timeframe,feed,time.time()),headers={"Cache-Control":"no-store"})
 
 @app.get("/api/strategy-chart")
 async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):

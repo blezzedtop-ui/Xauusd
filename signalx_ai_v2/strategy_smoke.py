@@ -521,3 +521,26 @@ for c in long_candidates:
 assert 'native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)' in app_text
 assert '"history_limit":2000 if strategy=="trendline" else 400' in app_text
 print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-100 local scope passed.")
+
+# Live display is isolated from signal and execution data.
+live_ns={"math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
+live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot")]
+exec(compile(ast.Module(body=live_nodes,type_ignores=[]),"live_chart","exec"),live_ns)
+record=live_ns["record_live_tick"];snapshot=live_ns["live_chart_snapshot"]
+start=1800000000
+feed={"bars":[[start-1800,90,105,80,100]],"close":start}
+original=json.dumps(feed)
+for offset,price in [(1,101),(15,104),(30,99),(65,102)]:
+    assert record({"event":"price","symbol":"BTC/USD","timestamp":start+offset,"price":price},start+offset)
+result=snapshot("BTC/USD","M30",feed,start+67)
+assert result["status"]=="LIVE" and result["forming"]==[start,101,104,99,102]
+assert result["ends_at"]==start+1800 and result["partial"]
+assert snapshot("BTC/USD","M30",feed,start+100)["status"]=="DELAYED"
+assert snapshot("BTC/USD","M30",feed,start+100)["forming"] is None
+assert not record({"event":"price","symbol":"BTC/USD","timestamp":start+12,"price":500},start+70)
+assert not record({"event":"price","symbol":"BTC/USD","timestamp":start+70,"price":"nan"},start+70)
+assert not record({"event":"price","symbol":"XAU/USD","timestamp":start+70,"price":3000},start+70)
+assert snapshot("XAU/USD","M30",feed,start+70)["status"]=="MARKET_CLOSED"
+assert json.dumps(feed)==original
+assert "async def strategy_chart_live" in app_text
+print("Live chart display: real tick OHLC, countdown, stale rejection, closed market and immutable closed candles passed.")

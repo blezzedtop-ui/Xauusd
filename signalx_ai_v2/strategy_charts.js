@@ -11,6 +11,36 @@ const clock=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Asia/Tashkent'
 const tick=(t,type)=>{const d=new Date(t*1000),z={timeZone:'Asia/Tashkent'};return type===0?d.toLocaleString('en-GB',{...z,year:'numeric'}):type===1?d.toLocaleString('en-GB',{...z,month:'short'}):type===2?d.toLocaleString('en-GB',{...z,day:'2-digit',month:'short'}):d.toLocaleString('en-GB',{...z,hour:'2-digit',minute:'2-digit',hour12:false});};
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
 let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
+let liveTimer=null,liveRequest=null,liveSnapshot=null,liveBarTime=null;
+function liveLabel(text,color){const el=$('lw-live');if(el){el.hidden=false;el.textContent=text;el.style.color=color;}}
+function applyLive(p){
+ if(!p||p.strategy!=='trendline'||!candle)return;
+ const bars=barsOf(p),last=bars.at(-1),v=liveSnapshot;
+ const current=picked==='current'&&!p.market_closed;
+ const fresh=v?.status==='LIVE'&&finite(v.receivedAt)&&Date.now()-v.receivedAt<10000;
+ const a=current&&fresh?v.forming:null;
+ const valid=Array.isArray(a)&&a.length===5&&a.every(finite)&&last&&a[0]>last.time&&a[3]<=Math.min(a[1],a[4])&&a[2]>=Math.max(a[1],a[4]);
+ if(liveBarTime!==null&&(!valid||liveBarTime!==a[0])){candle.setData(bars);liveBarTime=null;}
+ if(valid){candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});liveBarTime=a[0];}
+ $('lw-price').textContent=fmt(current&&fresh&&finite(v.price)?v.price:last?.close);
+ if(p.market_closed){liveLabel('MARKET CLOSED',chartColors.muted);return;}
+ if(!current){liveLabel('TARIXIY REJA',chartColors.muted);return;}
+ if(fresh){const left=finite(v.ends_at)?Math.max(0,v.ends_at-v.server_time-Math.floor((Date.now()-v.receivedAt)/1000)):null;
+   const countdown=left===null?'':' · '+String(Math.floor(left/3600)).padStart(2,'0')+':'+String(Math.floor(left/60)%60).padStart(2,'0')+':'+String(left%60).padStart(2,'0');
+   liveLabel('LIVE · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown,chartColors.green);return;}
+ const label=v?.status==='UNAVAILABLE'?'WS RUXSAT YO‘Q':v?.status==='DELAYED'?'DELAYED':v?.status==='RECONNECTING'?'QAYTA ULANISH':v?.status==='MARKET_CLOSED'?'MARKET CLOSED':'TICK KUTILMOQDA';
+ liveLabel(label+' · yopilgan sham narxi',chartColors.gold);
+}
+function stopLive(){clearTimeout(liveTimer);liveTimer=null;liveRequest?.abort();liveRequest=null;liveSnapshot=null;liveBarTime=null;const el=$('lw-live');if(el)el.hidden=true;}
+function startLive(p,fetcher,g){
+ if(p.strategy!=='trendline'||liveTimer||liveRequest)return;
+ const loop=async()=>{liveTimer=null;if(g!==generation||lastPayload?.strategy!=='trendline')return;
+   const controller=new AbortController();liveRequest=controller;const timeout=setTimeout(()=>controller.abort(),6000);
+   try{const res=await fetcher('/api/strategy-chart/live?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{signal:controller.signal});if(!res.ok)throw Error('Live feed unavailable');const v=await res.json();if(g===generation&&v.symbol===p.symbol&&v.timeframe===p.timeframe)liveSnapshot={...v,receivedAt:Date.now()};}
+   catch(e){if(g===generation)liveSnapshot=null;}
+   finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(g===generation&&lastPayload){applyLive(lastPayload);liveTimer=setTimeout(loop,3000);}}
+ };loop();
+}
 function refreshAITrend(p,L,fetcher,g){
  if(p.strategy!=='trendline'||!p.bars?.length||!p.candle_close)return;
  if(aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
@@ -84,7 +114,7 @@ function clean(){
  if(chart){chart.remove();chart=null;}
  candle=null;primitive=null;markerApi=null;emaSeries=[];lastPayload=null;lastBarsKey='';lastDrawKey='';requestFrame='';picked='current';hadBars=false;
 }
-function leave(){generation++;scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
+function leave(){generation++;stopLive();scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
  chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
@@ -106,7 +136,7 @@ function draw(p,L){
  const barKey=p.timeframe+':'+(p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
-   candle.setData(bars);
+   candle.setData(bars);liveBarTime=null;
    for(const [n,series] of emaSeries){
      const pts=p.strategy==='technical'?(p.ema?.[String(n)]||[]).filter(x=>Array.isArray(x)&&times.has(x[0])&&finite(x[1])).map(x=>({time:x[0],value:x[1]})):[];
      series.applyOptions({visible:pts.length>0});series.setData(pts);
@@ -225,6 +255,7 @@ function draw(p,L){
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
  requestFrame=picked;
+ if(p.strategy==='trendline')applyLive(p);
 }
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
 async function render(symbol,strategy,timeframe,fetcher){
@@ -239,7 +270,7 @@ async function render(symbol,strategy,timeframe,fetcher){
    if(!res.ok)throw Error('Grafik ma’lumoti mavjud emas');
    const p=await res.json();if(g!==generation)return;
    if(p.symbol!==symbol||p.strategy!==strategy||p.timeframe!==timeframe){$('lw-status').textContent='Tanlangan timeframe uchun yangi ma’lumot kutilmoqda.';return;}
-   lastPayload=p;draw(p,L);refreshAITrend(p,L,fetcher,g);delay=barsOf(p).length?15000:5000;
+   lastPayload=p;draw(p,L);refreshAITrend(p,L,fetcher,g);startLive(p,fetcher,g);delay=barsOf(p).length?15000:5000;
  }catch(e){if(g===generation){$('lw-status').textContent='Ma’lumot olinmadi; avtomatik qayta tekshirilmoqda.';if(!hadBars){$('lw-empty').hidden=false;$('lw-empty-text').textContent='Server ma’lumoti kutilmoqda…';}}}
  finally{if(g===generation){busy=false;retryTimer=setTimeout(()=>render(symbol,strategy,timeframe,fetcher),delay+100);}}
 }
