@@ -96,6 +96,7 @@ LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
 BASE_CACHE = {}
+LEGACY_MARKET_CACHE = {}
 AI_MODES = ("ECO","SMART","MAX_POWER")
 FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
 QUOTA_LOCK = asyncio.Lock()
@@ -480,6 +481,8 @@ async def timeframe_data(client,symbol,base,frames):
         else:
             try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
             except (ValueError,httpx.HTTPError,KeyError,TypeError):continue
+    # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
+    LEGACY_MARKET_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
     return tf,ends
 
 def ema(values, n):
@@ -1104,7 +1107,7 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol):
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         update_technical_views(STATE,closed_tf,closed_ends)
@@ -1124,7 +1127,7 @@ async def tick(symbol):
                     # Keep weekend/closed-market charts available without allowing stale execution.
                     cfg=configured_timeframes(STATE)
                     cached_feed=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()):
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
                         update_technical_views(STATE,stale_tf,stale_ends)
@@ -1302,8 +1305,8 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
-    if path=="/api/internal/legacy-ai":
-        if request.method!="POST" or not request.client or request.client.host not in ("127.0.0.1","::1") or not secrets.compare_digest(request.headers.get("X-Legacy-Bridge",""),legacy_host.BRIDGE_TOKEN):
+    if path in ("/api/internal/legacy-ai","/api/internal/legacy-market"):
+        if request.method!=("GET" if path.endswith("-market") else "POST") or not request.client or request.client.host not in ("127.0.0.1","::1") or not secrets.compare_digest(request.headers.get("X-Legacy-Bridge",""),legacy_host.BRIDGE_TOKEN):
             return JSONResponse({"detail":"Not found"},status_code=404,headers={"Cache-Control":"no-store"})
         return await call_next(request)
     if request.method not in ("GET","HEAD","OPTIONS"):
@@ -1355,11 +1358,39 @@ async def legacy_redirect():
 
 @app.api_route("/pro/{legacy_path:path}",methods=["GET","HEAD","POST"])
 async def legacy_proxy(legacy_path:str,request:Request):
-    return await legacy_host.proxy(request,legacy_path,market_closed=not gold_session_open(time.time()))
+    return await legacy_host.proxy(request,legacy_path,market_closed=not gold_session_open(time.time()),market_stale=not bool(BASE_CACHE.get("XAU/USD")) or time.time()-(BASE_CACHE["XAU/USD"][1][-1][0]+300)>600)
 
 @app.get("/api/legacy-status")
 async def legacy_status():
     return {"status":legacy_host.STATUS,"paper_only":True,"path":"/pro/"}
+
+@app.get("/api/internal/legacy-market")
+async def legacy_market(symbol:str="XAU/USD",interval:str="5min",limit:int=260):
+    frame=next((k for k,v in TIMEFRAMES.items() if v[0]==interval),None)
+    if symbol not in STATES or frame is None:raise HTTPException(400,"Unsupported symbol/timeframe")
+    state=STATES[symbol];cached=LEGACY_MARKET_CACHE.get(symbol,{}).get(frame,{})
+    if not cached.get("bars"):
+        cached=state.get("strategy_chart_feed",{}).get(frame,{})
+    if not cached.get("bars"):
+        view=state.get("technical_views") or {}
+        bars=view.get("charts",{}).get(frame,{}).get("bars",[])
+        if bars:cached={"bars":bars,"close":bars[-1][0]+TIMEFRAMES[frame][1]}
+    if not cached.get("bars") and frame=="M5":
+        base=BASE_CACHE.get(symbol)
+        if base and base[1]:cached={"bars":base[1],"close":base[1][-1][0]+300}
+    if not cached.get("bars"):
+        base=BASE_CACHE.get(symbol)
+        seconds=TIMEFRAMES[frame][1]
+        if base and 300<seconds<=14400 and seconds%300==0:
+            bars=aggregate(base[1],seconds)
+            if bars:cached={"bars":bars,"close":bars[-1][0]+seconds}
+    rows=cached.get("bars",[])
+    if not rows:raise HTTPException(503,"Validated closed candles unavailable for this timeframe")
+    now=time.time();closed=symbol=="XAU/USD" and not gold_session_open(now)
+    close=cached.get("close") or rows[-1][0]+TIMEFRAMES[frame][1]
+    stale=now-close>max(600,TIMEFRAMES[frame][1]*2)
+    return {"symbol":symbol,"interval":interval,"source":"Twelve Data · closed OHLC","market_closed":closed,"stale":stale,"candle_close":close,
+            "candles":[dict(zip(("time","open","high","low","close"),b)) for b in rows[-max(1,min(500,limit)):]]}
 
 LEGACY_AI_LAST=0.0
 class LegacyAIInput(BaseModel):
