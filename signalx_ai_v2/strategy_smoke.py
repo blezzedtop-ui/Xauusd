@@ -192,6 +192,22 @@ assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
 assert all("key" not in row for row in pro_pilot.providers())
 json.dumps(pro,allow_nan=False)
 print("PRO pilot legacy report and provider safety checks passed.")
+# Four free models share one credential and one in-flight request lane.
+from unittest.mock import patch
+oneai_env={"ONEAIAPIKEY_API_KEY":"fixture-only-not-real",
+           "SIGNALX_PRO_FREE_PROVIDERS":",".join(sorted(pro_pilot.ONEAI_IDS))}
+for pid,label,keyvar,modelvar,default,url in pro_pilot.PROVIDERS:
+    if pid in pro_pilot.ONEAI_IDS:
+        oneai_env[modelvar]=pro_pilot.ONEAI_MODELS[pid]
+with patch.dict(pro_pilot.os.environ,oneai_env,clear=True):
+    rows=[p for p in pro_pilot.providers() if p["id"] in pro_pilot.ONEAI_IDS]
+    assert len(rows)==4 and all(p["status"]=="READY" and p["model"].endswith(":free") for p in rows)
+    assert len({p["model"] for p in rows})==4
+    assert {pro_pilot.provider_lane(p["id"]) for p in rows}=={"oneaiapikey"}
+    with patch.dict(pro_pilot.os.environ,{"ONEAIAPIKEY_GLM_MODEL":"z-ai-glm-5.3-flash"}):
+        assert next(p for p in pro_pilot.providers() if p["id"]=="oneai_glm")["status"]=="BLOCKED_FREE_POLICY"
+print("Four One AI free models, shared request lane and paid model blocking passed.")
+
 
 # Regression: a provider's qualitative confidence must not expose raw JSON.
 qa_tree=ast.parse(Path(__file__).with_name("legacy").joinpath("legacy_boot.py").read_text(encoding="utf-8"))
