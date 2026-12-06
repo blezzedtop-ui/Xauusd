@@ -51,7 +51,7 @@ HF_TOKEN = (os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACE_API_KEY"
 HF_MODEL = os.getenv("HF_MODEL", "openai/gpt-oss-120b:fastest").strip() or "openai/gpt-oss-120b:fastest"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
-GROQ_QWEN_MODEL = os.getenv("GROQ_QWEN_MODEL", "qwen/qwen3.6-27b").strip() or "qwen/qwen3.6-27b"
+GROQ_QWEN_MODEL = os.getenv("GROQ_QWEN_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
@@ -69,8 +69,26 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 if DEEPSEEK_MODEL == "deepseek-v4-flash":
     DEEPSEEK_MODEL = "deepseek-flash"
+# New free-lane providers. Keep API keys server-side, never in prompts or responses.
+ZAI_API_KEY = os.getenv("ZAI_API_KEY", "").strip()
+SEEK100_API_KEY = os.getenv("SEEK100_API_KEY", "").strip()
+ONEAIAPIKEY_API_KEY = os.getenv("ONEAIAPIKEY_API_KEY", "").strip()
+ONEAIAPIKEY_FREE_MODEL = os.getenv("ONEAIAPIKEY_FREE_MODEL", "").strip()
+SENSENOVA_API_KEY = os.getenv("SENSENOVA_API_KEY", "").strip()
+SENSENOVA_FREE_BETA_CONFIRMED = os.getenv("SENSENOVA_FREE_BETA_CONFIRMED", "false").lower() == "true"
+FREE_EXTRA_MODELS = {"zai":"glm-4.7-flash", "seek100":"deepseek-v4.1-flash-free",
+                     "oneaiapikey":ONEAIAPIKEY_FREE_MODEL, "sensenova":"sensenova-6.8-flash-lite"}
+FREE_EXTRA_KEYS = {"zai":ZAI_API_KEY, "seek100":SEEK100_API_KEY,
+                   "oneaiapikey":ONEAIAPIKEY_API_KEY, "sensenova":SENSENOVA_API_KEY}
+FREE_EXTRA_BASES = {"zai":"https://api.z.ai/api/paas/v4", "seek100":"https://100milionseek.top/v1",
+                    "oneaiapikey":"https://api.oneaiapikey.com/v1", "sensenova":"https://token.sensenova.cn/v1"}
+def extra_free_configured():
+    return {p: bool(k and FREE_EXTRA_MODELS[p] and
+        (p != "oneaiapikey" or ONEAIAPIKEY_FREE_MODEL.endswith(":free")) and
+        (p != "sensenova" or SENSENOVA_FREE_BETA_CONFIRMED)) for p,k in FREE_EXTRA_KEYS.items()}
 AI_PROVIDER = os.getenv("AI_PROVIDER", "auto").strip().lower() or "auto"
 AI_FALLBACK_ORDER = [x.strip().lower() for x in os.getenv("AI_FALLBACK_ORDER", "groq,deepseek,gemini,groq_qwen,openai,mistral,cerebras,cloudflare,huggingface,openrouter").split(",") if x.strip()]
+AI_FALLBACK_ORDER = list(dict.fromkeys(AI_FALLBACK_ORDER + list(FREE_EXTRA_MODELS)))
 AI_ROUTER_MODE = os.getenv("AI_ROUTER_MODE", "score").strip().lower() or "score"
 # Provider profile: quality, speed, capacity/limits, cost-efficiency (0-100).
 # These are routing heuristics, not provider guarantees; live status is weighted dynamically.
@@ -115,6 +133,7 @@ AI_PROVIDER_ENABLED: dict[str, bool] = {
     "groq": True, "deepseek": True, "gemini": True, "groq_qwen": True,
     "openai": True, "mistral": True, "cerebras": True, "cloudflare": True,
     "huggingface": True, "openrouter": True,
+    "zai": True, "seek100": False, "oneaiapikey": False, "sensenova": False,
 }
 AI_AUTO_MODE = True
 AI_SIGNAL_CONFIRM_ONLY = os.getenv("AI_SIGNAL_CONFIRM_ONLY", "true").lower() == "true"
@@ -190,6 +209,24 @@ async def _cloudflare_completion(prompt: str) -> tuple[str, str]:
     return text, "cloudflare"
 
 async def _provider_call(provider: str, prompt: str) -> tuple[str, str]:
+    if provider in FREE_EXTRA_MODELS:
+        if not extra_free_configured().get(provider) or not AI_PROVIDER_ENABLED.get(provider, False):
+            raise RuntimeError("Free provider not configured or disabled")
+        # OneAI's :free labels can still bill a priced twin. Fail closed unless the
+        # operator explicitly selects a verified zero-cost model and the catalog
+        # has no corresponding unsuffixed model.
+        if provider == "oneaiapikey":
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                response = await client.get(FREE_EXTRA_BASES[provider] + "/models",
+                    headers={"Authorization":"Bearer " + FREE_EXTRA_KEYS[provider]})
+                response.raise_for_status()
+                ids = {m.get("id") for m in response.json().get("data", []) if isinstance(m, dict)}
+            chosen = FREE_EXTRA_MODELS[provider]
+            if chosen not in ids or chosen.removesuffix(":free") in ids:
+                raise RuntimeError("OneAI free model not verified; paid twin blocked")
+        return await _openai_compatible_completion(FREE_EXTRA_KEYS[provider], FREE_EXTRA_BASES[provider], FREE_EXTRA_MODELS[provider], prompt, provider)
+    if provider == "openrouter" and OPENROUTER_MODEL != "openrouter/free" and not OPENROUTER_MODEL.endswith(":free"):
+        raise RuntimeError("OpenRouter paid model blocked")
     if provider in {"experiential_free", "experiential_paid"}:
         return await experiential.complete(provider.split("_", 1)[1], prompt)
     if provider == "groq" and GROQ_API_KEY:
@@ -390,6 +427,7 @@ async def ai_json_completion(prompt: str) -> tuple[str, str]:
         "deepseek": bool(DEEPSEEK_API_KEY),
         "openai": bool(OPENAI_API_KEY),
         "huggingface": bool(HF_TOKEN),
+        **extra_free_configured(),
     }
     raw_order = [AI_PROVIDER] if AI_PROVIDER not in {"auto", ""} else AI_FALLBACK_ORDER
     # Never call or mark a provider that has no credentials configured.
@@ -2612,7 +2650,7 @@ async def ai_smart_analysis(analysis_context: dict[str, Any]) -> dict[str, Any]:
             "Confidence must be an integer 0-100. Do not claim certainty or guaranteed profits.\n\n"
             + json.dumps(analysis_context, ensure_ascii=False, default=str)
         )
-        if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
+        if any((*extra_free_configured().values(), experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
             try:
                 text, ai_provider = await ai_json_completion(prompt)
                 if text:
@@ -2694,7 +2732,7 @@ async def ai_validate_module_signal(source: str, symbol: str, interval: str, can
             "technical": {k:v for k,v in deterministic.items() if k not in {"recent_candles","candles"}},
         }
         result=None
-        if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY,
+        if any((*extra_free_configured().values(), experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY,
                 CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY, HF_TOKEN)) and now >= OPENAI_GLOBAL_RATE_LIMIT_UNTIL:
             try:
                 prompt=("You are the validation layer of a quantitative XAU/USD trading system. "
@@ -3535,7 +3573,7 @@ async def book_openai_second_opinion(symbol: str, interval: str) -> dict[str, An
 
         if ai is None:
             ai = {"signal": "WAIT", "confidence": 0, "reason": "OpenAI unavailable.", "mode": "fallback"}
-            if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
+            if any((*extra_free_configured().values(), experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
                 try:
                     prompt = (
                         "You are the second-opinion validator for XAU/USD. "
@@ -5995,6 +6033,8 @@ async def ai_providers_control(body: AIControlBody, authorization: str | None = 
     global AI_AUTO_MODE
     if body.all_enabled is not None:
         for p in list(AI_PROVIDER_ENABLED):
+            if body.all_enabled and p in {"seek100","oneaiapikey","sensenova"}:
+                continue  # Experimental or beta providers require individual opt-in.
             AI_PROVIDER_ENABLED[p] = bool(body.all_enabled)
         AI_AUTO_MODE = bool(body.all_enabled)
         experiential.enabled["free"] = bool(body.all_enabled)
@@ -6047,8 +6087,10 @@ async def ai_providers_status(authorization: str | None = Header(default=None), 
         "deepseek": bool(DEEPSEEK_API_KEY),
         "openai": bool(OPENAI_API_KEY),
         "huggingface": bool(HF_TOKEN),
+        **extra_free_configured(),
     }
     models={"groq":GROQ_MODEL,"gemini":GEMINI_MODEL,"openrouter":OPENROUTER_MODEL,"groq_qwen":GROQ_QWEN_MODEL,"mistral":MISTRAL_MODEL,"cerebras":CEREBRAS_MODEL,"cloudflare":CLOUDFLARE_MODEL,"deepseek":DEEPSEEK_MODEL,"openai":OPENAI_MODEL,"huggingface":HF_MODEL}
+    models.update(FREE_EXTRA_MODELS)
     providers=[]
     now_mono = asyncio.get_running_loop().time()
     def display_score(p: str) -> float:
@@ -6060,10 +6102,10 @@ async def ai_providers_status(authorization: str | None = Header(default=None), 
         elif status == "LIMITED": base -= 18
         if AI_PROVIDER_COOLDOWN_UNTIL.get(p,0.0)>now_mono: base -= 35
         return round(base,1)
-    configured_ids=[p for p in AI_FALLBACK_ORDER if p in configured and configured[p]]
+    configured_ids=[p for p in AI_FALLBACK_ORDER if p in configured and (configured[p] or p in FREE_EXTRA_MODELS or p in {"groq","groq_qwen","gemini","openrouter"})]
     for p in sorted(configured_ids, key=display_score, reverse=True):
         st=AI_PROVIDER_STATUS.get(p) or {}
-        status=st.get("status") or "READY"
+        status=(st.get("status") or "READY") if configured[p] else "NOT CONFIGURED"
         error=(st.get("error") or "").strip()
         if status == "ONLINE":
             reason="AI so‘rovi muvaffaqiyatli bajarildi."
@@ -6073,8 +6115,10 @@ async def ai_providers_status(authorization: str | None = Header(default=None), 
             reason=error or "Provider javob bermadi yoki API xatosi."
         else:
             reason="Hali real AI so‘rovi bilan tekshirilmagan."
+        if not configured[p]:
+            reason="API key yoki free-tier sozlamasi talab etiladi."
         prof=AI_PROVIDER_PROFILE.get(p,{"quality":70,"speed":70,"capacity":60,"cost":60})
-        providers.append({"id":p,"configured":True,"enabled":AI_PROVIDER_ENABLED.get(p,True),"status":("OFF" if not AI_PROVIDER_ENABLED.get(p,True) else status),"model":models[p],"reason":("Qo‘lda o‘chirilgan — router bu AI'ni chaqirmaydi." if not AI_PROVIDER_ENABLED.get(p,True) else reason),"error":error,"http_status":st.get("http_status"),"checked_at":st.get("checked_at"),"score":display_score(p),"quality":prof["quality"],"speed":prof["speed"],"capacity":prof["capacity"],"cost":prof["cost"]})
+        providers.append({"id":p,"configured":configured[p],"enabled":AI_PROVIDER_ENABLED.get(p,True),"status":("NOT CONFIGURED" if not configured[p] else ("OFF" if not AI_PROVIDER_ENABLED.get(p,True) else status)),"model":models[p],"reason":(reason if not configured[p] else ("Qo‘lda o‘chirilgan — router bu AI'ni chaqirmaydi." if not AI_PROVIDER_ENABLED.get(p,True) else reason)),"error":error,"http_status":st.get("http_status"),"checked_at":st.get("checked_at"),"score":display_score(p),"quality":prof["quality"],"speed":prof["speed"],"capacity":prof["capacity"],"cost":prof["cost"]})
     return {"order":[x["id"] for x in providers],"router":"score","providers":providers}
 
 @app.get("/api/v1/mt5/status")
