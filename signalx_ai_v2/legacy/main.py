@@ -3430,102 +3430,7 @@ async def build_advanced_signals(symbol: str, news_blocked: bool=False) -> dict[
 
 
 async def book_openai_second_opinion(symbol: str, interval: str) -> dict[str, Any]:
-    """Book-pattern result + OpenAI second opinion using the same live candle feed.
-
-    OpenAI is intentionally called even when Book currently says WAIT, so the UI
-    can show the independent second opinion. To prevent 429 bursts, the result is
-    cached per symbol/timeframe/candle and concurrent requests are coalesced.
-    """
-    symbol = clean_symbol(symbol)
-    interval = validate_interval(interval)
-    candles_data, mode, warning = await get_candles(symbol, interval, 220)
-    if len(candles_data) < 40:
-        raise MarketDataError(f"{interval} uchun kitob pattern analizi uchun yetarli candle mavjud emas")
-
-    book = book_signal(candles_data)
-    last_candle_time = candles_data[-1].get("time")
-    cache_key = f"{symbol}|{interval}"
-
-    async with BOOK_OPENAI_LOCKS_GUARD:
-        lock = BOOK_OPENAI_LOCKS.setdefault(cache_key, asyncio.Lock())
-
-    async with lock:
-        now = datetime.now(timezone.utc).timestamp()
-        cached = BOOK_OPENAI_CACHE.get(cache_key)
-        if cached:
-            cached_at, cached_candle_time, cached_ai = cached
-            # Reuse the exact same AI result while the current candle is unchanged.
-            if cached_candle_time == last_candle_time and now - cached_at < BOOK_OPENAI_CACHE_TTL:
-                ai = dict(cached_ai)
-            else:
-                ai = None
-        else:
-            ai = None
-
-        context = {
-            "symbol": symbol,
-            "timeframe": interval,
-            "current_price": candles_data[-1]["close"],
-            "book_signal": book["signal"],
-            "book_reason": book["reason"],
-            "book_patterns": book["patterns"],
-            "recent_candles": candles_data[-80:],
-            "rule": "Validate ONLY the supplied SIMPLE TRADING Book pattern result and supplied OHLC candles. You may return BUY, SELL or WAIT. Do not invent ICT, FVG, order blocks, liquidity, RSI, MACD, or other strategies.",
-        }
-
-        if ai is None:
-            ai = {"signal": "WAIT", "confidence": 0, "reason": "OpenAI unavailable.", "mode": "fallback"}
-            if any((GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
-                try:
-                    prompt = (
-                        "You are the second-opinion validator for XAU/USD. "
-                        "Use ONLY the supplied SIMPLE TRADING Book pattern result and recent OHLC candles. "
-                        "Even if the Book signal is WAIT, still evaluate the supplied Book patterns and candles and return your own second opinion as BUY, SELL, or WAIT. "
-                        "Do not add ICT, FVG, order blocks, liquidity, RSI, MACD, or any other strategy. "
-                        "Return JSON only with keys signal (BUY/SELL/WAIT), confidence (0-100 integer), reason (short). "
-                        "Do not invent price data.\n\n" +
-                        json.dumps(context, ensure_ascii=False, default=str)
-                    )
-                    text, ai_provider = await ai_json_completion(prompt)
-                    if text:
-                        try:
-                            parsed = json.loads(text)
-                            sig = str(parsed.get("signal", "WAIT")).upper()
-                            ai = {
-                                "signal": sig if sig in {"BUY", "SELL", "WAIT"} else "WAIT",
-                                "confidence": max(0, min(100, int(parsed.get("confidence", 0)))),
-                                "reason": str(parsed.get("reason", "OpenAI second opinion.")),
-                                "mode": ai_provider,
-                            }
-                        except Exception:
-                            ai = {"signal": "WAIT", "confidence": 0, "reason": "OpenAI returned an invalid structured result.", "mode": ai_provider}
-                except Exception as exc:
-                    msg = str(exc)
-                    if "429" in msg or "rate limit" in msg.lower():
-                        ai = {"signal": "WAIT", "confidence": 0, "reason": "OpenAI rate limit (429). Natija shu candle uchun cache qilindi; shu candle davomida yangi so‘rov yuborilmaydi va keyingi candle'da qayta tekshiriladi.", "mode": "rate_limited"}
-                    else:
-                        ai = {"signal": "WAIT", "confidence": 0, "reason": f"OpenAI unavailable: {msg}", "mode": "fallback"}
-            BOOK_OPENAI_CACHE[cache_key] = (now, last_candle_time, dict(ai))
-
-    final_signal = book["signal"] if book["signal"] in {"BUY", "SELL"} and ai["signal"] == book["signal"] else "WAIT"
-    price = float(candles_data[-1]["close"])
-    atr_value = max(_atr_local(candles_data), price * 0.0002)
-    if final_signal == "BUY":
-        entry, sl, tp = price, price - 1.2 * atr_value, [price + 2.0 * atr_value, price + 3.0 * atr_value]
-    elif final_signal == "SELL":
-        entry, sl, tp = price, price + 1.2 * atr_value, [price - 2.0 * atr_value, price - 3.0 * atr_value]
-    else:
-        entry, sl, tp = None, None, []
-    return {
-        "ok": True, "symbol": symbol, "interval": interval, "mode": mode, "warning": warning,
-        "current_price": round(price, 4), "book": book, "openai": ai,
-        "signal": final_signal, "entry": round(entry, 4) if entry is not None else None,
-        "stop_loss": round(sl, 4) if sl is not None else None,
-        "take_profit": [round(x, 4) for x in tp],
-        "candle": candles_data[-1], "candles": candles_data,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
-
+    raise HTTPException(status_code=410, detail="Book + OpenAI is disabled")
 
 
 async def build_full_analysis(symbol: str, interval: str) -> dict[str, Any]:
@@ -3726,14 +3631,7 @@ async def candles_endpoint(symbol: str, interval: str = Query(DEFAULT_INTERVAL),
 @app.get("/api/v1/book-openai-analysis/{symbol:path}")
 async def get_book_openai_analysis(symbol: str, interval: str = Query(DEFAULT_INTERVAL), authorization: str | None = Header(default=None), session: Session = Depends(db)) -> dict[str, Any]:
     require_admin(authorization, session)
-    try:
-        return await book_openai_second_opinion(clean_symbol(symbol), validate_interval(interval))
-    except Exception as exc:
-        return {"ok": False, "symbol": clean_symbol(symbol), "interval": validate_interval(interval),
-                "signal": "WAIT", "entry": None, "stop_loss": None, "take_profit": [],
-                "book": {"signal": "WAIT", "patterns": [], "reason": str(exc)},
-                "openai": {"signal": "WAIT", "confidence": 0, "reason": str(exc), "mode": "fallback"},
-                "error": str(exc)}
+    raise HTTPException(status_code=410, detail="Book + OpenAI is disabled")
 
 
 @app.get("/api/v1/quote/{symbol:path}")
@@ -5472,6 +5370,8 @@ async def record_module_signal(body: ModuleSignalBody, authorization: str | None
     user = current_user(authorization, session)
     direction = str(body.direction or "WAIT").upper()
     source = _normalize_history_source(body.source or "Signals")
+    if _autotrade_source_excluded(body.source) or _autotrade_source_excluded(source):
+        raise HTTPException(status_code=410, detail="Book + OpenAI signals are disabled")
     interval = validate_interval(body.interval)
     symbol = clean_symbol(body.symbol)
     if direction not in {"BUY", "SELL"}:
