@@ -47,7 +47,16 @@ PROVIDERS=[
  ("huggingface","Hugging Face","HF_TOKEN","HF_MODEL","openai/gpt-oss-120b:fastest","https://router.huggingface.co/v1"),
  ("deepseek","DeepSeek","DEEPSEEK_API_KEY","DEEPSEEK_MODEL","deepseek-flash",""),
  ("openai","OpenAI","OPENAI_API_KEY","OPENAI_MODEL","","")]
-SUPPORTED={"groq","gemini","openrouter","groq_qwen","mistral","cerebras"}
+PROVIDERS += [
+ ("zai","Z.AI GLM Flash","ZAI_API_KEY","ZAI_FREE_MODEL","glm-4.7-flash","https://api.z.ai/api/paas/v4"),
+ ("seek100","100milionseek","SEEK100_API_KEY","SEEK100_FREE_MODEL","deepseek-v4.1-flash-free","https://100milionseek.top/v1"),
+ ("oneaiapikey","One AI API Key","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_FREE_MODEL","","https://api.oneaiapikey.com/v1"),
+ ("sensenova","SenseNova Free Beta","SENSENOVA_API_KEY","SENSENOVA_FREE_MODEL","sensenova-6.8-flash-lite","https://token.sensenova.cn/v1"),
+]
+SUPPORTED={"groq","gemini","openrouter","groq_qwen","mistral","cerebras","zai","seek100","oneaiapikey","sensenova"}
+ENABLED={}
+RESULTS={}
+NEXT_CALL={}
 def providers():
     approved={s.strip().lower() for s in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
     out=[]
@@ -55,9 +64,71 @@ def providers():
         key=os.getenv(keyvar,"").strip();model=os.getenv(modelvar,default).strip()
         permitted=pid in approved and pid in SUPPORTED and bool(model)
         if pid=="openrouter":permitted=permitted and (model=="openrouter/free" or model.endswith(":free"))
-        status="KEY_REQUIRED" if not key else "READY" if permitted else "BLOCKED_FREE_POLICY" if pid in SUPPORTED else "NOT_PORTED"
-        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key)})
+        if pid=="zai":permitted=permitted and model in ("glm-4.7-flash","glm-4.5-flash")
+        if pid=="seek100":permitted=permitted and model=="deepseek-v4.1-flash-free"
+        if pid=="oneaiapikey":permitted=permitted and model.endswith(":free")
+        if pid=="sensenova":permitted=permitted and model=="sensenova-6.8-flash-lite" and os.getenv("SENSENOVA_FREE_BETA_CONFIRMED","").lower()=="true"
+        allowed=bool(key and permitted)
+        enabled=allowed and ENABLED.get(pid,True)
+        status="KEY_REQUIRED" if not key else "READY" if enabled else "OFF" if allowed else "BLOCKED_FREE_POLICY" if pid in SUPPORTED else "NOT_PORTED"
+        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":RESULTS.get(pid)})
     return out
+
+def control(pid,enabled):
+    row=next((p for p in providers() if p["id"]==pid),None)
+    if not row or not row["eligible"]:return False
+    ENABLED[pid]=bool(enabled)
+    return True
+
+def set_all(enabled):
+    for p in providers():
+        if p["eligible"]:ENABLED[p["id"]]=bool(enabled)
+
+async def external_raw(client,pid,messages,max_tokens=1500):
+    st=next((p for p in providers() if p["id"]==pid),None)
+    if not st or st["status"]!="READY":return None
+    _,_,keyvar,_,_,url=next(p for p in PROVIDERS if p[0]==pid)
+    key=os.getenv(keyvar,"").strip();model=st["model"]
+    lane="groq" if pid=="groq_qwen" else pid
+    if NEXT_CALL.get(lane,0)>time.monotonic():return None
+    NEXT_CALL[lane]=time.monotonic()+15
+    try:
+        if pid=="oneaiapikey":
+            catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
+            catalog.raise_for_status()
+            ids={m.get("id") for m in catalog.json().get("data",[]) if isinstance(m,dict)}
+            if model not in ids or model.removesuffix(":free") in ids:
+                RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":"Free-only model not verified; priced twin blocked"}
+                return None
+        if pid=="gemini":
+            from urllib.parse import quote
+            response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+quote(model,safe="")+":generateContent",headers={"x-goog-api-key":key},json={"contents":[{"parts":[{"text":"\n".join(x["content"] for x in messages)}]}],"generationConfig":{"maxOutputTokens":max_tokens}},timeout=15)
+        else:
+            response=await client.post(url+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":messages,"max_tokens":max_tokens},timeout=15)
+        if response.status_code!=200:
+            RESULTS[pid]={"status":"LIMITED" if response.status_code==429 else "OFFLINE","http_status":response.status_code}
+            NEXT_CALL[lane]=time.monotonic()+300
+            return None
+        body=response.json()
+        answer="".join(x.get("text","") for x in body["candidates"][0]["content"]["parts"]) if pid=="gemini" else body["choices"][0]["message"]["content"]
+        if not isinstance(answer,str) or not answer.strip():raise ValueError("empty response")
+        RESULTS[pid]={"status":"ONLINE","model":model}
+        return {"provider":pid,"model":model,"text":answer}
+    except Exception:
+        RESULTS[pid]={"status":"OFFLINE","reason":"Network or response format error"}
+        NEXT_CALL[lane]=time.monotonic()+120
+        return None
+
+async def first_external(client,messages,max_tokens=1500,max_attempts=2):
+    attempts=0
+    for p in providers():
+        lane="groq" if p["id"]=="groq_qwen" else p["id"]
+        if p["status"]!="READY" or NEXT_CALL.get(lane,0)>time.monotonic():continue
+        attempts+=1
+        raw=await external_raw(client,p["id"],messages,max_tokens)
+        if raw:return raw
+        if attempts>=max_attempts:break
+    return None
 
 def parse_answer(answer):
     if not isinstance(answer,str):raise ValueError("empty")
@@ -70,18 +141,7 @@ def parse_answer(answer):
     raise ValueError("invalid JSON")
 
 async def external_call(client,pid,messages):
-    st=next((p for p in providers() if p["id"]==pid),None)
-    if not st or st["status"]!="READY":return {"provider":pid,"status":"BLOCKED"}
-    _,_,keyvar,modelvar,default,url=next(p for p in PROVIDERS if p[0]==pid)
-    key=os.getenv(keyvar,"").strip();model=st["model"]
-    try:
-        if pid=="gemini":
-            from urllib.parse import quote
-            response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+quote(model,safe="")+":generateContent",headers={"x-goog-api-key":key},json={"contents":[{"parts":[{"text":"\n".join(x["content"] for x in messages)}]}],"generationConfig":{"maxOutputTokens":1024,"responseMimeType":"application/json"}},timeout=15)
-        else:
-            response=await client.post(url+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":messages,"max_tokens":1024},timeout=15)
-        if response.status_code!=200:return {"provider":pid,"status":"LIMITED" if response.status_code==429 else "OFFLINE","http_status":response.status_code}
-        body=response.json()
-        answer="".join(x.get("text","") for x in body["candidates"][0]["content"]["parts"]) if pid=="gemini" else body["choices"][0]["message"]["content"]
-        return {"provider":pid,"model":model,"status":"ONLINE",**parse_answer(answer)}
-    except Exception:return {"provider":pid,"status":"OFFLINE","reason":"Network or response format error"}
+    raw=await external_raw(client,pid,messages,1024)
+    if not raw:return {"provider":pid,**RESULTS.get(pid,{"status":"BLOCKED"})}
+    try:return {"provider":pid,"model":raw["model"],"status":"ONLINE",**parse_answer(raw["text"])}
+    except ValueError:return {"provider":pid,"status":"OFFLINE","reason":"Invalid JSON response"}
