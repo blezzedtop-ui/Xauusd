@@ -88,9 +88,89 @@ function setTf(v){
  loadMain(true);
  connectMarketStream();
 }
+let experientialPanelLoadedAt=0;
+let experientialPanelLoading=false;
+async function loadExperientialPanel(grid,force=false){
+  if(!IS_ADMIN||!grid||experientialPanelLoading)return;
+  let panel=document.getElementById('experientialModelsPanel');
+  if(!panel){
+    panel=document.createElement('section');
+    panel.id='experientialModelsPanel';
+    panel.className='component';
+    panel.style.cssText='margin:12px 0;padding:14px;display:grid;gap:10px';
+    grid.parentNode.insertBefore(panel,grid);
+  }
+  if(!force&&(panel.contains(document.activeElement)||Date.now()-experientialPanelLoadedAt<30000))return;
+  experientialPanelLoading=true;
+  try{
+    const d=await api('/api/v1/ai/experiential');
+    const node=(tag,txt,cls)=>{const e=document.createElement(tag);if(txt!=null)e.textContent=txt;if(cls)e.className=cls;return e};
+    const heading=node('b','Experiential Labs AI');
+    const note=node('div',d.error||'Bepul modellar birinchi, pullik modellar faqat ruxsat bilan ishlaydi.','mini');
+    const core=d.core_today;
+    const usage=node('div',core?'Bepul kunlik limit: '+Number(core.remaining_tokens).toLocaleString()+' / '+Number(core.limit_tokens).toLocaleString()+' token':'Free core: GPT-6 Luna · DeepSeek V4.1 Flash · Clef','mini');
+    panel.replaceChildren(heading,note,usage);
+    if(d.core_continue===true)panel.append(node('div','Free core pullik davom ettirishi yoqilgan. Experiential Credits sahifasida Keep going on credits funksiyasini o‘chiring. Faqat :free modellari ishlaydi.','mini'));
+    for(const group of ['free','paid']){
+      const rows=d.models?.[group]||[];
+      const box=node('div',null,'component');
+      box.style.cssText='padding:10px;display:grid;gap:8px';
+      const title=node('b',(group==='free'?'BEPUL':'PULLIK')+' AI · '+rows.length+' model');
+      const toggle=node('button',d.enabled?.[group]?'ON — O‘chirish':'OFF — Yoqish','btn ai-toggle');
+      toggle.type='button';
+      toggle.disabled=!d.configured||(!d.enabled?.[group]&&!rows.length);
+      const search=node('input');
+      search.type='search';search.placeholder='Model qidirish...';search.disabled=!rows.length;
+      search.style.cssText='width:100%;min-width:0';
+      const select=node('select');
+      select.style.cssText='width:100%;min-width:0';
+      const current=d.selected?.[group]||'';
+      let choice=current;
+      const format=v=>v==null?'?':'$'+Number(v).toLocaleString('en-US',{maximumFractionDigits:8});
+      function renderOptions(){
+        const q=search.value.toLowerCase().trim();
+        select.replaceChildren();
+        const first=node('option',group==='free'?'Avtomatik bepul model':'Pullik modelni tanlang');first.value='';select.append(first);
+        for(const r of rows){
+          if(q&&!r.id.toLowerCase().includes(q)&&r.id!==choice)continue;
+          const option=node('option',r.id+' · '+format(r.input)+' / '+format(r.output)+' per 1M');
+          option.value=r.id;select.append(option);
+        }
+        select.value=choice;
+      }
+      renderOptions();
+      search.addEventListener('input',renderOptions);
+      const details=node('div','Kirish / chiqish narxi, 1M token uchun.','mini');
+      const save=node('button','Modelni saqlash','btn');save.type='button';save.disabled=!rows.length;
+      select.addEventListener('change',()=>{choice=select.value;});
+      async function change(payload){
+        toggle.disabled=true;save.disabled=true;
+        try{
+          await api('/api/v1/ai/experiential/control',{method:'POST',body:JSON.stringify({group,...payload})});
+          showToast('Experiential sozlamalari yangilandi');
+          experientialPanelLoadedAt=0;
+          await loadExperientialPanel(grid,true);
+        }catch(err){showToast(err.message||'Experiential boshqaruv xatosi');toggle.disabled=false;save.disabled=!rows.length;}
+      }
+      save.addEventListener('click',()=>change({model:choice}));
+      toggle.addEventListener('click',()=>{
+        const turningOn=!d.enabled?.[group];
+        if(turningOn&&group==='paid'&&!choice){showToast('Avval pullik modelni tanlang');return;}
+        if(turningOn&&group==='paid'&&!window.confirm('Pullik AI ishlatilganda Experiential kreditlari sarflanishi mumkin. Yoqilsinmi?'))return;
+        change(turningOn?{enabled:true,model:choice}:{enabled:false});
+      });
+      box.append(title,toggle,search,select,details,save);
+      if(d.status?.[group]?.model)box.append(node('div','So‘nggi model: '+d.status[group].model+' · '+d.status[group].status,'mini'));
+      panel.append(box);
+    }
+    experientialPanelLoadedAt=Date.now();
+  }catch(e){panel.textContent='Experiential AI holatini yuklab bo‘lmadi.';}
+  finally{experientialPanelLoading=false;}
+}
 async function loadAIProviders(){
   if(!IS_ADMIN)return;
   const el=$('aiProvidersGrid'); if(!el)return;
+  loadExperientialPanel(el).catch(()=>{});
   try{
     const d=await api('/api/v1/ai/providers');
     const names={groq:'Groq GPT-OSS 120B',gemini:'Google Gemini Flash',openrouter:'OpenRouter Free',groq_qwen:'Groq Qwen 3.6 27B',mistral:'Mistral',cerebras:'Cerebras',cloudflare:'Cloudflare Workers AI',deepseek:'DeepSeek V4.1 Flash',openai:'OpenAI',huggingface:'Hugging Face'};

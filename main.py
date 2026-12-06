@@ -34,6 +34,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 load_dotenv()
+import experiential_gateway as experiential
 
 APP_TITLE = os.getenv("APP_TITLE", "Trading SaaS Analytics Platform")
 MARKET_PROVIDER = os.getenv("MARKET_PROVIDER", "auto").lower()
@@ -189,6 +190,8 @@ async def _cloudflare_completion(prompt: str) -> tuple[str, str]:
     return text, "cloudflare"
 
 async def _provider_call(provider: str, prompt: str) -> tuple[str, str]:
+    if provider in {"experiential_free", "experiential_paid"}:
+        return await experiential.complete(provider.split("_", 1)[1], prompt)
     if provider == "groq" and GROQ_API_KEY:
         return await _openai_compatible_completion(GROQ_API_KEY, "https://api.groq.com/openai/v1", GROQ_MODEL, prompt, "groq")
     if provider == "groq_qwen" and GROQ_API_KEY:
@@ -390,6 +393,10 @@ async def ai_json_completion(prompt: str) -> tuple[str, str]:
     }
     raw_order = [AI_PROVIDER] if AI_PROVIDER not in {"auto", ""} else AI_FALLBACK_ORDER
     # Never call or mark a provider that has no credentials configured.
+    if AI_PROVIDER in {"auto", ""} or AI_PROVIDER.startswith("experiential_"):
+        configured.update({"experiential_" + group: bool(experiential.KEY and active) for group, active in experiential.enabled.items()})
+        if AI_PROVIDER in {"auto", ""}:
+            raw_order = ["experiential_free"] + [p for p in raw_order if not p.startswith("experiential_")] + ["experiential_paid"]
     candidates = [p for p in raw_order if configured.get(p, False) and AI_PROVIDER_ENABLED.get(p, True)]
     errors=[]
     now_mono = asyncio.get_running_loop().time()
@@ -408,6 +415,8 @@ async def ai_json_completion(prompt: str) -> tuple[str, str]:
     # quality/speed/capacity/cost score. If it fails, immediately fall through
     # the remaining providers in descending score order.
     order = sorted(candidates, key=route_score, reverse=True) if AI_ROUTER_MODE == "score" else candidates
+    # Free first; paid is deliberately the last fallback and must be explicitly enabled.
+    order = ([p for p in order if p == "experiential_free"] + [p for p in order if not p.startswith("experiential_")] + [p for p in order if p == "experiential_paid"])
     for provider in order:
         # Skip a provider briefly after a rate-limit response instead of hammering it.
         cooldown_until = AI_PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
@@ -2552,7 +2561,7 @@ async def ai_smart_analysis(analysis_context: dict[str, Any]) -> dict[str, Any]:
             "Confidence must be an integer 0-100. Do not claim certainty or guaranteed profits.\n\n"
             + json.dumps(analysis_context, ensure_ascii=False, default=str)
         )
-        if any((GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
+        if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
             try:
                 text, ai_provider = await ai_json_completion(prompt)
                 if text:
@@ -2634,7 +2643,7 @@ async def ai_validate_module_signal(source: str, symbol: str, interval: str, can
             "technical": {k:v for k,v in deterministic.items() if k not in {"recent_candles","candles"}},
         }
         result=None
-        if any((GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY,
+        if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY,
                 CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY, HF_TOKEN)) and now >= OPENAI_GLOBAL_RATE_LIMIT_UNTIL:
             try:
                 prompt=("You are the validation layer of a quantitative XAU/USD trading system. "
@@ -3475,7 +3484,7 @@ async def book_openai_second_opinion(symbol: str, interval: str) -> dict[str, An
 
         if ai is None:
             ai = {"signal": "WAIT", "confidence": 0, "reason": "OpenAI unavailable.", "mode": "fallback"}
-            if any((GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
+            if any((experiential.KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY)):
                 try:
                     prompt = (
                         "You are the second-opinion validator for XAU/USD. "
@@ -5932,6 +5941,9 @@ async def ai_providers_control(body: AIControlBody, authorization: str | None = 
         for p in list(AI_PROVIDER_ENABLED):
             AI_PROVIDER_ENABLED[p] = bool(body.all_enabled)
         AI_AUTO_MODE = bool(body.all_enabled)
+        experiential.enabled["free"] = bool(body.all_enabled)
+        if not body.all_enabled:
+            experiential.enabled["paid"] = False
         return {"ok":True,"auto_mode":AI_AUTO_MODE,"enabled":dict(AI_PROVIDER_ENABLED)}
     if body.provider:
         provider = body.provider.strip().lower()
@@ -5940,6 +5952,28 @@ async def ai_providers_control(body: AIControlBody, authorization: str | None = 
         AI_PROVIDER_ENABLED[provider] = (not AI_PROVIDER_ENABLED[provider]) if body.enabled is None else bool(body.enabled)
         return {"ok":True,"provider":provider,"enabled":AI_PROVIDER_ENABLED[provider],"auto_mode":AI_AUTO_MODE}
     raise HTTPException(status_code=400, detail="provider yoki all_enabled kerak")
+
+@app.get("/api/v1/ai/experiential")
+async def experiential_status(authorization: str | None = Header(default=None), session: Session = Depends(db)):
+    require_admin(authorization, session)
+    return await experiential.snapshot()
+
+class ExperientialControlBody(BaseModel):
+    group: str
+    enabled: bool | None = None
+    model: str | None = None
+
+@app.post("/api/v1/ai/experiential/control")
+async def experiential_control(body: ExperientialControlBody, authorization: str | None = Header(default=None), session: Session = Depends(db)):
+    require_admin(authorization, session)
+    if body.enabled is None and body.model is None:
+        raise HTTPException(status_code=400, detail="enabled yoki model kerak")
+    try:
+        return await experiential.control(body.group, body.enabled, body.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Experiential API unavailable") from exc
 
 @app.get("/api/v1/ai/providers")
 async def ai_providers_status(authorization: str | None = Header(default=None), session: Session = Depends(db)):
