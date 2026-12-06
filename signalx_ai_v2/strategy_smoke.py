@@ -679,7 +679,7 @@ assert ict_v5.news_state([event],cutoff,cutoff-3601)["status"]=="UNKNOWN"
 sim_bars=[[cutoff,103.5,104,103,103.5],[cutoff+300,103.5,lv["tp1"]+.2,103,lv["tp1"]]]
 sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
-assert 'and "ict" not in keys' in app_text
+assert 'not {"ict","technical"}.intersection(keys)' in app_text
 print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
 
 # Technical V3: synthetic positive and mirrored negative fixtures; causal, no repeat retest.
