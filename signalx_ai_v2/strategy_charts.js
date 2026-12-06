@@ -12,6 +12,25 @@ const tick=(t,type)=>{const d=new Date(t*1000),z={timeZone:'Asia/Tashkent'};retu
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
 let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
 let liveTimer=null,liveRequest=null,liveSnapshot=null,liveBarTime=null;
+let trendStructure=[],trendAutoFit=true;
+function trendRange(bars,lines,group=null){
+ const indices=new Map(bars.map((b,i)=>[b.time,i]));
+ const chosen=lines.filter(t=>(!group||t.group===group)&&indices.has(t.start)&&indices.has(t.end));
+ if(!chosen.length)return null;
+ const first=Math.min(...chosen.map(t=>indices.get(t.start)));
+ const last=group?Math.max(...chosen.map(t=>indices.get(t.end))):bars.length-1;
+ const pad=Math.max(5,Math.ceil((last-first+1)*.03));
+ return {from:Math.max(-2,first-pad),to:last+pad};
+}
+function fitTrendlines(group=null){
+ if(!chart||lastPayload?.strategy!=='trendline'||picked!=='current')return false;
+ const range=trendRange(barsOf(lastPayload),trendStructure,group);
+ if(!range)return false;
+ chart.timeScale().applyOptions({minBarSpacing:.1});
+ chart.priceScale('right').applyOptions({autoScale:true});
+ chart.timeScale().setVisibleLogicalRange(range);
+ return true;
+}
 function liveLabel(text,color){const el=$('lw-live');if(el){el.hidden=false;el.textContent=text;el.style.color=color;}}
 function applyLive(p){
  if(!p||p.strategy!=='trendline'||!candle)return;
@@ -66,12 +85,24 @@ function libraryLoad(){
  return library;
 }
 class AnalysisPrimitive{
- constructor(){this.items=[];this.att=null;this.views=[{zOrder:()=> 'normal',renderer:()=>({drawBackground:t=>this.paint(t,true),draw:t=>this.paint(t,false)})}];}
+ constructor(){this.items=[];this.indices=new Map();this.att=null;this.views=[{zOrder:()=> 'normal',renderer:()=>({drawBackground:t=>this.paint(t,true),draw:t=>this.paint(t,false)})}];}
  attached(info){this.att=info;}
  detached(){this.att=null;}
  paneViews(){return this.views;}
  updateAllViews(){}
+ setBars(bars){this.indices=new Map(bars.map((b,i)=>[b.time,i]));}
  setItems(items){this.items=items;this.att?.requestUpdate();}
+ autoscaleInfo(from,to){
+   let low=Infinity,high=-Infinity;
+   for(const it of this.items){
+     if(!it.trendGroup||!finite(it.price)||!finite(it.price2))continue;
+     const a=this.indices.get(it.start),b=this.indices.get(it.end);
+     if(!finite(a)||!finite(b)||b<a||b<from||a>to)continue;
+     const at=x=>b===a?it.price:it.price+(it.price2-it.price)*(x-a)/(b-a);
+     const p=at(Math.max(a,from)),q=at(Math.min(b,to));low=Math.min(low,p,q);high=Math.max(high,p,q);
+   }
+   return finite(low)&&finite(high)?{priceRange:{minValue:low,maxValue:high}}:null;
+ }
  paint(target,background){
    if(!this.att)return;
    target.useMediaCoordinateSpace(({context:ctx,mediaSize:size})=>{
@@ -112,6 +143,7 @@ class AnalysisPrimitive{
 }
 function clean(){
  if(chart){chart.remove();chart=null;}
+ trendStructure=[];trendAutoFit=true;const button=$('lw-all-trends');if(button){button.hidden=true;button.disabled=true;}
  candle=null;primitive=null;markerApi=null;emaSeries=[];lastPayload=null;lastBarsKey='';lastDrawKey='';requestFrame='';picked='current';hadBars=false;
 }
 function leave(){generation++;stopLive();scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
@@ -136,7 +168,7 @@ function draw(p,L){
  const barKey=p.timeframe+':'+(p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
-   candle.setData(bars);liveBarTime=null;
+   candle.setData(bars);primitive.setBars(bars);liveBarTime=null;
    for(const [n,series] of emaSeries){
      const pts=p.strategy==='technical'?(p.ema?.[String(n)]||[]).filter(x=>Array.isArray(x)&&times.has(x[0])&&finite(x[1])).map(x=>({time:x[0],value:x[1]})):[];
      series.applyOptions({visible:pts.length>0});series.setData(pts);
@@ -188,7 +220,7 @@ function draw(p,L){
    structure=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
    for(const t of structure){
      const color=t.up?'#32e7a7':'#ff6377';
-     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,trendGroup:t.group,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -227,6 +259,9 @@ function draw(p,L){
  if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
  marks.sort((a,b)=>a.time-b.time);
  const dk=JSON.stringify([items,marks]);if(dk!==lastDrawKey){primitive.setItems(items);markerApi.setMarkers(marks);lastDrawKey=dk;}
+ trendStructure=structure;
+ const allButton=$('lw-all-trends');if(allButton){allButton.hidden=p.strategy!=='trendline'||!!historical;allButton.disabled=!structure.length;}
+ if(p.strategy==='trendline'&&!historical&&trendAutoFit&&structure.length){trendAutoFit=false;fitTrendlines();}
  $('lw-price').textContent=fmt(last?.close);
  $('lw-signal').textContent=historical?historical.side+' · TARIX':confirmed?side+' · AI TASDIQ':'WAIT';
  $('lw-signal').className='lw-signal '+(confirmed?side:'WAIT');
@@ -248,7 +283,9 @@ function draw(p,L){
        const title=document.createElement('strong');title.style.color=t?(t.up?chartColors.green:chartColors.red):'#95a4b5';
        title.textContent=group.replace('_',' ')+' · '+(t?(t.status==='BROKEN'?'BROKEN':t.touches<3?'2 TOUCH':'FOUND'):(result?.groups?.[group]==='NOT_FOUND'?'NOT FOUND':result?.status==='AI_UNAVAILABLE'?'AI UNAVAILABLE':'AI WAIT'));
        const details=document.createElement('p');details.className='muted';details.textContent=t?(t.span_bars||0)+' sham · '+t.touches+' touch · A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Oxiri: '+fmt(t.price2)+' · Body cross: '+(t.body_crosses??'—')+(t.break_reason?' · '+t.break_reason+' invalidation':''):(result?.groups?.[group]==='NOT_FOUND'?'Haqiqiy mos swing juftligi topilmadi.':'AI tasdig‘i kutilmoqda.');
-       el.append(title,details);cards.append(el);
+       el.append(title,details);
+       if(t){const focus=document.createElement('button');focus.type='button';focus.textContent='Grafikda ko‘rish';focus.onclick=()=>{trendAutoFit=false;fitTrendlines(group);};el.append(focus);}
+       cards.append(el);
      }
    }
  }
@@ -276,8 +313,9 @@ async function render(symbol,strategy,timeframe,fetcher){
 }
 function init(){
  $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.LightweightCharts)draw(lastPayload,window.LightweightCharts);};
- $('lw-fit').onclick=()=>{if(chart)chart.timeScale().fitContent();};
- $('lw-latest').onclick=()=>{if(!lastPayload)return;picked='current';draw(lastPayload,window.LightweightCharts);const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-(lastPayload.strategy==='trendline'?180:90)),to:n+6});};
+ $('lw-fit').onclick=()=>{trendAutoFit=false;if(chart){chart.priceScale('right').applyOptions({autoScale:true});chart.timeScale().fitContent();}};
+ $('lw-all-trends').onclick=()=>{trendAutoFit=false;fitTrendlines();};
+ $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.LightweightCharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-(lastPayload.strategy==='trendline'?180:90)),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 window.SignalXStrategyChart={render,leave};
