@@ -486,7 +486,10 @@ for side,opposite in (("BUY","SELL"),("SELL","BUY")):
         assert result["ai_answered"]==sum(v in ("BUY","SELL","WAIT") for v in votes)
     assert not check("trendline","WAIT",["WAIT"]*8,8)["ai_approved"]
     assert check("trendline","WAIT",["WAIT"]*8,8)["ai_confirmations"]==0
-    for key in ("ict","technical","classic","fibonacci","snr"):
+    assert check("ict",side,[side]*3,8)["ai_approved"]
+    assert not check("ict",side,[side]*2,8)["ai_approved"]
+    assert not check("ict",side,[side]*3+[opposite],8)["ai_approved"]
+    for key in ("technical","classic","fibonacci","snr"):
         assert not check(key,side,[side]*3,8)["ai_approved"]
         assert check(key,side,[side]*7,8)["ai_approved"]
         assert not check(key,side,[side]*7+[opposite],8)["ai_approved"]
@@ -632,3 +635,49 @@ assert shared_ns["display_source"]("BTC/USD","H1")=={}
 assert shared["close"]==short["close"]
 assert 'strategy not in ("chart","views")' in app_text
 print("Unified display chart: shared symbol/timeframe history, 2000 cap, instrument isolation and unchanged analysis feed passed.")
+
+# ICT Smart V5: causal sweep -> displaced MSS -> first FVG retest,
+# mirrored BUY/SELL fixtures and a calendar blackout; not performance results.
+import ict_smart_engine as ict_v5
+from research_backtest import simulate_ict
+cutoff=1800000000
+pattern=[0,.4,.6,.4,0,-.4,-.6,-.4]
+m5=[]
+for i in range(80):
+    p=100+pattern[i%8]
+    m5.append([cutoff-(84-i)*300,p,p+1.6,p-1.6,p])
+for i,ohlc in enumerate([(99.5,100,97.4,99.1),(99.3,103.4,99.1,103.2),(103.4,104.7,103.0,104.2),(102.7,103.8,102.6,103.5)],80):
+    m5.append([cutoff-(84-i)*300,*ohlc])
+tf={"M5":m5};ends={"M5":cutoff}
+for f in ("D1","H4","H1","M30","M15"):
+    sec=ict_v5.SECONDS[f];data=[]
+    for i in range(80):
+        p=116+i*.15+pattern[i%8]*3
+        data.append([cutoff-(80-i)*sec,p,p+.7,p-.7,p])
+    tf[f]=data;ends[f]=cutoff
+clear={"status":"CLEAR","reason":"synthetic calendar"}
+buy=ict_v5.evaluate(tf,ends,"XAU/USD",clear)
+assert buy["candidate"]=="BUY",buy
+assert buy["signal"]=="WAIT" and buy["research_only"]
+lv=buy["levels"]
+assert lv["sl"]<lv["sweep_extreme"]<lv["entry"]<lv["tp1"]<=lv["tp2"]
+assert lv["sweep_time"]<lv["mss_time"]<lv["fvg_time"]<lv["retest_time"]
+assert lv["rr_tp1"]>=1.5
+mirrored={f:[[b[0],250-b[1],250-b[3],250-b[2],250-b[4]] for b in rows] for f,rows in tf.items()}
+sell=ict_v5.evaluate(mirrored,ends,"BTC/USD",clear)
+assert sell["candidate"]=="SELL",sell
+assert sell["levels"]["tp2"]<=sell["levels"]["tp1"]<sell["levels"]["entry"]<sell["levels"]["sweep_extreme"]<sell["levels"]["sl"]
+assert ict_v5.evaluate(tf,ends,"BTC/USD",{"status":"BLOCKED","reason":"CPI"})["candidate"]=="WAIT"
+assert ict_v5.evaluate({**tf,"M5":m5[:-1]},{**ends,"M5":cutoff-300},"XAU/USD",clear)["candidate"]=="WAIT"
+assert ict_v5.evaluate({**tf,"H4":mirrored["H4"]},ends,"BTC/USD",clear)["candidate"]=="WAIT"
+assert ict_v5.evaluate(tf,{**ends,"H1":cutoff+3600},"BTC/USD",clear)["candidate"]=="WAIT"
+assert ict_v5.news_state([],cutoff,None)["status"]=="UNKNOWN"
+event_time=dt.datetime.fromtimestamp(cutoff,dt.timezone.utc).isoformat()
+event={"country":"USD","impact":"High","date":event_time,"title":"Synthetic CPI"}
+assert ict_v5.news_state([event],cutoff,cutoff)["status"]=="BLOCKED"
+assert ict_v5.news_state([event],cutoff,cutoff-3601)["status"]=="UNKNOWN"
+sim_bars=[[cutoff,103.5,104,103,103.5],[cutoff+300,103.5,lv["tp1"]+.2,103,lv["tp1"]]]
+sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
+assert sim["trades"]==1 and sim["wins"]==1,sim
+assert 'and "ict" not in keys' in app_text
+print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")

@@ -1,0 +1,151 @@
+"""ICT Smart Engine V5: deterministic closed-candle research signals, no execution."""
+import math
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+
+VERSION="ict-smart-v5"
+FRAMES=("D1","H4","H1","M30","M15","M5")
+SECONDS={"D1":86400,"H4":14400,"H1":3600,"M30":1800,"M15":900,"M5":300,"M1":60}
+LOOKBACK=400
+
+def pivots(rows, field, strength=2):
+    return [(i,b[field]) for i,b in enumerate(rows) if strength<=i<len(rows)-strength
+            and all((b[field]>rows[j][field] if field==2 else b[field]<rows[j][field])
+                    for j in range(i-strength,i+strength+1) if j!=i)]
+
+def bias(rows):
+    hi=pivots(rows,2);lo=pivots(rows,3)
+    if len(hi)<2 or len(lo)<2:return 0
+    if hi[-1][1]>hi[-2][1] and lo[-1][1]>lo[-2][1]:return 1
+    if hi[-1][1]<hi[-2][1] and lo[-1][1]<lo[-2][1]:return -1
+    return 0
+
+def atr(rows):
+    tr=[max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])) for a,b in zip(rows,rows[1:])]
+    return sum(tr[-14:])/14 if len(tr)>=14 else 0
+
+def dealing_range(rows):
+    h=pivots(rows,2);l=pivots(rows,3)
+    if not h or not l:return None
+    low,high=l[-1][1],h[-1][1]
+    return (low,high,(low+high)/2) if high>low else None
+
+def news_state(events, now, fetched_at):
+    # The source provides current-week scheduled releases only. Missing or stale
+    # coverage is UNKNOWN, never silently treated as a clear calendar.
+    if not isinstance(events,list) or not events or fetched_at is None or not 0<=now-fetched_at<=1800:
+        return {"status":"UNKNOWN","reason":"Economic calendar unavailable"}
+    tz=ZoneInfo("America/New_York")
+    local=datetime.fromtimestamp(now,tz)
+    start=(local-timedelta(days=(local.weekday()+1)%7)).date()
+    parsed=[];coverage=False
+    for e in events:
+        try:
+            stamp=datetime.fromisoformat(e["date"].replace("Z","+00:00"))
+            if stamp.tzinfo is None:raise ValueError()
+            day=stamp.astimezone(tz).date()
+            if start<=day<start+timedelta(days=7):coverage=True
+            if str(e.get("country","")).upper()!="USD" or str(e.get("impact","")).upper()!="HIGH":continue
+            parsed.append((stamp.timestamp(),str(e.get("title","USD High Impact"))[:100]))
+        except (ValueError,TypeError,KeyError,AttributeError):
+            return {"status":"UNKNOWN","reason":"Calendar timestamp invalid"}
+    # Around weekly rollover an adjacent week's events may be absent.
+    if not coverage or (local.weekday()==5 and local.hour==23 and local.minute>=30) or (local.weekday()==6 and local.hour==0 and local.minute<30):
+        return {"status":"UNKNOWN","reason":"Calendar week coverage unavailable"}
+    near=[(t,name) for t,name in parsed if abs(t-now)<=1800]
+    if near:
+        t,name=min(near,key=lambda x:abs(x[0]-now))
+        return {"status":"BLOCKED","reason":name,"event_time":int(t)}
+    return {"status":"CLEAR","reason":"No scheduled high-impact USD release within 30 minutes"}
+
+def evaluate(tf,ends,symbol,news=None):
+    result={"name":"ICT Trade","candidate":"WAIT","signal":"WAIT","reason":"ICT V5 · WAIT",
+            "levels":{},"ai_confirmations":0,"engine":VERSION,"pro_signal":"WAIT",
+            "research_only":True,"news":news or {"status":"UNKNOWN","reason":"No historical calendar"}}
+    lv=result["levels"]
+    def wait(why):
+        result["reason"]="ICT V5 · "+why
+        return result
+    # The caller passes only candles known closed at the M5 decision timestamp.
+    cutoff=ends.get("M5")
+    if not cutoff:return wait("M5 history missing")
+    rows={k:tf.get(k,[])[-LOOKBACK:] for k in (*FRAMES,"M1")}
+    if any(len(rows[k])<(80 if k=="M5" else 30) for k in FRAMES):
+        return wait("D1/H4/H1/M30/M15/M5 history insufficient")
+    if any(not ends.get(k) or ends[k]>cutoff or cutoff-ends[k]>max(SECONDS[k]*3,600) for k in FRAMES if k!="D1"):
+        return wait("Higher timeframe stale or unclosed")
+    # Gold daily candles can span weekends; do not use an old daily bias indefinitely.
+    if not ends.get("D1") or ends["D1"]>cutoff or cutoff-ends["D1"]>4*86400:
+        return wait("Daily bias unavailable")
+    if any(any(not all(math.isfinite(x) for x in b[1:5]) or b[3]<=0 or not b[3]<=min(b[1],b[4])<=max(b[1],b[4])<=b[2] for b in rows[k]) for k in FRAMES):
+        return wait("Invalid OHLC")
+    bs={k:bias(rows[k]) for k in ("D1","H4","H1")}
+    lv.update({k.lower()+"_bias": "BUY" if v==1 else "SELL" if v==-1 else "WAIT" for k,v in bs.items()})
+    d=bs["H1"]
+    if not d or bs["H4"]!=d or bs["D1"]==-d:return wait("HTF bias not aligned")
+    r15,r30=dealing_range(rows["M15"]),dealing_range(rows["M30"])
+    if not r15 or not r30:return wait("Premium/Discount range unavailable")
+    lv.update(equilibrium=r15[2],equilibrium_m30=r30[2],range_low=r15[0],range_high=r15[1])
+    a=rows["M5"];n=len(a);last=n-1
+    # All setup bars must be consecutive; never bridge a session/feed gap.
+    if any(a[i][0]-a[i-1][0]!=300 for i in range(max(1,n-24),n)):
+        return wait("Recent M5 candle gap")
+    unit=atr(a[:-1])
+    if unit<=0:return wait("ATR unavailable")
+    final=a[-1];close=final[4]
+    f=3 if d==1 else 2;opposite=2 if d==1 else 3
+    for i in range(last-3,max(12,last-16),-1):
+        sweep=a[i];before=a[:i];liq=pivots(before,f);structure=pivots(before,opposite)
+        if not liq or not structure:continue
+        # Nearest prior confirmed liquidity plus a confirmed opposing swing.
+        li,level=liq[-1];mi,mss=structure[-1]
+        if i-li>80 or i-mi>80:continue
+        extreme=sweep[f]
+        if (level-extreme)*d<.08*unit or (sweep[4]-level)*d<.05*unit:continue
+        if (extreme-r15[2])*d>0 or (extreme-r30[2])*d>0:continue
+        # Break must occur after the sweep, with a wide directional body and
+        # a close through the PRE-SWEEP confirmed structure.
+        for j in range(i+1,min(i+6,last-1)):
+            b=a[j];span=b[2]-b[3]
+            if span<=0 or (b[4]-b[1])*d<.8*unit or abs(b[4]-b[1])/span<.60 or (b[4]-mss)*d<.08*unit:continue
+            if any((x[f]-extreme)*d<0 for x in a[i+1:j+1]):continue
+            # Three consecutive candles; the displacement is the middle one.
+            first,third=a[j-1],a[j+1]
+            low,high=(first[2],third[3]) if d==1 else (third[2],first[3])
+            if high-low<.10*unit:continue
+            lv.update(sweep_price=level,sweep_extreme=extreme,sweep_time=sweep[0],mss=mss,mss_time=b[0],
+                      displacement_atr=round(abs(b[4]-b[1])/unit,2),fvg_low=low,fvg_high=high,fvg_time=third[0])
+            ob=next((x for x in reversed(a[max(0,i-5):j]) if (x[4]-x[1])*d<0),None)
+            if ob:lv.update(ob_low=ob[3],ob_high=ob[2],ob_time=ob[0],ob_confluence=bool(ob[3]<=high and ob[2]>=low))
+            # Only first retest after FVG confirmation; invalidate filled-through
+            # gaps, broken sweep extremes and re-entries before the latest bar.
+            post=a[j+2:last]
+            if any(x[3]<=high and x[2]>=low for x in post):continue
+            if any((x[f]-extreme)*d<0 or (x[4]-(low if d==1 else high))*d<0 for x in a[j+2:]):continue
+            if not (final[3]<=high and final[2]>=low):continue
+            edge=high if d==1 else low
+            if (close-edge)*d<.02*unit or (close-r15[2])*d>0 or (close-r30[2])*d>0:continue
+            span=final[2]-final[3]
+            m5=span>0 and (close-final[1])*d>=.10*unit and (close-final[f])*d>=.55*span
+            # Optional M1 refinement inside the same closed M5 retest bar.
+            minute=[x for x in rows["M1"] if final[0]<=x[0] and x[0]+60<=cutoff] if ends.get("M1",0)<=cutoff else []
+            m1= len(minute)==5 and all(y[0]-x[0]==60 for x,y in zip(minute,minute[1:])) and any(x[3]<=high and x[2]>=low for x in minute[:-1]) and (minute[-1][4]-minute[-1][1])*d>0 and (minute[-1][4]-edge)*d>0
+            if not (m5 or m1):continue
+            sl=extreme-d*.10*unit;risk=(close-sl)*d
+            if risk<=0 or risk>4*unit:continue
+            targets=sorted({p for k in ("M15","M30","H1") for _,p in pivots(rows[k],opposite) if (p-close)*d>0},key=lambda p:(p-close)*d)
+            if not targets:continue
+            tp1=targets[0]
+            if (tp1-close)*d/risk<1.5:continue
+            tp2=targets[1] if len(targets)>1 else tp1
+            if min(sl,tp1,tp2)<=0:continue
+            side="BUY" if d==1 else "SELL"
+            lv.update(entry=close,sl=sl,tp1=tp1,tp2=tp2,rr_tp1=round((tp1-close)*d/risk,2),
+                      rr_tp2=round((tp2-close)*d/risk,2),retest_time=final[0],entry_tf="M1" if m1 else "M5")
+            result["pro_signal"]=side
+            if result["news"]["status"]=="BLOCKED":return wait("News blackout · "+result["news"]["reason"])
+            # Unknown calendar: technical candidate remains visible for research
+            # but live AI approval is blocked by the caller.
+            result.update(candidate=side,reason="ICT V5 · Sweep → Displacement → MSS → FVG first retest · "+lv["entry_tf"]+" · News "+result["news"]["status"])
+            return result
+    return wait("Sweep / MSS / displacement / first FVG retest or liquidity target pending")

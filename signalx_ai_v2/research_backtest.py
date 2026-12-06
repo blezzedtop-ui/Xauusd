@@ -82,6 +82,73 @@ def simulate(signals,base,symbol,start,end):
             open_count+=1;break
     return {**score(trades),"open":open_count,"gap_skips":gaps,"signals":len(signals)}
 
+def simulate_ict(signals,base,symbol,start,end):
+    """Structural stop and first opposite liquidity target, next M5 close.
+    No historical AI or calendar replay; never used for automatic promotion."""
+    closes=[b[0]+300 for b in base];trades=[];next_free=start;daily=defaultdict(int);open_count=0;gaps=0;skipped=0
+    for ts,side,lv in signals:
+        if ts<start or ts>=end or ts<next_free:continue
+        i=bisect_right(closes,ts)
+        if i>=len(base) or closes[i]>=end:continue
+        if closes[i]-ts!=300:gaps+=1;continue
+        day=datetime.fromtimestamp(closes[i],timezone.utc).date().isoformat()
+        if daily[day]>=3:continue
+        price=base[i][4];d=1 if side=="BUY" else -1;sl=lv["sl"];tp=lv["tp1"]
+        risk=(price-sl)*d
+        if risk<=0 or (tp-price)*d<1.5*risk:
+            skipped+=1;continue
+        # The signal is expired if the next entry bar already hit either level.
+        if (base[i][3]<=sl or base[i][2]>=tp) if d==1 else (base[i][2]>=sl or base[i][3]<=tp):
+            skipped+=1;continue
+        daily[day]+=1
+        cost_est=.30 if symbol=="XAU/USD" else (2*price+risk)*.001
+        resolved=False;prev=base[i][0]
+        for k in range(i+1,len(base)):
+            b=base[k]
+            if b[0]+300>=end:break
+            if b[0]-prev!=300:
+                exit_price=min(b[1],sl) if d==1 else max(b[1],sl);gaps+=1
+            else:
+                stop=b[3]<=sl if d==1 else b[2]>=sl
+                target=b[2]>=tp if d==1 else b[3]<=tp
+                if not stop and not target:prev=b[0];continue
+                exit_price=(min(b[1],sl) if d==1 else max(b[1],sl)) if stop else tp
+            cost=.30 if symbol=="XAU/USD" else (price+exit_price)*.001
+            trades.append({"r":((exit_price-price)*d-cost)/(risk+cost_est)})
+            next_free=b[0]+300;resolved=True;break
+        if not resolved:open_count+=1;break
+    return {**score(trades),"open":open_count,"gap_skips":gaps,"entry_skips":skipped,"signals":len(signals)}
+
+def replay_ict(symbol,ordered,ends,base,start,finish):
+    from ict_smart_engine import evaluate, FRAMES, VERSION
+    result={"strategy":"ict","timeframe":"M5","engine":VERSION,"status":"insufficient","decision":"research_only",
+            "historical_news":False,"historical_ai":False}
+    if any(k not in ordered for k in FRAMES):
+        return {**result,"reason":"ICT V5: multi-timeframe tarix yetarli emas"}
+    needed=tuple(FRAMES)+(("M1",) if "M1" in ordered else ())
+    indices=[i for i,t in enumerate(ends["M5"]) if i>=79 and start<=t<finish][-MAX_EVALUATIONS:]
+    signals=[];eligible=[]
+    for i in indices:
+        ts=ends["M5"][i];local={};closed={}
+        for f in needed:
+            n=bisect_right(ends[f],ts)
+            minimum=80 if f=="M5" else 30 if f!="M1" else 1
+            if n<minimum:
+                if f=="M1":continue
+                break
+            local[f]=ordered[f][max(0,n-400):n];closed[f]=ends[f][n-1]
+        if not all(f in local for f in FRAMES):continue
+        v=evaluate(local,closed,symbol)
+        eligible.append(ts)
+        if v["candidate"] in ("BUY","SELL"):signals.append((ts,v["candidate"],v["levels"]))
+    if len(eligible)<30:
+        return {**result,"reason":"ICT V5: causal warmup/history <30 eligible M5 bars","evaluations":len(eligible)}
+    boundary=int(eligible[0]+(finish-eligible[0])*.6)
+    modes={"ict_v5":{"train":simulate_ict([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),
+                    "test":simulate_ict([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
+    return {**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,
+            "modes":modes,"qualified":[],"reason":"Technical-only sample; historical AI and news missing; no auto approval"}
+
 def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn):
     """Replay PRO candidate engine only; paper ATR execution model is unchanged."""
     from pro_strategy_engine import evaluate, VERSION
@@ -92,6 +159,8 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
     start=base[0][0]+300;finish=base[-1][0]+300;split=int(start+(finish-start)*.6)
     output=[]
     for key,frame in configured.items():
+        if key=="ict":
+            output.append(replay_ict(symbol,ordered,ends,base,start,finish));continue
         # New strict AI trendline is not the retired PRO V2 strategy. Do not
         # present V2 replay statistics as evidence for the new live engine.
         if key=="trendline":
@@ -122,4 +191,4 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
         output.append({"strategy":key,"timeframe":frame,"status":"tested","evaluations":count,"from":eval_start,"split":boundary,"to":finish,
                        "modes":modes,"qualified":[],"decision":"research_only"})
     return {"status":"complete","symbol":symbol,"from":start,"to":finish,"base_bars":len(base),"rows":output,"engine":VERSION,
-            "method":"PRO shared candidate formulas only; no historical AI votes. Next M5 close, ATR paper stop, 1.5R target, paper fee assumptions; chronological split; no automatic promotion."}
+            "method":"Technical candidates only; no historical AI/news. ICT V5 structural stop and opposite liquidity TP1; other PRO strategies use ATR paper execution. Chronological split; no automatic promotion."}

@@ -6,6 +6,7 @@ from technical_views import build_views
 from research_backtest import run_research
 import pro_pilot
 import pro_strategy_engine
+import ict_smart_engine
 import legacy_host
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
@@ -90,7 +91,7 @@ LIVE_TRENDLINE_VERSION = "strict-ai-trendline-v4"
 TRENDLINE_CONSENSUS_VERSION = 2
 
 def live_engine_for(key):
-    return LIVE_TRENDLINE_VERSION if key=="trendline" else pro_strategy_engine.engine_for(key)
+    return LIVE_TRENDLINE_VERSION if key=="trendline" else ict_smart_engine.VERSION if key=="ict" else pro_strategy_engine.engine_for(key)
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -271,6 +272,17 @@ def init_store():
                 state["pending"]=None
                 state["model_trials"]=[]
                 state["engine_version"]=ENGINE_VERSION
+            if state.get("ict_engine")!=ict_smart_engine.VERSION:
+                state.get("strategies",{}).pop("ict",None)
+                state.get("strategy_scans",{}).pop("ict",None)
+                state.get("strategy_ai_history",{}).pop("ict",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="ict"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("ict",None)
+                if state.get("pending") and "ict" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state.pop("chart_stale_base",None)
+                state["ict_engine"]=ict_smart_engine.VERSION
             if state.get("trendline_history_version")!=1:
                 state.pop("trendline_chart_feed",None)
                 state.pop("chart_stale_base",None)
@@ -309,7 +321,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-pro-strict-ai-v4-pending" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-ict-v5-structural-v1" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -317,7 +329,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-strict-ai-v4-pending")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-ict-v5-structural-v1")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -329,11 +341,12 @@ def persist_settings(settings):
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
 
 def autotrade_view():
-    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,
-            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
+    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,"research_locked":["ict"],
+            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(v for k,v in AUTO_SETTINGS["strategies"].items() if k!="ict") and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
 
 def auto_allowed(keys):
-    return bool(AUTO_SETTINGS["enabled"] and keys and all(AUTO_SETTINGS["strategies"].get(k,False) for k in keys))
+    # V5 structural SL/TP requires its own validated executor and backtest.
+    return bool(AUTO_SETTINGS["enabled"] and keys and "ict" not in keys and all(AUTO_SETTINGS["strategies"].get(k,False) for k in keys))
 
 def persist_auto(settings):
     with psycopg.connect(db_url(),connect_timeout=8) as conn:
@@ -714,11 +727,29 @@ def select_active_trendline(bars, atr, trend):
 def strategy_set(tf, fs, entry_tf="M15", trend_frames=(), research_trend=None):
     return pro_strategy_engine.strategy_set(tf,fs,entry_tf,trend_frames,research_trend)
 
+ICT_NEWS_CACHE={"events":[],"fetched":None,"attempt":0}
+async def ict_news_refresh(client):
+    now=time.time()
+    if now-ICT_NEWS_CACHE["attempt"]>=900:
+        ICT_NEWS_CACHE["attempt"]=now
+        try:
+            resp=await client.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json",timeout=6)
+            resp.raise_for_status()
+            events=resp.json()
+            if isinstance(events,list) and events:
+                ICT_NEWS_CACHE.update(events=events,fetched=time.time())
+        except (httpx.HTTPError,ValueError,TypeError):pass
+    status=ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])
+    print("ICT_V5_NEWS "+status["status"],flush=True)
+    return status
+
 def strategy_snapshot(key,frame,tf,ends,symbol):
     rows=tf.get(frame,[])
     atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0
-    result=trendline_trade_setup(rows[-2000:],symbol,atr) if key=="trendline" else pro_strategy_engine.evaluate(key,tf,frame)
-    result.update(timeframe=frame,trend_frames=["M30","M5"] if key=="ict" else [],
+    result=trendline_trade_setup(rows[-2000:],symbol,atr) if key=="trendline" else ict_smart_engine.evaluate(tf,ends,symbol,ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])) if key=="ict" else pro_strategy_engine.evaluate(key,tf,frame)
+    if key=="ict" and result["news"]["status"]!="CLEAR":
+        result["candidate"]="WAIT";result["reason"]+=" · News filter: "+result["news"]["status"]
+    result.update(timeframe=frame,trend_frames=["D1","H4","H1","M30","M15","M5","M1"] if key=="ict" else [],
                   candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,atr=atr)
     return result
 
@@ -820,7 +851,7 @@ def strategy_consensus(key,side,replies,total):
     # Input has already been validated and deduplicated by model identity.
     valid=[v for v in replies if v in ("BUY","SELL","WAIT")]
     answered=len(valid)
-    dynamic=key=="trendline"
+    dynamic=key in ("trendline","ict")
     rate=.75 if dynamic else .8
     required=max(3,math.ceil(answered*rate)) if dynamic else max(MIN_AI_MODELS,math.ceil(total*rate))
     count=sum(v==side for v in valid) if side in ("BUY","SELL") else 0
@@ -834,7 +865,7 @@ def record_trials(state, strategies, votes, atr, now):
     # Prospective independent shadow outcomes. No real orders, no history fitting.
     trials=state.setdefault("model_trials",[])
     for key,setup in strategies.items():
-        if setup["candidate"]=="WAIT":continue
+        if setup["candidate"]=="WAIT" or key=="ict":continue
         for side in ("BUY","SELL"):
             mids=sorted({v["model"] for v in votes if v.get("model") and v.get("strategies",{}).get(key)==side})
             if mids:
@@ -923,11 +954,11 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features","news")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
-        "Evaluate each strategy independently. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
+        "Evaluate each strategy independently. For ICT V5, approve only the supplied technical candidate with aligned HTF, sweep, displacement, MSS, first FVG retest, structural SL and opposite liquidity TP; news must be CLEAR. Otherwise WAIT. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
     def decision_model(mid):
         slug=mid.removesuffix(":free").split("/")[-1]
@@ -1213,7 +1244,8 @@ async def tick(symbol):
                 configured=configured_timeframes(STATE)
                 frames=set(configured.values())
                 # PRO uses its own selected timeframe; ICT alone uses M30 and M5.
-                tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1"})
+                tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1","M1"})
+                await ict_news_refresh(client)
                 save_strategy_chart_feed(STATE,tf,ends,configured)
                 trend_feed=await refresh_trendline_history(client,symbol,STATE,tf,ends,configured)
                 update_technical_views(STATE,tf,ends)
@@ -1244,7 +1276,7 @@ async def tick(symbol):
                     if fresh and (is_new or changed):
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts}
-                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts:
+                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts and (key!="ict" or setup.get("news",{}).get("status")=="CLEAR"):
                         setup=old
                     else:
                         setup["signal"]="WAIT";setup["reason"]="Yangi yopilgan "+frame+" sham kutilmoqda"
@@ -1293,6 +1325,8 @@ async def tick(symbol):
                         replies=[v.get("strategies",{}).get(key) for v in panel]
                         setup.update(strategy_consensus(key,side,replies,total))
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
+                        if key=="ict" and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR":
+                            setup["ai_approved"]=False;setup["reason"]+=" · News filter blocked after AI review"
                         if setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
@@ -1308,7 +1342,7 @@ async def tick(symbol):
                     if len(directions)>1:STATE["note"]+=" | Qarama-qarshi signal bloklandi"
                     chosen_frames={k:configured[k] for k in approved}
                     entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved,timeframes=chosen_frames)
-                    auto_keys=[k for k in approved if AUTO_SETTINGS["strategies"].get(k,False)]
+                    auto_keys=[k for k in approved if k!="ict" and AUTO_SETTINGS["strategies"].get(k,False)]
                     auto_directions={strategies[k]["signal"] for k in auto_keys}
                     if auto_allowed(auto_keys) and not changed and len(auto_directions)==1 and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
                         auto_signal=next(iter(auto_directions))
@@ -2392,7 +2426,7 @@ class TimeframeControl(BaseModel):
 async def change_timeframe(body:TimeframeControl):
     if body.symbol not in STATES or body.strategy not in STRATEGIES or body.timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument, strategiya yoki timeframe noto‘g‘ri")
-    if body.strategy=="ict" and body.timeframe!="M5":raise HTTPException(400,"PRO ICT M30 → M5: grafik M5")
+    if body.strategy=="ict" and body.timeframe!="M5":raise HTTPException(400,"ICT Smart V5: M5 grafik, M1 optional entry confirmation")
     async with LOCK:
         state=STATES[body.symbol]
         if configured_timeframes(state)[body.strategy]!=body.timeframe:

@@ -179,7 +179,7 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4'?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
@@ -190,10 +190,12 @@ function draw(p,L){
  const scopeStart=anchor(historical?.time||st.candle_open)||latest;
  if(p.strategy==='ict'){
    const start=anchor(levels.sweep_time);
-   zone(levels.ob_low,levels.ob_high,'ORDER BLOCK',chartColors.green,'#30d59a21',start);
-   zone(levels.fvg_low,levels.fvg_high,'FVG',chartColors.blue,'#72a5ff20',start);
+   zone(levels.ob_low,levels.ob_high,'ORDER BLOCK',chartColors.green,'#30d59a21',anchor(levels.ob_time)||start);
+   zone(levels.fvg_low,levels.fvg_high,'FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||start);
    line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,start);
-   line(levels.mss,'MSS',chartColors.purple,start);
+   line(levels.mss,'MSS',chartColors.purple,anchor(levels.mss_time)||start);
+   line(levels.equilibrium,'M15 EQ 50%',chartColors.gold);line(levels.equilibrium_m30,'M30 EQ 50%',chartColors.muted);
+   line(levels.sweep_extreme,'SWEEP EXTREME',chartColors.red,start);
  }
  if(p.strategy==='classic'||p.strategy==='technical'){
    line(levels.pivot,'PIVOT',chartColors.gold);line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
@@ -256,6 +258,7 @@ function draw(p,L){
  }
  const marks=history.filter(h=>times.has(h.time)).map(h=>({time:h.time,position:h.side==='BUY'?'belowBar':'aboveBar',color:h.side==='BUY'?chartColors.green:chartColors.red,shape:h.side==='BUY'?'arrowUp':'arrowDown',text:h.side}));
  if(p.strategy==='ict'&&anchor(levels.sweep_time)!==null)marks.push({time:levels.sweep_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'SWEEP'});
+ if(p.strategy==='ict')for(const [key,label,color] of [['mss_time','MSS',chartColors.purple],['fvg_time','FVG',chartColors.blue],['retest_time','RETEST',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='classic'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
