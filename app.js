@@ -160,7 +160,7 @@ async function loadExperientialPanel(grid,force=false){
         change(turningOn?{enabled:true,model:choice}:{enabled:false});
       });
       box.append(title,toggle,search,select,details,save);
-      if(d.status?.[group]?.model)box.append(node('div','So‘nggi model: '+d.status[group].model+' · '+d.status[group].status,'mini'));
+      if(d.status?.[group])box.append(node('div','Holat: '+d.status[group].status+' · '+(d.status[group].model||'Model tanlanmagan')+(d.status[group].error?' · '+d.status[group].error:''),'mini'));
       panel.append(box);
     }
     experientialPanelLoadedAt=Date.now();

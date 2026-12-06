@@ -2,6 +2,8 @@
 import os
 import time
 import asyncio
+import logging
+import re
 import httpx
 
 KEY = os.getenv("EXPLABS_API_KEY", "").strip() or os.getenv("EXPERIENTIAL_API_KEY", "").strip()
@@ -13,6 +15,22 @@ _cache = []
 _cache_at = 0.0
 _lock = asyncio.Lock()
 _status = {}
+log = logging.getLogger("uvicorn.error")
+
+def safe_error(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        try:
+            code = str((exc.response.json().get("error") or {}).get("code") or "")
+        except Exception:
+            code = ""
+        code = code if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", code) else "unknown"
+        return f"HTTP {status} ({code})"
+    if isinstance(exc, httpx.RequestError):
+        return type(exc).__name__
+    if isinstance(exc, RuntimeError):
+        return "No eligible model or invalid response"
+    return type(exc).__name__
 
 async def _get(path):
     if not KEY:
@@ -68,15 +86,19 @@ async def snapshot():
     if KEY:
         try:
             models = await catalog()
-        except Exception:
-            error = "Model katalogini yuklab bo‘lmadi. API key va ulanishni tekshiring."
+        except Exception as exc:
+            error = "Model katalogi: " + safe_error(exc)
         try:
             core = await core_status()
-        except Exception:
-            pass
+        except Exception as exc:
+            error += ("; " if error else "") + "Kredit holati: " + safe_error(exc)
     else:
         error = "Render Environment bo‘limida EXPLABS_API_KEY sozlanmagan."
     g = groups(models, core)
+    if KEY and not error and not g["free"]:
+        error = ("Bepul core uchun Keep going on credits sozlamasini OFF qiling."
+                 if core.get("continue_on_credits") is True else
+                 "Kalit uchun bepul model topilmadi. Karta tasdiqlanishi va Free core huquqini tekshiring.")
     by_id = {m["id"]: m for m in models}
     return {"configured": bool(KEY), "enabled": dict(enabled), "selected": dict(selected),
             "status": dict(_status), "error": error, "core_today": core.get("today"),
@@ -113,38 +135,66 @@ async def control(group, value=None, model=None):
     return {"ok": True, "enabled": dict(enabled), "selected": dict(selected)}
 
 async def complete(group, prompt):
-    if not KEY or not enabled.get(group):
-        raise RuntimeError("Experiential group disabled or not configured")
-    models = await catalog()
-    core = {}
-    if group == "free":
-        try:
-            core = await core_status()
-        except Exception:
-            pass
-    choices = groups(models, core)[group]
-    model = selected[group]
-    if not model and group == "free":
-        model = next((i for c in CORE for i in (c + ":free", c) if i in choices), choices[0] if choices else "")
-    if not model or model not in choices:
-        raise RuntimeError("No eligible Experiential model selected")
-    # Recheck the provider's no-paid-continuation flag on every unsuffixed free call.
-    if group == "free" and not model.endswith(":free"):
-        if core.get("continue_on_credits") is not False or (core.get("today") or {}).get("remaining_tokens", 0) <= 0:
-            raise RuntimeError("Free allowance unavailable; paid continuation blocked")
-    if not enabled[group]:
-        raise RuntimeError("Experiential group disabled")
+    model = ""
     try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            response = await client.post(BASE + "/v1/chat/completions",
-                headers={"Authorization": "Bearer " + KEY},
-                json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 2048})
-            response.raise_for_status()
-            text = (response.json()["choices"][0]["message"].get("content") or "").strip()
-            if not text:
-                raise RuntimeError("Empty model response")
-        _status[group] = {"model": model, "status": "ONLINE"}
-        return text, "experiential_" + group
-    except Exception:
-        _status[group] = {"model": model, "status": "ERROR"}
+        if not KEY or not enabled.get(group):
+            raise RuntimeError("Experiential group disabled or not configured")
+        models = await catalog()
+        core = {}
+        if group == "free":
+            try:
+                core = await core_status()
+            except Exception as exc:
+                log.warning("Experiential credits: %s", safe_error(exc))
+        choices = groups(models, core)[group]
+        model = selected[group]
+        if model and model not in choices:
+            raise RuntimeError("Selected model is not eligible")
+        if group == "free":
+            candidates = [model] if model else sorted(
+                choices, key=lambda i: (0 if i == "gpt-6-luna:free" else
+                                        1 if i == "gpt-6-luna" else
+                                        2 if "deepseek" in i else
+                                        4 if "clef" in i else 3, i))
+        else:
+            candidates = [model] if model else []
+        if not candidates:
+            log.warning("Experiential no eligible models: catalog=%d free=%d core=%s continue=%s", len(models), len(choices), bool(core), core.get("continue_on_credits"))
+            raise RuntimeError("No eligible Experiential model selected")
+        last = None
+        for model in candidates[:3]:
+            if not enabled[group]:
+                raise RuntimeError("Experiential group disabled")
+            if group == "free" and not model.endswith(":free"):
+                try:
+                    fresh = await core_status()
+                    if fresh.get("continue_on_credits") is not False or model not in groups(models, fresh)["free"] or (fresh.get("today") or {}).get("remaining_tokens", 0) <= 0:
+                        raise RuntimeError("Free allowance unavailable; paid continuation blocked")
+                except Exception as exc:
+                    last = exc
+                    continue
+            try:
+                async with httpx.AsyncClient(timeout=45) as client:
+                    response = await client.post(BASE + "/v1/chat/completions",
+                        headers={"Authorization": "Bearer " + KEY},
+                        json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 2048})
+                    response.raise_for_status()
+                    data = response.json()
+                    answer = (data["choices"][0]["message"].get("content") or "").strip()
+                    if not answer:
+                        raise RuntimeError("Empty model response")
+                _status[group] = {"model": model, "status": "ONLINE", "error": ""}
+                log.info("Experiential completion ONLINE group=%s model=%s", group, model)
+                return answer, "experiential_" + group
+            except Exception as exc:
+                last = exc
+                log.warning("Experiential completion failed group=%s model=%s error=%s", group, model, safe_error(exc))
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+                    break
+        if last is not None:
+            raise last
+        raise RuntimeError("No available model")
+    except Exception as exc:
+        _status[group] = {"model": model, "status": "ERROR", "error": safe_error(exc)}
+        log.warning("Experiential routing failed group=%s error=%s", group, safe_error(exc))
         raise
