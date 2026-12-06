@@ -259,6 +259,10 @@ function draw(p,L){
  if(p.strategy==='classic'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
+ // Map real paper exit events to their enclosing displayed candle; never infer old exit times from journal wall time.
+ for(const e of p.outcomes||[]){if(!finite(e.time)||!['TP HIT','SL HIT'].includes(e.kind))continue;let a=0,b=bars.length-1,ix=-1;while(a<=b){const m=(a+b)>>1;if(bars[m].time<=e.time){ix=m;a=m+1;}else b=m-1;}
+   if(ix<0||e.time>=bars[ix].time+frameSeconds(p.timeframe))continue;
+   marks.push({time:bars[ix].time,position:e.side==='BUY'?'aboveBar':'belowBar',color:e.kind==='TP HIT'?chartColors.green:chartColors.red,shape:'circle',text:e.kind+' · virtual'});}
  marks.sort((a,b)=>a.time-b.time);
  const dk=JSON.stringify([items,marks]);if(dk!==lastDrawKey){primitive.setItems(items);markerApi.setMarkers(marks);lastDrawKey=dk;}
  trendStructure=structure;
