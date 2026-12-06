@@ -204,6 +204,8 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
         except (ValueError,TypeError,KeyError):pass
     if method=="GET" and path=="app.js" and r.status_code==200:
         js=r.text
+        js=js.replace('${safeText(m.text)}${meta}','<div style="white-space:pre-wrap;overflow-wrap:anywhere">${safeText(m.text)}</div>${meta}')
+        js=js.replace("if(ctx)ctx.textContent=d.context?.quote_source?`LIVE · ${d.context.quote_source}`:\'LIVE CONTEXT\';","if(ctx)ctx.textContent=d.context?.quote_source?`OHLC · ${d.context.quote_source}`:\'CLOSED CANDLE CONTEXT\';")
         js=js.replace("async function loadSmartAnalysis(){","async function loadSmartAnalysis(manual=false){")
         js=js.replace("const d=await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);","const d=manual?await api('/api/v1/ai-smart-analysis/manual',{method:'POST',body:JSON.stringify({symbol,interval})}):await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);")
         js=js.replace("run('refreshSmartAnalysis',()=>loadSmartAnalysis())","run('refreshSmartAnalysis',()=>loadSmartAnalysis(true))")
@@ -229,7 +231,7 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
         js=js.replace("setText('taState',d?.interval?.toUpperCase()||interval)", "setText('taState',d?.market_closed?'MARKET CLOSED':d?.stale?'HISTORICAL':d?.interval?.toUpperCase()||interval)")
         js=js.replace("if(d?.ok===false){ $('taState').textContent='TV ERROR'; }", "if(d?.ok===false){ $('taState').textContent='ERROR'; $('taSummary').textContent=d.error||'Candle feed unavailable'; }else if(d.market_closed||d.stale){$('taSummary').textContent+=' · Twelve Data: historical closed candles';}")
         js=js.replace("await recordModuleSignal('Technical Analysis',d,d?.setup||{},interval,d?.candle_time);","if(!d.market_closed&&!d.stale)await recordModuleSignal('Technical Analysis',d,d?.setup||{},interval,d?.candle_time);")
-        return Response(js,media_type="application/javascript")
+        return Response(js,media_type="application/javascript",headers={"Cache-Control":"no-store"})
     if method=="GET" and path.startswith("api/v1/") and "application/json" in ct and r.status_code==200:
         try:
             data=r.json()
