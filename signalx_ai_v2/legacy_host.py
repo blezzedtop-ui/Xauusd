@@ -1,7 +1,7 @@
 """Supervisor and HTTP proxy for the original SignalX application.
 The parent owns the session, the child binds loopback, and real orders stay off.
 """
-import asyncio, os, re, secrets, sys, time
+import asyncio, os, re, secrets, sys, time, json
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
 import httpx
@@ -138,12 +138,12 @@ select(desired);
     else:html+=banner
     return html
 
-async def proxy(request,path,market_closed=False):
+async def proxy(request,path,market_closed=False,market_stale=False):
     method=request.method.upper();path=path.lstrip("/")
     if not permitted(path,method):
         return JSONResponse({"detail":"PRO: real MT5/AutoTrade va eski autentifikatsiya bloklangan; umumiy SignalX sessiyasi ishlatiladi."},status_code=403)
-    if method=="POST" and market_closed and path.startswith(("api/v1/signals/","api/v2/signal-history/")):
-        return JSONResponse({"detail":"XAU/USD bozori yopiq; yangi signal saqlanmaydi."},status_code=409)
+    if method=="POST" and (market_closed or market_stale) and path.startswith(("api/v1/signals/","api/v2/signal-history/")):
+        return JSONResponse({"detail":"Bozor yopiq yoki ma’lumot eskirgan; yangi signal saqlanmaydi."},status_code=409)
     if STATUS!="ready":
         if not path:return HTMLResponse('<!doctype html><meta name="viewport" content="width=device-width"><body style="background:#0d1926;color:#e6c782;font:16px system-ui;padding:24px"><h2>SignalX PRO</h2><p>Eski backend tayyorlanmagan: '+STATUS+'</p><p><a style="color:#e6c782" href="/pro/">Qayta tekshirish</a> · <a style="color:#e6c782" href="/">SignalX AI</a></p></body>',status_code=503)
         return JSONResponse({"detail":"PRO backend unavailable","status":STATUS},status_code=503)
@@ -159,4 +159,26 @@ async def proxy(request,path,market_closed=False):
     ct=r.headers.get("content-type","application/octet-stream")
     if r.is_redirect:return JSONResponse({"detail":"Legacy redirect disabled"},status_code=403)
     if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text,embedded=path=="" and request.query_params.get("embedded")=="1"))
+    if method=="GET" and path=="app.js" and r.status_code==200:
+        js=r.text
+        js=js.replace("if(c.mode!=='live') throw Error", "if(!['live','closed-candle','market-closed','historical-stale'].includes(c.mode)) throw Error")
+        js=js.replace("if(q?.mode==='live' && q.price!=null)", "if(['live','closed-candle','market-closed','historical-stale'].includes(q?.mode) && q.price!=null)")
+        js=js.replace("$('mode').textContent=marketWS&&marketWS.readyState===WebSocket.OPEN?'LIVE STREAM':'LIVE REST'; $('mode').style.color='var(--green)'; $('chartStatus').textContent='LIVE';", "$('mode').textContent=q.market_closed?'MARKET CLOSED':q.stale?'HISTORICAL':'CLOSED OHLC'; $('mode').style.color=q.market_closed||q.stale?'#e7bd69':'var(--green)'; $('chartStatus').textContent='CLOSED OHLC';")
+        js=js.replace("updateLiveCandle(price,Math.floor(Date.parse(q.timestamp)/1000)||Math.floor(Date.now()/1000));","/* shared feed contains completed bars only: do not fabricate live ticks */")
+        js=js.replace("TradingView LIVE · ${data.length.toLocaleString()} candles", "Twelve Data closed OHLC · ${data.length.toLocaleString()} candles").replace("TradingView LIVE · ${days}+ days","Twelve Data closed OHLC · ${days}+ days")
+        js=js.replace("setText('taState',d?.interval?.toUpperCase()||interval)", "setText('taState',d?.market_closed?'MARKET CLOSED':d?.stale?'HISTORICAL':d?.interval?.toUpperCase()||interval)")
+        js=js.replace("if(d?.ok===false){ $('taState').textContent='TV ERROR'; }", "if(d?.ok===false){ $('taState').textContent='ERROR'; $('taSummary').textContent=d.error||'Candle feed unavailable'; }else if(d.market_closed||d.stale){$('taSummary').textContent+=' · Twelve Data: historical closed candles';}")
+        js=js.replace("await recordModuleSignal('Technical Analysis',d,d?.setup||{},interval,d?.candle_time);","if(!d.market_closed&&!d.stale)await recordModuleSignal('Technical Analysis',d,d?.setup||{},interval,d?.candle_time);")
+        return Response(js,media_type="application/javascript")
+    if method=="GET" and path.startswith("api/v1/") and "application/json" in ct and r.status_code==200:
+        try:
+            data=r.json()
+            if isinstance(data,dict) and path.startswith(("api/v1/analysis/","api/v1/quote/","api/v1/candles/","api/v1/pivots/","api/v1/multi-timeframe/","api/v1/book-openai-analysis/","api/v1/signals/","api/v1/snr/","api/v1/ai-smart-analysis/","api/v1/ict/")):
+                data["market_closed"]=market_closed;data["stale"]=market_stale
+                data["data_source"]="Twelve Data · closed OHLC"
+                if data.get("provider")=="TradingView":data["provider"]="Twelve Data"
+                if data.get("mode") in ("live","tradingview","tradingview-live"):
+                    data["mode"]="market-closed" if market_closed else "historical-stale" if market_stale else "closed-candle"
+                return JSONResponse(data)
+        except (ValueError,TypeError):pass
     return Response(content=r.content,status_code=r.status_code,headers={"Content-Type":ct})
