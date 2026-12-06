@@ -1710,35 +1710,40 @@ def chart_line_candidates(rows,symbol):
     if not math.isfinite(atr) or atr<=0:return []
     tol=atr*(.20 if "BTC" in symbol else .15)
     output=[]
-    for up,field in ((True,3),(False,2)):
-        pivots=[]
-        for i in range(w,n-w):
-            v=rows[i][field]
-            if all((rows[j][field]>=v if up else rows[j][field]<=v) and not (j<i and rows[j][field]==v) for j in range(i-w,i+w+1) if j!=i):
-                pivots.append(i)
-        ps=pivots[-60:]; candidates=[]
-        for ai,i in enumerate(ps):
-            for j in ps[ai+1:]:
-                span=j-i; v=rows[i][field]; delta=rows[j][field]-v
-                if span<2*w or (delta<atr*.2 if up else delta> -atr*.2):continue
-                slope=delta/span
-                def at(k):return v+slope*(k-i)
-                if any((at(k)-min(rows[k][1],rows[k][4]) if up else max(rows[k][1],rows[k][4])-at(k))>atr*.12 or (at(k)-rows[k][3] if up else rows[k][2]-at(k))>tol*2 for k in range(i,n)):continue
-                hits=[]
-                for k in ps:
-                    if k>=i and (not hits or k-hits[-1]>=w) and abs(rows[k][field]-at(k))<=tol:hits.append(k)
-                if len(hits)<2 or j not in hits:continue
-                end=at(n-1)
-                if not math.isfinite(end) or end<=0:continue
-                dist=abs(rows[-1][4]-end)/atr
-                score=min(len(hits),6)*10+min(span,120)/12+max(0,20-(n-1-hits[-1])/4)-min(dist,20)
-                candidates.append({"up":up,"start":rows[i][0],"anchor2":rows[j][0],"end":rows[-1][0],"price":v,"anchor2_price":rows[j][field],"price2":round(end,8),"touches":len(hits),"touch_times":[rows[k][0] for k in hits],"dist":round(dist,3),"score":round(score,2)})
-        seen=set()
-        for c in sorted(candidates,key=lambda x:x["score"],reverse=True):
-            key=tuple(c["touch_times"])
-            if key in seen:continue
-            seen.add(key);c["id"]=("S" if up else "R")+str(len(seen));output.append(c)
-            if len(seen)>=5:break
+    for scope in ("GLOBAL","LOCAL"):
+        # Global = broad swing structure on this timeframe; local = recent structure.
+        window=max(w+3,12 if "BTC" in symbol else 10) if scope=="GLOBAL" else w
+        start=window if scope=="GLOBAL" else max(window,n-100)
+        min_span=max(28,int(n*.18)) if scope=="GLOBAL" else 2*w
+        for up,field in ((True,3),(False,2)):
+            pivots=[]
+            for i in range(start,n-window):
+                v=rows[i][field]
+                if all((rows[j][field]>=v if up else rows[j][field]<=v) and not (j<i and rows[j][field]==v) for j in range(i-window,i+window+1) if j!=i):
+                    pivots.append(i)
+            ps=pivots[-60:]; candidates=[]
+            for ai,i in enumerate(ps):
+                for j in ps[ai+1:]:
+                    span=j-i; v=rows[i][field]; delta=rows[j][field]-v
+                    if span<min_span or (delta<atr*.2 if up else delta> -atr*.2):continue
+                    slope=delta/span
+                    def at(k):return v+slope*(k-i)
+                    if any((at(k)-min(rows[k][1],rows[k][4]) if up else max(rows[k][1],rows[k][4])-at(k))>atr*.12 or (at(k)-rows[k][3] if up else rows[k][2]-at(k))>tol*2 for k in range(i,n)):continue
+                    hits=[]
+                    for k in ps:
+                        if k>=i and (not hits or k-hits[-1]>=window) and abs(rows[k][field]-at(k))<=tol:hits.append(k)
+                    if len(hits)<2 or j not in hits:continue
+                    end=at(n-1)
+                    if not math.isfinite(end) or end<=0:continue
+                    dist=abs(rows[-1][4]-end)/atr
+                    score=min(len(hits),6)*10+(span/n*45 if scope=="GLOBAL" else min(span,90)/12+max(0,20-(n-1-hits[-1])/4)-min(dist,20))
+                    candidates.append({"scope":scope,"up":up,"start":rows[i][0],"anchor2":rows[j][0],"end":rows[-1][0],"price":v,"anchor2_price":rows[j][field],"price2":round(end,8),"span_bars":span,"touches":len(hits),"touch_times":[rows[k][0] for k in hits],"dist":round(dist,3),"score":round(score,2)})
+            seen=set()
+            for c in sorted(candidates,key=lambda x:x["score"],reverse=True):
+                key=tuple(c["touch_times"])
+                if key in seen:continue
+                seen.add(key);c["id"]=scope[0]+("S" if up else "R")+str(len(seen));output.append(c)
+                if len(seen)>=4:break
     return output
 
 def parse_chart_ai(answer,candidates):
@@ -1749,8 +1754,8 @@ def parse_chart_ai(answer,candidates):
         except ValueError:continue
         if not isinstance(obj,dict) or not isinstance(obj.get("selected"),list):continue
         ids=obj["selected"]
-        if len(ids)>2 or any(not isinstance(x,str) or x not in allowed for x in ids) or len(set(ids))!=len(ids):continue
-        if len({allowed[x]["up"] for x in ids})!=len(ids):continue
+        if len(ids)>4 or any(not isinstance(x,str) or x not in allowed for x in ids) or len(set(ids))!=len(ids):continue
+        if len({(allowed[x]["scope"],allowed[x]["up"]) for x in ids})!=len(ids):continue
         return [allowed[x] for x in ids]
     raise ValueError("Invalid trendline selection")
 
@@ -1773,7 +1778,7 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
         if not candidates:
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[]}
         else:
-            prompt=json.dumps({"task":"Select the strongest valid visual trendlines only, at most one support and one resistance. Use ONLY candidate IDs; reject all if unclear. No price generation, no trade signal. Two touches are provisional. Return JSON only: {\"selected\":[\"S1\",\"R1\"]} or {\"selected\":[]}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
+            prompt=json.dumps({"task":"Select global and local trendlines independently. Select at most one support and one resistance PER scope (up to four total). GLOBAL means long-span structure across this timeframe, do not reject it just for distance from current price. LOCAL means recent structure. Prefer valid long-span global lines when available. Do not duplicate identical anchors across scopes. Use ONLY candidate IDs; reject invalid or unclear groups. No price generation or trade signal. Two touches are provisional. Return JSON only: {\"selected\":[\"GS1\",\"GR1\",\"LS1\",\"LR1\"]} or {\"selected\":[]}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,len(rows)//80)],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
             raw=await legacy_shared_ai(LegacyAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"model":raw.get("model"),"provider":raw.get("provider")}
