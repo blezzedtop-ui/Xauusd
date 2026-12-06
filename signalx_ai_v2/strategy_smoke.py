@@ -263,7 +263,7 @@ with patch.dict(pro_pilot.ROUTE_HEALTH,{},clear=True), patch.dict(pro_pilot.ROUT
         assert order==["gemini","zai"] and got["provider"]=="zai",order
 assert "EXPLABS_RETRY_UNTIL" in app_text
 assert "external_window=50" in app_text and "max_attempts=4,deadline=deadline" in app_text
-assert "max(MIN_AI_MODELS,math.ceil(total*rate))" in app_text
+assert "max(3,math.ceil(answered*rate))" in app_text
 print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
 
 
