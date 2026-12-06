@@ -101,7 +101,7 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-90),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='active-trendline-v2'?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
@@ -121,7 +121,7 @@ function draw(p,L){
    line(levels.pivot,'PIVOT',chartColors.gold);line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
- if(p.strategy==='trendline'&&(historical||st.engine==='pro-shared-v1')){
+ if(p.strategy==='trendline'&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
@@ -173,7 +173,7 @@ function draw(p,L){
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
- if(p.strategy==='trendline'&&!historical){$('lw-legend').textContent=finite(levels.anchor1_price)?'PRO trendline · '+levels.touches+' touch · power '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'PRO trendline: valid swing kutilmoqda.';}
+ if(p.strategy==='trendline'&&!historical){$('lw-legend').textContent=finite(levels.anchor1_price)?'Faol trendline V2 · '+levels.touches+' touch · '+levels.distance_atr.toFixed(2)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'Faol trendline yo‘q · yaqinlik, 3 touch va sifat filtrlari. WAIT.';}
  if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
  requestFrame=picked;

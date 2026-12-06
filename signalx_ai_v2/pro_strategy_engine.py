@@ -53,6 +53,81 @@ def plan(result, data, side, structural=False):
     risk=abs(e-sl)
     return {"entry":e,"sl":sl,"tp1":t1,"tp2":t2,"rr_tp1":abs(t1-e)/risk,"rr_tp2":abs(t2-e)/risk}
 
+TRENDLINE_VERSION="active-trendline-v2"
+def engine_for(key):
+    return TRENDLINE_VERSION if key=="trendline" else VERSION
+
+def active_trendline(data):
+    """Closed-bar active support/resistance, with causal breakout/retest.
+    Deliberately return no line when current relevance cannot be established.
+    The original PRO function and all other modules remain unchanged.
+    """
+    base={"available":False,"signal":"WAIT","trend":"NEUTRAL","touches":0,
+          "trend_power":0,"breakout":"NO","retest":"NO","confirmation":"WAIT",
+          "reason":"Faol trendline yo‘q: 3 tasdiqlangan tegish, yaqinlik va strukturaga moslik talab qilinadi"}
+    n=len(data)
+    if n<40:return {**base,"reason":"Trendline uchun kamida 40 yopilgan sham kerak"}
+    close=data[-1]["close"]
+    atr=CORE["atr"](data)
+    if not math.isfinite(atr) or atr<=0 or close<=0:return base
+    last=n-1
+    tol=atr*.22
+    max_distance=min(2*atr,close*.03)
+    candidates=[]
+    def pivots(field):
+        return [(i,data[i][field]) for i in range(max(2,n-120),n-2)
+                if all((data[i][field]<data[j][field] if field=="low" else data[i][field]>data[j][field])
+                       for j in (i-2,i-1,i+1,i+2))]
+    for field,d in (("low",1),("high",-1)):
+        points=pivots(field)[-20:]
+        for ai,(a,pa) in enumerate(points[:-2]):
+            for b,pb in points[ai+1:-1]:
+                if b-a<4 or (pb-pa)*d<.25*atr:continue
+                slope=(pb-pa)/(b-a)
+                line=lambda i:pa+slope*(i-a)
+                now=line(last);distance=abs(close-now)
+                if now<=0 or distance>max_distance:continue
+                # No material body penetration before the second anchor.
+                if any((min(data[i]["open"],data[i]["close"]) if d==1 else -max(data[i]["open"],data[i]["close"]))-d*line(i)<-tol for i in range(a+1,b+1)):continue
+                # First close-based break is binding: no resurrecting a stale line.
+                br=next((i for i in range(b+1,n) if (data[i]["close"]-line(i))*d < -tol),None)
+                if br is not None:
+                    if br<=b+2 or last-br>6:continue
+                    x=data[br]
+                    if (x["open"]-x["close"])*d<.4*atr:continue
+                    if any((data[i]["close"]-line(i))*d>tol for i in range(br+1,n)):continue
+                end=br if br is not None else n
+                hits=[]
+                for i,p in points:
+                    # A pivot is only confirmed after its two right bars close.
+                    if a<=i and i+2<end and abs(p-line(i))<=tol and (not hits or i-hits[-1]>=3):
+                        hits.append(i)
+                if len(hits)<3 or b not in hits or hits[-1]<=b or last-hits[-1]>24:continue
+                # A line must not run through the bodies of the trend it represents.
+                if any((min(data[i]["open"],data[i]["close"]) if d==1 else -max(data[i]["open"],data[i]["close"]))-d*line(i)<-tol for i in range(b+1,end)):continue
+                if br is None and any(abs(data[i]["close"]-line(i))>max_distance*1.8 for i in range(hits[-1]+1,n)):continue
+                x=data[-1];body=abs(x["close"]-x["open"]);span=x["high"]-x["low"]
+                def reject(side):
+                    if span<=0:return False
+                    if side==1:return x["close"]>x["open"] and x["close"]-x["low"]>=.55*span and min(x["open"],x["close"])-x["low"]>=.35*body
+                    return x["close"]<x["open"] and x["high"]-x["close"]>=.55*span and x["high"]-max(x["open"],x["close"])>=.35*body
+                touched=x["low"]<=now+tol and x["high"]>=now-tol
+                hold=br is None and touched and (close-now)*d>0 and reject(d)
+                retest=br is not None and br<last and touched and (close-now)*d<0 and reject(-d)
+                side=("BUY" if d==1 else "SELL") if hold else ("SELL" if d==1 else "BUY") if retest else "WAIT"
+                score=round(35*(1-distance/max_distance)+30*(1-(last-hits[-1])/24)+20*min(len(hits),5)/5+15)
+                point=lambda i:{"index":i,"time":data[i]["time"],"price":data[i][field]}
+                out={"available":True,"signal":side,"trend":"BULLISH" if d==1 else "BEARISH",
+                     "type":"SUPPORT" if d==1 else "RESISTANCE","p1":point(a),"p2":point(b),
+                     "current_line":now,"slope":slope,"touches":len(hits),"trend_power":score,
+                     "distance_atr":distance/atr,"distance_pct":distance/close*100,
+                     "last_touch_index":hits[-1],"breakout_index":br,"retest_index":last if retest else None,
+                     "breakout":"NO" if br is None else "BEARISH_BREAK" if d==1 else "BULLISH_BREAK",
+                     "retest":"YES" if retest else "NO","confirmation":"HOLD" if hold else "CONFIRMED_RETEST" if retest else "WAIT",
+                     "reason":f"Faol {'support' if d==1 else 'resistance'} · {len(hits)} touch · {distance/atr:.2f} ATR · "+("rejection" if hold else "breakout + retest" if retest else "tasdiq kutilmoqda")}
+                candidates.append((score,-distance,hits[-1],out))
+    return max(candidates,key=lambda x:x[:3])[3] if candidates else base
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -64,7 +139,7 @@ def evaluate(key,tf,frame):
             why+=" | AI paper safety: invalid or incomplete ENTRY/SL/TP";side="WAIT"
         lv.update(p)
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
-                "ai_confirmations":0,"engine":VERSION,"pro_signal":raw.get("signal","WAIT"),
+                "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
     if key=="ict":
         # The original PRO module is explicitly M30 -> M5, not arbitrary TF.
@@ -92,12 +167,12 @@ def evaluate(key,tf,frame):
         for k in ("entry","stop_loss"):lv.pop(k,None)
         return result(raw,lv,d)
     if key=="trendline":
-        raw=CORE["_trendline_analysis"](d);lv={}
+        raw=active_trendline(d);lv={}
         if raw.get("available"):
             p1,p2=raw["p1"],raw["p2"]
             lv={"anchor1_time":p1["time"],"anchor1_price":p1["price"],"anchor2_time":p2["time"],
                 "anchor2_price":p2["price"],"trendline_now":raw["current_line"],"touches":raw["touches"],
-                "quality_score":raw["trend_power"]}
+                "quality_score":raw["trend_power"],"distance_atr":raw["distance_atr"],"distance_pct":raw["distance_pct"],"last_touch_time":d[raw["last_touch_index"]]["time"]}
             for name in ("breakout","retest"):
                 idx=raw.get(name+"_index")
                 if idx is not None:lv[name+"_time"]=d[idx]["time"]
