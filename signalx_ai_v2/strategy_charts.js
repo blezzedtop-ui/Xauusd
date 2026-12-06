@@ -54,7 +54,7 @@ class AnalysisPrimitive{
        if(endY===null||!finite(endY))continue;
        ctx.beginPath();ctx.strokeStyle=it.color;ctx.lineWidth=it.width||1.2;ctx.setLineDash(it.dash?[5,4]:[]);
        ctx.moveTo(x1,y);ctx.lineTo(x2,endY);ctx.stroke();ctx.setLineDash([]);
-       if(it.label&&y>=0&&y<=size.height){
+       if(it.label&&(it.kind==='slope'?endY:y)>=0&&(it.kind==='slope'?endY:y)<=size.height){
          const label=it.label+(it.value?' '+fmt(it.price):'');
          const labelW=ctx.measureText(label).width+10;
          const lx=it.kind==='slope'?Math.max(4,Math.min(size.width-labelW-3,x2-labelW)):Math.max(4,size.width-labelW-5);
@@ -84,6 +84,51 @@ function create(L){
 function barsOf(p){
  let prev=-Infinity;const result=[];
  for(const b of p.bars||[]){if(!Array.isArray(b)||b.length!==5||!b.every(finite)||b[0]<=prev||b[3]>Math.min(b[1],b[4])||b[2]<Math.max(b[1],b[4]))continue;prev=b[0];result.push({time:b[0],open:b[1],high:b[2],low:b[3],close:b[4]});}
+ return result;
+}
+// Visual-only structure from the selected timeframe's confirmed, closed bars.
+function structuralTrendlines(bars,symbol){
+ const n=bars.length,btc=/BTC/i.test(symbol||''),w=btc?7:5;
+ if(n<2*w+8)return [];
+ let atr=0;for(let i=n-14;i<n;i++){const b=bars[i],prev=bars[i-1];atr+=Math.max(b.high-b.low,Math.abs(b.high-prev.close),Math.abs(b.low-prev.close));}atr/=14;
+ if(!finite(atr)||atr<=0)return [];
+ const tol=atr*(btc ? .20 : .15),bodyTol=atr*.12,result=[];
+ for(const up of [true,false]){
+   const key=up?'low':'high',pivots=[];
+   for(let i=w;i<n-w;i++){
+     const v=bars[i][key];let ok=true;
+     for(let j=i-w;j<=i+w;j++){
+       if(j===i)continue;
+       if(up?bars[j][key]<v:bars[j][key]>v){ok=false;break;}
+       if(j<i&&bars[j][key]===v){ok=false;break;}
+     }
+     if(ok)pivots.push(i);
+   }
+   const ps=pivots.slice(-60);let best=null;
+   for(let a=0;a<ps.length;a++)for(let b=a+1;b<ps.length;b++){
+     const i=ps[a],j=ps[b],span=j-i;
+     if(span<2*w)continue;
+     const v=bars[i][key],delta=bars[j][key]-v,slope=delta/span;
+     if(up?delta<atr*.2:delta> -atr*.2)continue;
+     const at=k=>v+slope*(k-i);
+     let valid=true;
+     for(let k=i;k<n;k++){
+       const bar=bars[k],edge=up?Math.min(bar.open,bar.close):Math.max(bar.open,bar.close);
+       const breach=up?at(k)-edge:edge-at(k);
+       const wick=up?at(k)-bar.low:bar.high-at(k);
+       if(breach>bodyTol||wick>tol*2){valid=false;break;}
+     }
+     if(!valid)continue;
+     let touches=0,lastTouch=-Infinity;
+     for(const k of ps){if(k<i||k-lastTouch<w)continue;if(Math.abs(bars[k][key]-at(k))<=tol){touches++;lastTouch=k;}}
+     if(touches<2)continue;
+     const endPrice=at(n-1),dist=Math.abs(bars[n-1].close-endPrice)/atr;
+     if(!finite(endPrice)||endPrice<=0)continue;
+     const score=Math.min(touches,6)*10+Math.min(span,120)/12+Math.max(0,20-(n-1-lastTouch)/4)-Math.min(dist,20);
+     if(!best||score>best.score)best={up,start:bars[i].time,end:bars[n-1].time,price:v,price2:endPrice,touches,dist,score};
+   }
+   if(best)result.push(best);
+ }
  return result;
 }
 function draw(p,L){
@@ -121,12 +166,22 @@ function draw(p,L){
    line(levels.pivot,'PIVOT',chartColors.gold);line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
+ let activeTrendDrawn=false,activeTrendUp=null,structure=[];
  if(p.strategy==='trendline'&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
+     activeTrendDrawn=true;activeTrendUp=levels.anchor2_price>levels.anchor1_price;
      items.push({kind:'slope',start:a,end:b,price:levels.anchor1_price,price2:levels.anchor2_price,color,width:2});
      if(current!==null&&finite(levels.trendline_now))items.push({kind:'slope',start:b,end:current,price:levels.anchor2_price,price2:levels.trendline_now,color,width:2,label:'TRENDLINE'});
+   }
+ }
+ // Structural overlays are not signals and remain available in WAIT.
+ if(p.strategy==='trendline'&&!historical){
+   structure=structuralTrendlines(bars,p.symbol).filter(t=>!activeTrendDrawn||t.up!==activeTrendUp);
+   for(const t of structure){
+     const color=t.dist>2?(t.up?'#30d59a88':'#f2788688'):(t.up?chartColors.green:chartColors.red);
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.touches>=3?2:1.5,dash:t.touches<3,label:(p.timeframe||'')+' '+(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch'});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -173,8 +228,12 @@ function draw(p,L){
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
- if(p.strategy==='trendline'&&!historical){$('lw-legend').textContent=finite(levels.anchor1_price)?'Faol trendline V2 · '+levels.touches+' touch · '+levels.distance_atr.toFixed(2)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'Faol trendline yo‘q · yaqinlik, 3 touch va sifat filtrlari. WAIT.';}
- if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
+ if(p.strategy==='trendline'&&!historical){
+   const activeText=activeTrendDrawn?'Faol trendline V2 · '+levels.touches+' touch · '+fmt(levels.distance_atr)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'Faol savdo trendline yo‘q · WAIT.';
+   const visualText=structure.length?' · Strukturaviy grafik: '+structure.map(t=>(t.up?'support':'resistance')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', ')+'. Signal emas.':activeTrendDrawn?'':' · Yaroqli strukturaviy liniya topilmadi.';
+   $('lw-legend').textContent=activeText+visualText;
+ }
+ if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
  requestFrame=picked;
 }
