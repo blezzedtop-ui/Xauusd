@@ -97,6 +97,8 @@ TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30m
 TF_CACHE = {}
 BASE_CACHE = {}
 LEGACY_MARKET_CACHE = {}
+LEGACY_M1_LOCK=asyncio.Lock()
+LEGACY_M1_LAST={}
 AI_MODES = ("ECO","SMART","MAX_POWER")
 FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
 QUOTA_LOCK = asyncio.Lock()
@@ -1358,7 +1360,11 @@ async def legacy_redirect():
 
 @app.api_route("/pro/{legacy_path:path}",methods=["GET","HEAD","POST"])
 async def legacy_proxy(legacy_path:str,request:Request):
-    return await legacy_host.proxy(request,legacy_path,market_closed=not gold_session_open(time.time()),market_stale=not bool(BASE_CACHE.get("XAU/USD")) or time.time()-(BASE_CACHE["XAU/USD"][1][-1][0]+300)>600)
+    selected=legacy_host.request_symbol(request,legacy_path)
+    if selected not in STATES:raise HTTPException(400,"Unsupported PRO symbol")
+    base=BASE_CACHE.get(selected)
+    historical=not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
+    return await legacy_host.proxy(request,legacy_path,selected=selected,market_closed=selected=="XAU/USD" and not gold_session_open(time.time()),market_stale=historical)
 
 @app.get("/api/legacy-status")
 async def legacy_status():
@@ -1384,6 +1390,20 @@ async def legacy_market(symbol:str="XAU/USD",interval:str="5min",limit:int=260):
         if base and 300<seconds<=14400 and seconds%300==0:
             bars=aggregate(base[1],seconds)
             if bars:cached={"bars":bars,"close":bars[-1][0]+seconds}
+    if frame=="M1":
+        native=TF_CACHE.get((symbol,"M1"))
+        if native and native[1] and (not cached.get("bars") or native[2]>cached.get("close",0)):
+            cached={"bars":native[1],"close":native[2]}
+        now=time.time()
+        if (not cached.get("bars") or (now-cached.get("close",0)>180 and (symbol!="XAU/USD" or gold_session_open(now)))) and now-LEGACY_M1_LAST.get(symbol,0)>=300 and not LOCK.locked():
+            async with LEGACY_M1_LOCK:
+                if time.time()-LEGACY_M1_LAST.get(symbol,0)>=300 and not LOCK.locked():
+                    LEGACY_M1_LAST[symbol]=time.time()
+                    try:
+                        async with httpx.AsyncClient(timeout=15) as client:
+                            rows,close=await native_bars(client,symbol,"M1")
+                        cached={"bars":rows,"close":close}
+                    except (ValueError,httpx.HTTPError,KeyError,TypeError):pass
     rows=cached.get("bars",[])
     if not rows:raise HTTPException(503,"Validated closed candles unavailable for this timeframe")
     now=time.time();closed=symbol=="XAU/USD" and not gold_session_open(now)
@@ -1395,10 +1415,15 @@ async def legacy_market(symbol:str="XAU/USD",interval:str="5min",limit:int=260):
 LEGACY_AI_LAST=0.0
 class LegacyAIInput(BaseModel):
     prompt:str=Field(min_length=1,max_length=32000)
+    symbol:str="XAU/USD"
 
 @app.post("/api/internal/legacy-ai")
 async def legacy_shared_ai(body:LegacyAIInput):
     global LEGACY_AI_LAST
+    if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    base=BASE_CACHE.get(body.symbol)
+    if (body.symbol=="XAU/USD" and not gold_session_open(time.time())) or not base or not base[1] or time.time()-(base[1][-1][0]+300)>600:
+        raise HTTPException(409,"Market closed or stale; historical analysis only")
     # Parent lock serializes token reservation with the main AI engine.
     if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"] or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25:
         raise HTTPException(429,"Shared AI busy or disabled")
@@ -1413,7 +1438,7 @@ async def legacy_shared_ai(body:LegacyAIInput):
                 raise HTTPException(429,"Verified shared free quota unavailable")
             model=pool[0]
             try:
-                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt. Do not invent market data. No orders or account actions. Return the requested format."},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
+                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt for the selected instrument only. Do not invent market data. No orders or account actions. Return the requested format."},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
                 if resp.status_code!=200:
                     COOLDOWN[model]=time.time()+300
                     raise HTTPException(503,"Shared provider unavailable")
