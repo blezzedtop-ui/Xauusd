@@ -121,7 +121,7 @@ function draw(p,L){
    line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
- if(p.strategy==='trendline'){
+ if(p.strategy==='trendline'&&(historical||st.trendline_version===2)&& (historical||finite(levels.distance_atr)&&levels.distance_atr<=2.5)){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
@@ -171,6 +171,7 @@ function draw(p,L){
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
+ if(p.strategy==='trendline'&&!historical&&!p.market_closed){$('lw-legend').textContent=finite(levels.distance_atr)&&st.trendline_version===2?'Faol trendline · '+levels.touches+' touch · masofa '+levels.distance_atr.toFixed(2)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':'yangi breakout/retest tasdig‘i kutilmoqda'):'Faol trendline yo‘q · 3 touch, yaqinlik va sifat filtrlari. WAIT.';}
  if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
  if(p.strategy==='technical')$('lw-legend').textContent+=' EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  requestFrame=picked;
