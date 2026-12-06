@@ -64,6 +64,9 @@ RESULTS={}
 NEXT_CALL={}
 IN_FLIGHT=set()
 ONEAI_CURSOR=0
+ROUTE_HEALTH={}
+ROUTE_RETRY={}
+RECOVERY_INTERVAL=600
 # Published plan limits are not account-specific remaining balances.
 FREE_PLAN_LIMITS={
  "oneaiapikey":{"tokens_day":3000000,"request_credits_day":100},
@@ -122,6 +125,52 @@ async def record_usage(pid,day,status,tokens):
 
 def provider_lane(pid):
     return "oneaiapikey" if pid in ONEAI_IDS else "groq" if pid=="groq_qwen" else pid
+def local_quota_block(pid,now=None):
+    # This is a conservative SignalX-only ceiling, not the upstream account balance.
+    # Never convert time-window/request credits to tokens. Unknown limits remain unknown.
+    gid=usage_group(pid)
+    limits=FREE_PLAN_LIMITS.get(gid,{})
+    used=USAGE_CACHE.get((usage_day(),gid),{})
+    cap=limits.get("requests_day") or limits.get("requests_day_base") or limits.get("request_credits_day")
+    if cap and used.get("requests",0)>=cap:return "LOCAL_REQUEST_CAP"
+    if limits.get("tokens_day") and used.get("tokens",0)>=limits["tokens_day"]:return "LOCAL_TOKEN_CAP"
+    return None
+
+def route_block(pid,now=None):
+    now=time.monotonic() if now is None else now
+    lane=provider_lane(pid)
+    if lane in IN_FLIGHT:return "BUSY"
+    if NEXT_CALL.get(lane,0)>now or ROUTE_RETRY.get(pid,0)>now:return "COOLDOWN"
+    return local_quota_block(pid,now)
+
+def route_outcome(pid,ok,status=0,format_error=False):
+    now=time.monotonic()
+    h=ROUTE_HEALTH.setdefault(pid,{"failures":0,"last_attempt":0,"last_success":0})
+    h["last_attempt"]=now
+    if ok:
+        h.update(failures=0,last_success=now)
+        ROUTE_RETRY.pop(pid,None)
+        return
+    h["failures"]=min(8,h["failures"]+1)
+    base=300 if status==429 else 900 if status in (401,403) else 120 if format_error else 60
+    delay=min(3600,base*2**(h["failures"]-1))
+    ROUTE_RETRY[pid]=now+delay
+    # Only shared rate or authentication failures block sibling models.
+    if status in (401,403,429):
+        lane=provider_lane(pid)
+        NEXT_CALL[lane]=max(NEXT_CALL.get(lane,0),now+delay)
+
+def route_priority(pid,now=None):
+    now=time.monotonic() if now is None else now
+    h=ROUTE_HEALTH.get(pid,{})
+    last=h.get("last_attempt",0)
+    # Try a recovered lane after cooldown, occasionally; don't starve unknown models.
+    probe=bool(last and now-last>=RECOVERY_INTERVAL)
+    return (0 if probe else 1 if h.get("last_success") and not h.get("failures") else 2 if not last else 3,last,pid)
+
+def available_routes(rows):
+    return sorted((p for p in rows if p["enabled"] and not route_block(p["id"])),key=lambda p:route_priority(p["id"]))
+
 def providers():
     approved={s.strip().lower() for s in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
     out=[]
@@ -136,7 +185,7 @@ def providers():
         allowed=bool(key and permitted)
         enabled=allowed and ENABLED.get(pid,True)
         status="KEY_REQUIRED" if not key else "READY" if enabled else "OFF" if allowed else "BLOCKED_FREE_POLICY" if pid in SUPPORTED else "NOT_PORTED"
-        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":RESULTS.get(pid)})
+        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":RESULTS.get(pid),"fallback_state":route_block(pid) if enabled else status,"retry_seconds":max(0,math.ceil(max(NEXT_CALL.get(provider_lane(pid),0),ROUTE_RETRY.get(pid,0))-time.monotonic()))})
     return out
 
 def control(pid,enabled):
@@ -155,7 +204,7 @@ async def external_raw(client,pid,messages,max_tokens=1500):
     _,_,keyvar,_,_,url=next(p for p in PROVIDERS if p[0]==pid)
     key=os.getenv(keyvar,"").strip();model=st["model"]
     lane=provider_lane(pid)
-    if lane in IN_FLIGHT or NEXT_CALL.get(lane,0)>time.monotonic():return None
+    if route_block(pid):return None
     IN_FLIGHT.add(lane)
     NEXT_CALL[lane]=time.monotonic()+15
     attempted=False;status=0;tokens=None;day=usage_day()
@@ -166,6 +215,7 @@ async def external_raw(client,pid,messages,max_tokens=1500):
             ids={m.get("id") for m in catalog.json().get("data",[]) if isinstance(m,dict)}
             if model not in ids or model.removesuffix(":free") in ids:
                 RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":"Free-only model not verified; priced twin blocked"}
+                route_outcome(pid,False,format_error=True)
                 return None
         attempted=True
         if pid=="gemini":
@@ -176,40 +226,40 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         status=response.status_code
         if response.status_code!=200:
             RESULTS[pid]={"status":"LIMITED" if response.status_code==429 else "OFFLINE","http_status":response.status_code}
-            NEXT_CALL[lane]=time.monotonic()+300
+            route_outcome(pid,False,status)
             return None
         body=response.json()
         tokens=response_tokens(body)
         answer="".join(x.get("text","") for x in body["candidates"][0]["content"]["parts"]) if pid=="gemini" else body["choices"][0]["message"]["content"]
         if not isinstance(answer,str) or not answer.strip():raise ValueError("empty response")
         RESULTS[pid]={"status":"ONLINE","model":model}
+        route_outcome(pid,True)
         return {"provider":pid,"model":model,"text":answer}
+    except asyncio.CancelledError:
+        RESULTS[pid]={"status":"OFFLINE","reason":"Request deadline"}
+        route_outcome(pid,False)
+        raise
     except Exception:
         RESULTS[pid]={"status":"OFFLINE","reason":"Network or response format error"}
-        NEXT_CALL[lane]=time.monotonic()+120
+        route_outcome(pid,False,status,format_error=True)
         return None
     finally:
         IN_FLIGHT.discard(lane)
         if attempted:await record_usage(pid,day,status,tokens)
 
-async def first_external(client,messages,max_tokens=1500,max_attempts=2):
-    global ONEAI_CURSOR
-    attempts=0
-    rows=providers()
-    oneai=[p for p in rows if p["id"] in ONEAI_IDS and p["status"]=="READY"]
-    if oneai:
-        offset=ONEAI_CURSOR%len(oneai)
-        oneai=oneai[offset:]+oneai[:offset]
-    # Preserve other provider priority; rotate within the shared One AI lane.
-    rows=[p for p in rows if p["id"] not in ONEAI_IDS]+oneai
-    for p in rows:
-        lane=provider_lane(p["id"])
-        if p["status"]!="READY" or lane in IN_FLIGHT or NEXT_CALL.get(lane,0)>time.monotonic():continue
-        if p["id"] in ONEAI_IDS:ONEAI_CURSOR+=1
-        attempts+=1
-        raw=await external_raw(client,p["id"],messages,max_tokens)
+async def first_external(client,messages,max_tokens=1500,max_attempts=4,deadline=None):
+    deadline=deadline if deadline is not None else time.monotonic()+28
+    tried=set()
+    for p in available_routes(providers()):
+        pid=p["id"];lane=provider_lane(pid)
+        if lane in tried or route_block(pid):continue
+        remaining=deadline-time.monotonic()
+        if remaining<2 or len(tried)>=max_attempts:break
+        tried.add(lane)
+        try:
+            raw=await asyncio.wait_for(external_raw(client,pid,messages,max_tokens),timeout=min(10,remaining))
+        except asyncio.TimeoutError:continue
         if raw:return raw
-        if attempts>=max_attempts:break
     return None
 
 def parse_answer(answer):
