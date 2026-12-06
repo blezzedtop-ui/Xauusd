@@ -92,6 +92,7 @@ MODEL_SCAN_SECONDS = 120
 MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
 EXPLABS_RETRY_UNTIL=0.0
+EXPLABS_PROBE_HISTORY={}
 SYMBOLS = ("XAU/USD", "BTC/USD")
 IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
@@ -1303,9 +1304,117 @@ async def run_external_probe_once():
     except Exception as exc:
         report("ERROR",reason=type(exc).__name__)
 
+def init_probe_history():
+    with psycopg.connect(db_url(),connect_timeout=5) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS signalx_model_probe_history
+          (provider text NOT NULL,model text NOT NULL,result jsonb NOT NULL,PRIMARY KEY(provider,model))""")
+        rows=conn.execute("SELECT provider,model,result FROM signalx_model_probe_history").fetchall()
+    for provider,model,result in rows:
+        if provider=="experiential":EXPLABS_PROBE_HISTORY[model]=result
+        else:
+            old=pro_pilot.PROBE_HISTORY.get(provider,{})
+            if result.get("checked_at","")>=old.get("checked_at",""):pro_pilot.PROBE_HISTORY[provider]=result
+
+def persist_probe_result(provider,model,result):
+    with psycopg.connect(db_url(),connect_timeout=4) as conn:
+        conn.execute("""INSERT INTO signalx_model_probe_history(provider,model,result) VALUES (%s,%s,%s::jsonb)
+          ON CONFLICT(provider,model) DO UPDATE SET result=excluded.result""",(provider,model,json.dumps(result,ensure_ascii=True)))
+
+async def run_all_free_probes_once():
+    global EXPLABS_RETRY_UNTIL
+    nonce=os.getenv("ALL_FREE_PROBE_NONCE","").strip()
+    if not nonce or len(nonce)>64:return
+    if not STORE_OK or not AI_SETTINGS["free"]:
+        print("BATCH_MODEL_PROBE blocked: database or free AI disabled",flush=True);return
+    try:
+        if not await asyncio.to_thread(claim_explabs_probe,"batch:"+nonce):return
+    except Exception as exc:
+        print("BATCH_MODEL_PROBE claim error "+type(exc).__name__,flush=True);return
+    pro_pilot.set_all(True)
+    deadline=time.monotonic()+180
+    async def report(provider,model,status,http_status=None,reason=None):
+        result={"model":model,"status":status,"http_status":http_status,"reason":reason,"checked_at":utcnow().isoformat()}
+        print("BATCH_MODEL_PROBE "+json.dumps({"provider":provider,**result},ensure_ascii=True),flush=True)
+        if provider=="experiential":EXPLABS_PROBE_HISTORY[model]=result
+        else:
+            pro_pilot.PROBE_HISTORY[provider]=result
+            if provider in pro_pilot.RESULTS:pro_pilot.RESULTS[provider].update(checked_at=result["checked_at"])
+        try:await asyncio.to_thread(persist_probe_result,provider,model,result)
+        except Exception:pass
+    async def external_lane(rows):
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            for row in rows:
+                pid=row["id"];model=row["model"]
+                wait=max(0,pro_pilot.NEXT_CALL.get(pro_pilot.provider_lane(pid),0)-time.monotonic())
+                if wait and wait<=16 and time.monotonic()+wait<deadline:await asyncio.sleep(wait+.1)
+                block=pro_pilot.route_block(pid)
+                if block or time.monotonic()+2>=deadline:
+                    await report(pid,model,"NOT_TESTED",reason=block or "BATCH_DEADLINE");continue
+                try:
+                    raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,[{"role":"user","content":"Reply with OK only."}],max_tokens=512),timeout=min(25,max(1,deadline-time.monotonic())))
+                    result=pro_pilot.RESULTS.get(pid,{})
+                    await report(pid,model,"ONLINE" if raw else result.get("status","UNAVAILABLE"),200 if raw else result.get("http_status"),None if raw else result.get("reason"))
+                except asyncio.TimeoutError:await report(pid,model,"OFFLINE",reason="TIMEOUT")
+                except Exception as exc:await report(pid,model,"ERROR",reason=type(exc).__name__)
+    async def experiential_models():
+        if not EXPLABS:return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            await refresh_catalog(client,force=True)
+            models=unique_free()
+            print("BATCH_MODEL_CATALOG "+json.dumps({"provider":"experiential","count":len(models),"models":models},ensure_ascii=True),flush=True)
+            stopped=None
+            for i,model in enumerate(models):
+                if stopped or time.monotonic()+12>=deadline:
+                    await report("experiential",model,"NOT_TESTED",reason=stopped or "BATCH_DEADLINE");continue
+                if i:await asyncio.sleep(7)
+                q=await refresh_free_quota(client,force=True)
+                if not q.get("available") or q.get("remaining",0)<8192:
+                    stopped="FREE_QUOTA_UNVERIFIED_OR_LOW"
+                    await report("experiential",model,"NOT_TESTED",reason=stopped);continue
+                if EXPLABS_RETRY_UNTIL>time.time():
+                    stopped="PROVIDER_COOLDOWN"
+                    await report("experiential",model,"NOT_TESTED",reason=stopped);continue
+                try:
+                    decision=model.removesuffix(":free").split("/")[-1] in ("gpt-6-luna-decisions","gemini-decision-1")
+                    url="https://api.experientiallabs.ai/v1/"
+                    if decision:
+                        request={"model":model,"input":"Choose OK for this connection test.","questions":[{"type":"choice","name":"check","instructions":"Choose OK.","choices":[{"value":"OK"},{"value":"WAIT"}]}]}
+                        url+="decisions"
+                    else:
+                        request={"model":model,"messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":1024}
+                        url+="chat/completions"
+                    resp=await client.post(url,headers={"Authorization":"Bearer "+EXPLABS},json=request,timeout=15)
+                    code=resp.status_code
+                    if code==200:
+                        body=resp.json()
+                        answer=body.get("answers",[]) if decision else body["choices"][0]["message"].get("content")
+                        valid=bool(answer) if decision else isinstance(answer,str) and bool(answer.strip())
+                        await report("experiential",model,"ONLINE" if valid else "EMPTY",200)
+                        if not valid:COOLDOWN[model]=time.time()+120
+                    else:
+                        reason=None
+                        try:
+                            raw=resp.json().get("error",{}).get("code")
+                            if isinstance(raw,str) and len(raw)<80 and all(c.isalnum() or c in "_-" for c in raw):reason=raw
+                        except Exception:pass
+                        COOLDOWN[model]=time.time()+300
+                        await report("experiential",model,"LIMITED" if code==429 else "OFFLINE",code,reason)
+                        if code in (401,403,429) or reason in FREE_EXHAUSTED:
+                            EXPLABS_RETRY_UNTIL=time.time()+300
+                            stopped="PROVIDER_LIMIT_OR_AUTH"
+                except Exception as exc:
+                    COOLDOWN[model]=time.time()+120
+                    await report("experiential",model,"ERROR",reason=type(exc).__name__)
+    rows=pro_pilot.providers()
+    groups=pro_pilot.probe_groups(rows)
+    print("BATCH_MODEL_START "+json.dumps({"external_count":sum(map(len,groups)),"nonce":nonce}),flush=True)
+    await asyncio.gather(experiential_models(),*(external_lane(group) for group in groups),return_exceptions=True)
+    print("BATCH_MODEL_END "+nonce,flush=True)
+
 async def worker():
     await run_explabs_probe_once()
     await run_external_probe_once()
+    await run_all_free_probes_once()
     while True:
         if EXPLABS:
             async with httpx.AsyncClient(timeout=15) as client:
@@ -1328,6 +1437,8 @@ async def lifespan(app):
     if STORE_OK:
         try:await asyncio.to_thread(init_external_usage)
         except Exception:pro_pilot.USAGE_READY=False
+        try:await asyncio.to_thread(init_probe_history)
+        except Exception:pass
     task=asyncio.create_task(worker())
     legacy_task=asyncio.create_task(legacy_host.supervise(db_url())) if STORE_OK else None
     try:
@@ -1702,7 +1813,7 @@ async def change_timeframe(body:TimeframeControl):
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"external_providers":pro_pilot.providers(),"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"external_providers":pro_pilot.providers(),"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/ai-settings")
 async def read_ai_settings():
