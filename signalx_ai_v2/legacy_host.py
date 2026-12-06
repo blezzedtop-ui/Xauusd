@@ -133,7 +133,7 @@ def page_html(html,embedded=False,selected="XAU/USD"):
         html=html.replace('class="symbol">XAU/USD','class="symbol">BTC/USD').replace("XAUUSD real market history","BTCUSD real market history").replace("XAUUSD · H4","BTCUSD · H4").replace("XAUUSD · M30","BTCUSD · M30").replace('id="ictSymbol">XAU/USD','id="ictSymbol">BTC/USD')
         html=html.replace("Bugun XAUUSD","Bugun BTCUSD").replace("Kecha XAUUSD","Kecha BTCUSD").replace("XAUUSD uchun bullish","BTCUSD uchun bullish")
     else:html=html.replace("Exness MT5 · XAUUSDm · tanlangan timeframe","Twelve Data · XAU/USD · yopilgan shamlar")
-    html=html.replace('<option value="EUR/USD">EURUSD</option>','<option value="BTC/USD">BTCUSD</option>')
+    html=html.replace('<option value="EUR/USD">EURUSD</option>','<option value="BTC/USD">BTCUSD</option>').replace('<option value="">ALL</option><option value="XAU/USD">XAUUSD</option>','<option value="">SELECTED</option><option value="XAU/USD">XAUUSD</option>')
     if not embedded:
         banner=banner.replace(' · PRO · MT5 OFF',' · PRO · MT5 OFF · <a style="color:#f0c979" href="/pro/?symbol=XAU%2FUSD">XAU/USD</a> · <a style="color:#f0c979" href="/pro/?symbol=BTC%2FUSD">BTC/USD</a>')
     # Gateway HTML uses an absolute API path; scope it as well.
@@ -173,7 +173,7 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
     if method=="POST":
         try:body=json.loads(raw) if raw else {}
         except ValueError:return JSONResponse({"detail":"Invalid JSON"},status_code=400)
-        if not isinstance(body,dict) or (body.get("symbol") and body["symbol"]!=selected):
+        if not isinstance(body,dict) or (body.get("symbol") and body["symbol"]!=selected) or (request.query_params.get("symbol") and request.query_params["symbol"]!=selected):
             return JSONResponse({"detail":"Instrument mismatch"},status_code=400)
     headers={"Authorization":"Bearer "+INTERNAL_AUTH,"X-SignalX-Symbol":selected}
     if method=="POST":headers["Content-Type"]="application/json"
@@ -191,6 +191,12 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
         js=js.replace("const headers={'Content-Type':'application/json',...(opt.headers||{})}","const headers={'Content-Type':'application/json','X-SignalX-Symbol':symbol,...(opt.headers||{})}")
         js=js.replace("sym=document.getElementById('historyV2Symbol')?.value||''","sym=document.getElementById('historyV2Symbol')?.value||symbol")
         js=js.replace("setText('dedAiSymbol','XAUUSD')","setText('dedAiSymbol',symbol.replace('/',''))")
+        js=js.replace("async function loadAnalysisOnly(){","async function loadAnalysisOnly(){\n  if(!$('tvTechnicalWidget')?.children.length)mountTradingViewTechnical('tvTechnicalWidget',interval);")
+        js=js.replace("if(!token) return;\n  const x=item||{};","if(!token||response?.market_closed||response?.stale||item?.mode==='market-closed'||item?.mode==='historical-stale') return;\n  const x=item||{};")
+        js=js.replace("async function autoEntryTick(){\n  if(!token)return;","async function autoEntryTick(){\n  return; // PRO transport and automatic execution remain disabled.\n  if(!token)return;")
+        js=js.replace("if(!phone || $('analysisSection').classList.contains('active') || $('smartAnalysisSection').classList.contains('active'))","if($('analysisSection').classList.contains('active'))")
+        js=js.replace("AUTO ENTRY · LIVE CHART · NO QUALITY FILTER","PRO · PAPER SIGNALS")
+        js=js.replace("if(sym)p.set('symbol',sym);","p.set('symbol',sym||symbol);")
         js=js.replace("FAQAT Exness MT5 XAUUSDm candlelari","Twelve Data · yopilgan shamlar")
         js=js.replace("if(c.mode!=='live') throw Error", "if(!['live','closed-candle','market-closed','historical-stale'].includes(c.mode)) throw Error")
         js=js.replace("if(q?.mode==='live' && q.price!=null)", "if(['live','closed-candle','market-closed','historical-stale'].includes(q?.mode) && q.price!=null)")
