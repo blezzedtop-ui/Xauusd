@@ -329,6 +329,30 @@ chart_ns={"math":math,"json":json}
 chart_nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in ("chart_line_candidates","parse_chart_ai")) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CHART_LINE_GROUPS" for t in n.targets))]
 exec(compile(ast.Module(body=chart_nodes,type_ignores=[]),"chart_groups","exec"),chart_ns)
 groups=chart_ns["CHART_LINE_GROUPS"]
+
+def assert_chart_geometry(rows,candidates):
+    indexes={b[0]:k for k,b in enumerate(rows)}
+    for c in candidates:
+        i,j,e=(indexes[c[key]] for key in ("start","anchor2","end"))
+        assert i<j<=e and c["body_crosses"]==0
+        field=3 if c["up"] else 2
+        assert c["price"]==rows[i][field] and c["anchor2_price"]==rows[j][field]
+        slope=(c["anchor2_price"]-c["price"])/(j-i)
+        def at(k):return c["price"]+slope*(k-i)
+        assert abs(c["price2"]-at(e))<1e-7
+        for k in range(i,e+1):
+            bar=rows[k]
+            body=at(k)-min(bar[1],bar[4]) if c["up"] else max(bar[1],bar[4])-at(k)
+            wick=at(k)-bar[3] if c["up"] else bar[2]-at(k)
+            assert body<=max(abs(c["price"])*1e-10,1e-9)+1e-8,(c["group"],k,body)
+            assert wick<=c["wick_tolerance"]+max(abs(c["price"])*1e-10,1e-9)+1e-8
+        assert c["touches"]==len(set(c["touch_times"]))
+        assert all(i<=indexes[t]<=e for t in c["touch_times"])
+        if c["status"]=="BROKEN":
+            assert indexes[c["break_time"]]==e+1
+            assert c["break_reason"] in ("BODY","WICK")
+        else:
+            assert e==len(rows)-1 and c["break_time"] is None
 for symbol in ("XAU/USD","BTC/USD"):
     for seconds in (300,900,1800,3600,14400,86400):
         rows=[]
@@ -337,6 +361,7 @@ for symbol in ("XAU/USD","BTC/USD"):
             c=center+8*math.sin(i*math.pi/7)
             rows.append([1700000000+i*seconds,c,c+1,c-1,c])
         candidates=chart_ns["chart_line_candidates"](rows,symbol)
+        assert_chart_geometry(rows,candidates)
         assert set(c["group"] for c in candidates)==set(groups), (symbol,seconds)
         by_time={b[0]:b for b in rows}
         selected={g:next(c["id"] for c in candidates if c["group"]==g) for g in groups}
@@ -358,3 +383,19 @@ flat=[[1700000000+i*300,100,101,99,100] for i in range(200)]
 assert not chart_ns["chart_line_candidates"](flat,"BTC/USD")
 assert chart_ns["parse_chart_ai"](json.dumps({"selected":{g:None for g in groups}}),[])==[]
 print("Four independent AI trendline groups, real anchors, six timeframes, and selection validation passed (synthetic).")
+
+# Regression: sharp lower low and upper wick must never be crossed by a
+# still-visible trendline. Also test every candidate, not just the AI winner.
+for symbol in ("XAU/USD","BTC/USD"):
+    stressed=[]
+    for i in range(200):
+        c=1000+i*.4+6*math.sin(i*math.pi/7)
+        stressed.append([1700000000+i*1800,c-.2,c+1,c-1,c+.2])
+    t=stressed[145][0]
+    stressed[145]=[t,1030,1033,1002,1005]
+    stressed[163][2]+=35
+    stressed[175][3]-=30
+    candidates=chart_ns["chart_line_candidates"](stressed,symbol)
+    assert candidates and any(c["up"] for c in candidates)
+    assert_chart_geometry(stressed,candidates)
+print("Strict trendline geometry: zero candle-body crossings, wick envelope, anchor accuracy and pre-breach endpoints passed.")

@@ -1745,38 +1745,49 @@ def chart_line_candidates(rows,symbol):
                     def body_violation(k):
                         bar=rows[k]
                         return at(k)-min(bar[1],bar[4]) if up else max(bar[1],bar[4])-at(k)
-                    def close_violation(k):
-                        return at(k)-rows[k][4] if up else rows[k][4]-at(k)
-                    # Reject anchors that cut substantially through price
-                    # between the two touches. Minor wick/body noise is allowed.
-                    bad=[body_violation(k) for k in range(i+1,j) if body_violation(k)>unit*.35]
-                    if len(bad)>max(1,int(span*.10)) or (bad and max(bad)>unit*1.25):continue
-                    # Identify the first material closed-candle breach after B.
-                    breach=None
+                    # A trendline must stay outside every candle body. A small
+                    # wick tolerance only accommodates market noise; a true new
+                    # lower low / higher high cannot be skipped by the line.
+                    epsilon=max(abs(v)*1e-10,1e-9)
+                    wick_tol=unit*.08
+                    def wick_violation(k):
+                        return at(k)-rows[k][3] if up else rows[k][2]-at(k)
+                    def violation(k):
+                        if body_violation(k)>epsilon:return "BODY"
+                        if wick_violation(k)>wick_tol+epsilon:return "WICK"
+                        return None
+                    # No body crossings, even a single candle, between A and B.
+                    if any(violation(k) for k in range(i,j+1)):continue
+                    # Stop the historical geometry BEFORE its first invalid bar.
+                    # This is a display invalidation, not a trading breakout.
+                    breach=None;break_reason=None
                     for k in range(j+1,n):
-                        if close_violation(k)>unit*.75 or (close_violation(k)>unit*.30 and k+1<n and close_violation(k+1)>unit*.30):
-                            breach=k;break
-                    end_idx=breach if breach is not None else n-1
+                        why=violation(k)
+                        if why:
+                            breach=k;break_reason=why;break
+                    end_idx=breach-1 if breach is not None else n-1
                     end=at(end_idx)
                     if not math.isfinite(end) or end<=0:continue
                     hits=[i]
                     for k in pivots:
                         if k<=i or k>=end_idx+1 or k==j:continue
-                        if abs(rows[k][field]-at(k))<=unit*.35 and all(abs(k-q)>=max(2,w//2) for q in hits+[j]):hits.append(k)
+                        if abs(rows[k][field]-at(k))<=unit*.25 and not violation(k) and all(abs(k-q)>=max(2,w//2) for q in hits+[j]):hits.append(k)
                     hits=sorted(hits+[j])
-                    clean=1-len(bad)/max(1,span-1)
                     recent=n-1-hits[-1]
                     dist=abs(rows[-1][4]-at(n-1))/typical
-                    score=(min(len(hits),6)*9+clean*25+w*1.5+
+                    # Prefer meaningful swing anchors and active geometry over
+                    # a high touch count obtained from an outdated broken line.
+                    score=(min(len(hits),6)*9+25+w*2.5+
                            (span/max(1,n-1)*60 if global_scope else max(0,30-recent*.65)+min(span,35)*.3)
-                           +(8 if breach is None else 0))
+                           +((14 if global_scope else 30) if breach is None else 0))
                     candidate={"group":group,"scope":"GLOBAL" if global_scope else "LOCAL","up":up,
                         "direction":"ASC" if up else "DESC","start":rows[i][0],"anchor2":rows[j][0],
                         "end":rows[end_idx][0],"price":v,"anchor2_price":rows[j][field],"price2":round(end,8),
                         "span_bars":span,"touches":len(hits),"touch_times":[rows[k][0] for k in hits],
+                        "geometry_version":2,"body_crosses":0,"wick_tolerance":round(wick_tol,10),
                         "dist":round(dist,3),"score":round(score,2),"pivot_strength":w,
                         "status":"BROKEN" if breach is not None else "ACTIVE",
-                        "break_time":rows[breach][0] if breach is not None else None}
+                        "break_time":rows[breach][0] if breach is not None else None,"break_reason":break_reason}
                     key=(i,j)
                     if key not in candidates or candidates[key]["score"]<score:candidates[key]=candidate
         ranked=sorted(candidates.values(),key=lambda c:c["score"],reverse=True)[:5]
@@ -1816,7 +1827,7 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
         if not candidates:
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
         else:
-            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer accurate touches, clean anchors, meaningful span and market structure. BROKEN is valid historical structure, not a current trade signal; do not discard just because current price is distant or the line broke. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,len(rows)//80)],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
+            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer ACTIVE lines with meaningful clean anchors and accurate touches; do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,len(rows)//80)],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
             raw=await legacy_shared_ai(LegacyAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
