@@ -147,9 +147,9 @@ print("Active trendline proximity, expiry, three touches and closed break/retest
 import pro_pilot
 pro_rows=candles(180,23,.15,1)
 pro=pro_pilot.report({"M5":pro_rows,"M15":pro_rows,"M30":pro_rows,"H1":pro_rows,"H4":pro_rows},{"M5":pro_rows[-1][0]+300,"M15":pro_rows[-1][0]+900,"M30":pro_rows[-1][0]+1800,"H1":pro_rows[-1][0]+3600,"H4":pro_rows[-1][0]+14400},ns["features"])
-assert set(pro["book"])=={"M5","M15","M30","H1","H4"}
+assert "book" not in pro and "algo" in pro
 assert pro["algo"]["signal"] in ("BUY","SELL","WAIT")
-assert pro_pilot.book_patterns([],1)["signal"]=="WAIT"
+assert not hasattr(pro_pilot,"book_patterns")
 assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
 assert all("key" not in row for row in pro_pilot.providers())
 json.dumps(pro,allow_nan=False)
@@ -174,3 +174,17 @@ except ValueError:
 else:
     raise AssertionError("Malformed JSON must not render")
 print("PRO Q&A response parser regression checks passed.")
+
+# Removed strategy must be inaccessible and not called by the UI.
+legacy_source=Path(__file__).with_name("legacy").joinpath("main.py").read_text(encoding="utf-8")
+legacy_tree=ast.parse(legacy_source)
+for name in ("book_openai_second_opinion","get_book_openai_analysis"):
+    node=next(n for n in legacy_tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name==name)
+    assert any(isinstance(n,ast.Raise) for n in node.body)
+    assert not any(isinstance(n,ast.Await) for n in ast.walk(node))
+legacy_js=Path(__file__).with_name("legacy").joinpath("app.js").read_text(encoding="utf-8")
+assert "/api/v1/book-openai-analysis/" not in legacy_js
+assert "renderBookOpenAI" not in legacy_js
+assert 'data-page="legacy-book"' not in Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+assert "_autotrade_source_excluded(body.source)" in legacy_source
+print("Book + OpenAI disabled; no UI, generation or new module history writes.")
