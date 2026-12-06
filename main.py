@@ -6118,7 +6118,7 @@ async def ai_providers_status(authorization: str | None = Header(default=None), 
         if not configured[p]:
             reason="API key yoki free-tier sozlamasi talab etiladi."
         prof=AI_PROVIDER_PROFILE.get(p,{"quality":70,"speed":70,"capacity":60,"cost":60})
-        providers.append({"id":p,"configured":configured[p],"enabled":AI_PROVIDER_ENABLED.get(p,True),"status":("OFF" if not AI_PROVIDER_ENABLED.get(p,True) else status),"model":models[p],"reason":("Qo‘lda o‘chirilgan — router bu AI'ni chaqirmaydi." if not AI_PROVIDER_ENABLED.get(p,True) else reason),"error":error,"http_status":st.get("http_status"),"checked_at":st.get("checked_at"),"score":display_score(p),"quality":prof["quality"],"speed":prof["speed"],"capacity":prof["capacity"],"cost":prof["cost"]})
+        providers.append({"id":p,"configured":configured[p],"enabled":AI_PROVIDER_ENABLED.get(p,True),"status":("NOT CONFIGURED" if not configured[p] else ("OFF" if not AI_PROVIDER_ENABLED.get(p,True) else status)),"model":models[p],"reason":(reason if not configured[p] else ("Qo‘lda o‘chirilgan — router bu AI'ni chaqirmaydi." if not AI_PROVIDER_ENABLED.get(p,True) else reason)),"error":error,"http_status":st.get("http_status"),"checked_at":st.get("checked_at"),"score":display_score(p),"quality":prof["quality"],"speed":prof["speed"],"capacity":prof["capacity"],"cost":prof["cost"]})
     return {"order":[x["id"] for x in providers],"router":"score","providers":providers}
 
 @app.get("/api/v1/mt5/status")
