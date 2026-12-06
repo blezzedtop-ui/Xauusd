@@ -69,24 +69,24 @@ async def supervise(db):
             CHILD=await asyncio.create_subprocess_exec(sys.executable,"-m","uvicorn","legacy_boot:app",
                 "--host","127.0.0.1","--port","18761","--no-access-log",
                 cwd=str(LEGACY_ROOT),env=child_env(isolated),
-                stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+                stdout=asyncio.subprocess.DEVNULL,stderr=None)
             STATUS="starting"
             for _ in range(30):
                 if CHILD.returncode is not None:break
                 try:
                     async with httpx.AsyncClient(timeout=2) as client:
                         r=await client.get(CHILD_URL+"/api/health")
-                    if r.status_code==200:STATUS="ready";break
+                    if r.status_code==200:STATUS="ready";print("PRO legacy backend ready",flush=True);break
                 except httpx.HTTPError:pass
                 await asyncio.sleep(1)
             if STATUS!="ready":
                 STATUS="legacy startup failed"
                 if CHILD.returncode is None:CHILD.terminate()
             await CHILD.wait()
-            STATUS="legacy backend stopped"
+            STATUS="legacy backend stopped";print("PRO child exited code",CHILD.returncode,flush=True)
         except asyncio.CancelledError:raise
         except Exception as exc:
-            STATUS="legacy initialization failed: "+type(exc).__name__
+            STATUS="legacy initialization failed: "+type(exc).__name__;print("PRO:",STATUS,flush=True)
         finally:
             if CHILD and CHILD.returncode is None:
                 try:
@@ -111,13 +111,29 @@ def permitted(path,method):
         return path in ("api/v1/ai/chat","api/v1/ai/providers/control","api/v1/signals/save","api/v1/signals/save-advanced","api/v1/signals/record-module","api/v2/signal-history/refresh")
     return False
 
-def page_html(html):
+def page_html(html,embedded=False):
     # API base is scoped, and the browser never receives the internal bearer.
     banner='<div style="position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#0b1420;color:#f0c979;border:1px solid #d4ae60;padding:10px 14px;border-radius:9px;font:13px system-ui"><a href="/" style="color:#f0c979;text-decoration:none">← SignalX AI</a> · PRO · MT5 OFF</div>'
     script='<script>window.API_BASE_URL=location.origin+"/pro";localStorage.setItem("trading_token","session-only");</script>'
     html=html.replace("<head>","<head>"+script,1)
     # Gateway HTML uses an absolute API path; scope it as well.
     html=html.replace("fetch('/api/","fetch('/pro/api/").replace('fetch("/api/','fetch("/pro/api/')
+    if embedded:
+        # Same-origin parent owns navigation. Original chart/section logic is unchanged.
+        banner="""<style>.sidebar,.sx-sidebar-overlay,.topbar,#sxSidebarOverlay{display:none!important}main.main{margin-left:0!important;width:100%!important;max-width:none!important;padding:12px!important}body{min-width:0!important;overflow-x:hidden!important}.layout,.workspace{grid-template-columns:minmax(0,1fr)!important;margin-left:0!important}</style>
+<script>
+(function(){
+const allowed=new Set(["overview","signalEngineSection","signalSection","smartAnalysisSection","algotradeSection","book","aiFallbackSection","calendarSection","mt5Section","historySection","chartSection","analysisSection","classicSection","snrSection","trendLineSection","ictSection","mtfSection","aiQaSection","signalsSection","sessionsSection","activeSessionsSection"]);
+let desired=new URLSearchParams(location.search).get("section")||"overview",tries=0,timer=null;
+function select(id){if(!allowed.has(id))return;desired=id;tries=0;clearTimeout(timer);activate();}
+function activate(){if(typeof openSection!=="function"||typeof IS_ADMIN==="undefined"||!IS_ADMIN){if(++tries<60)timer=setTimeout(activate,500);return;}
+ if(desired==="book"){openSection("overview");if(typeof loadMain==="function")loadMain(false).catch(()=>{});}
+ else openSection(desired);
+}
+window.addEventListener("message",e=>{if(e.origin===location.origin&&e.source===parent&&e.data?.type==="signalx-pro-navigate")select(e.data.section)});
+select(desired);
+})();
+</script>"""
     if "</body>" in html:html=html.replace("</body>",banner+"</body>",1)
     else:html+=banner
     return html
@@ -142,5 +158,5 @@ async def proxy(request,path,market_closed=False):
         except httpx.HTTPError:return JSONResponse({"detail":"PRO backend timeout or unavailable"},status_code=503)
     ct=r.headers.get("content-type","application/octet-stream")
     if r.is_redirect:return JSONResponse({"detail":"Legacy redirect disabled"},status_code=403)
-    if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text))
+    if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text,embedded=path=="" and request.query_params.get("embedded")=="1"))
     return Response(content=r.content,status_code=r.status_code,headers={"Content-Type":ct})
