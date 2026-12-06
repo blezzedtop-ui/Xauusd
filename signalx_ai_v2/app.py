@@ -1955,7 +1955,7 @@ def chart_line_candidates(rows,symbol):
         windows=(12,8,5,3) if global_scope else (7,5,3,2)
         min_span=max(16,min(160,int(n*.12))) if global_scope else 4
         max_span=n-1 if global_scope else max(12,min(55,int(n*.28)))
-        local_start=0 if global_scope else max(0,n-100)
+        local_start=0 if global_scope else max(0,n-400)
         candidates={}
         for w in windows:
             pivots=[]
