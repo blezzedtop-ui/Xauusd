@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 tree=ast.parse(Path("app.py").read_text())
-names={"ema","features","confirmed_pivots","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
+names={"ema","features","confirmed_pivots","select_active_trendline","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
 ns={"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
@@ -117,3 +117,28 @@ assert direction_gate("reversal",[],{"M5":{"trend":"BUY"},"H1":{"trend":"BUY"},"
 # Short histories remain explicitly insufficient.
 assert run_research("BTC/USD",{"M5":test_base},{},{"M5":300},lambda f:("H1","H4"),ns["features"],ns["strategy_set"])["status"]=="insufficient"
 print("Research backtest safety and simulation tests passed.")
+
+# Active trendline regression: three real pivots near market, then stale line.
+def trend_fixture(length=40,break_at=None,retest=False,far=False):
+    data=[]
+    for i in range(length):
+        p=100+i*.12
+        o,h,l,c=p+.65,p+1.1,p+.45,p+.70
+        if i in (5,15,25):l=p
+        if far and i>=28:o+=10;h+=10;l+=10;c+=10
+        if break_at is not None and i>=break_at:
+            o,h,l,c=p-.65,p-.3,p-.95,p-.7
+            if i==break_at:o,h,l,c=p+.65,p+.8,p-.9,p-.6
+            if retest and i==length-1:o,h,l,c=p-.2,p+.1,p-.75,p-.55
+        data.append([1700000000+i*300,o,h,l,c])
+    return data
+select=ns["select_active_trendline"]
+near=select(trend_fixture(),1.0,"SELL")
+assert near and near["levels"]["touches"]>=3 and near["levels"]["distance_atr"]<=2.5 and not near["valid"]
+assert select(trend_fixture(far=True),1.0,"SELL") is None
+assert select(trend_fixture(length=66),1.0,"SELL") is None
+fresh=select(trend_fixture(break_at=32,retest=True),1.0,"SELL")
+assert fresh and fresh["valid"] and fresh["levels"]["breakout_time"]==1700000000+32*300
+assert not select(trend_fixture(break_at=39),1.0,"SELL")["valid"]
+assert select(trend_fixture(length=50,break_at=32),1.0,"SELL") is None
+print("Active trendline proximity, expiry, three touches and closed break/retest tests passed.")
