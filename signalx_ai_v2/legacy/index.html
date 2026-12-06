@@ -767,7 +767,7 @@ body:before{content:""!important;position:fixed!important;inset:0!important;z-in
 .mt5-lot-save:hover{border-color:rgba(86,215,255,.72);box-shadow:0 0 16px rgba(0,164,255,.18)}
 @media(max-width:720px){.mt5-account-grid{grid-template-columns:1fr}.mt5-account-autotrade{align-items:flex-start;flex-direction:column}.mt5-auto-toggle{width:100%}}
 </style>
-</head>
+<style>#trendLineSection .pro-trend-controls{display:flex;align-items:center;flex-wrap:wrap;gap:7px}#trendLineSection .pro-trend-controls .btn{background:#152433;color:#e7c270;border:1px solid #e7c27044;border-radius:7px;padding:5px 10px;font-size:12px}#trendLineSection .pro-trend-label{position:absolute;z-index:6;pointer-events:none;background:#0b1622e8;padding:2px 5px;border-radius:2px;font:11px system-ui,sans-serif;white-space:nowrap}#trendLineSection .pro-trend-footer{background:#0b1622;color:#95a4b5;font:11px system-ui,sans-serif;padding:8px 12px}#trendLineSection .pro-trend-footer a{color:#e7c270}#trendLineSection #tvTrendChart{border-radius:0!important}@media(max-width:700px){#trendLineSection .pro-trend-controls .btn{padding:5px 8px}#trendLineSection #tvTrendChart{height:clamp(340px,53vh,500px)!important}}</style></head>
 <body>
 <div class="gold-3d-orb"></div>
 <div class="gold-photo-bg" aria-hidden="true"></div>
@@ -845,7 +845,7 @@ body:before{content:""!important;position:fixed!important;inset:0!important;z-in
       <button class="tf active" data-trend-interval="5min">M5</button><button class="tf" data-trend-interval="15min">M15</button><button class="tf" data-trend-interval="30min">M30</button><button class="tf" data-trend-interval="1h">H1</button><button class="tf" data-trend-interval="4h">H4</button><button class="tf" data-trend-interval="1day">D1</button>
     </div>
     <div class="mini" id="trendLineStatus">Har bir timeframe o‘z trend line va signalini alohida hisoblaydi.</div>
-    <div class="card" style="margin-top:12px;padding:0;overflow:hidden"><div class="section-head" style="padding:12px 14px;margin:0"><div><h3>XAUUSDm — Auto Trend Line + Fibonacci</h3><div class="mini">Exness MT5 · XAUUSDm · tanlangan timeframe</div></div><span class="pill" id="trendChartTf">M5</span></div><div id="tvTrendChart" style="height:560px;width:100%;border-top:1px solid var(--line);overflow:hidden;position:relative"></div></div>
+    <div class="card" style="margin-top:12px;padding:0;overflow:hidden"><div class="section-head" style="padding:12px 14px;margin:0"><div><h3>XAUUSDm — Auto Trend Line + Fibonacci</h3><div class="mini">Exness MT5 · XAUUSDm · tanlangan timeframe</div></div><div class="pro-trend-controls"><span class="pill" id="trendChartTf">M5</span><button class="btn" type="button" id="proTrendFit">Fit</button><button class="btn" type="button" id="proTrendLatest">Oxirgi</button></div></div><div id="tvTrendChart" style="height:clamp(350px,52vh,560px);width:100%;border-top:1px solid #506276;overflow:hidden;position:relative;background:#0b1622"></div><div class="pro-trend-footer">Twelve Data · yopilgan OHLC shamlar · <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a></div></div>
     <div class="grid4" style="margin-top:12px">
       <div class="metric"><small>Trend</small><b id="tlTrend">—</b></div>
       <div class="metric"><small>Touches</small><b id="tlTouches">—</b></div>
