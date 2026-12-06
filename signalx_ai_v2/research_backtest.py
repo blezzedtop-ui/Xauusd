@@ -92,6 +92,10 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
     start=base[0][0]+300;finish=base[-1][0]+300;split=int(start+(finish-start)*.6)
     output=[]
     for key,frame in configured.items():
+        # New strict AI trendline is not the retired PRO V2 strategy. Do not
+        # present V2 replay statistics as evidence for the new live engine.
+        if key=="trendline":
+            output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Strict AI V4: yangi strategiya hali tarixiy backtest qilinmagan; eski V2 natijalari qo‘llanmaydi"});continue
         needed={"M5","M30"} if key=="ict" else {frame}
         minimum={"ict":80,"technical":40,"classic":60,"trendline":40,"fibonacci":40,"snr":35}[key]
         if not needed.issubset(ordered) or frame not in ordered:
