@@ -1282,8 +1282,30 @@ async def run_explabs_probe_once():
     except Exception as exc:
         report("ERROR",reason=type(exc).__name__)
 
+async def run_external_probe_once():
+    nonce=os.getenv("EXTERNAL_PROBE_NONCE","").strip()
+    pid=os.getenv("EXTERNAL_PROBE_PROVIDER","").strip()
+    if not nonce or len(nonce)>64 or pid not in pro_pilot.SUPPORTED:return
+    def report(status,**fields):
+        print("EXTERNAL_PROBE "+json.dumps({"provider":pid,"status":status,**fields},ensure_ascii=True),flush=True)
+    try:
+        if not STORE_OK or not await asyncio.to_thread(claim_explabs_probe,"external:"+nonce):return
+        row=next((p for p in pro_pilot.providers() if p["id"]==pid),None)
+        if not AI_SETTINGS["free"] or not row or not row["enabled"]:
+            report("BLOCKED",reason="free_policy_or_disabled");return
+        block=pro_pilot.route_block(pid)
+        if block:
+            report("BLOCKED",reason=block);return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            raw=await pro_pilot.external_raw(client,pid,[{"role":"user","content":"Reply with OK only."}],max_tokens=256)
+        result=pro_pilot.RESULTS.get(pid,{})
+        report("ONLINE" if raw else result.get("status","UNAVAILABLE"),model=row["model"],http_status=200 if raw else result.get("http_status"))
+    except Exception as exc:
+        report("ERROR",reason=type(exc).__name__)
+
 async def worker():
     await run_explabs_probe_once()
+    await run_external_probe_once()
     while True:
         if EXPLABS:
             async with httpx.AsyncClient(timeout=15) as client:
