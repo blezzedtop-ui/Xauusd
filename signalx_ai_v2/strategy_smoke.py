@@ -57,8 +57,8 @@ feed={}
 ns["save_strategy_chart_feed"](feed,{"M15":rows},{"M15":rows[-1][0]+900},{"technical":"M15"})
 cached=feed["strategy_chart_feed"]["M15"]
 assert cached["bars"]==rows[-400:]
-for n,w in ((20,80),(50,120)):
-    assert cached["ema"][str(n)][-1][1]==pro_strategy_engine.CORE["_ema"]([b[4] for b in rows[-w:]],n)
+for n in (20,50,200):
+    assert cached["ema"][str(n)][-1][1]==pro_strategy_engine.technical_ema([b[4] for b in rows[-400:]],n)
     assert len(cached["ema"][str(n)])<=400
 test={"timeframe":"M15","candle_open":rows[-1][0],"candle_close":rows[-1][0]+900,"signal":"BUY","levels":{"entry":100,"sl":99,"tp1":101.5,"tp2":102},"atr":1}
 ns["remember_strategy_signal"](feed,"technical",test)
@@ -131,7 +131,7 @@ assert pro_strategy_engine.evaluate("classic",tf,"M15")["pro_result"]==core["_cl
 assert pro_strategy_engine.evaluate("snr",tf,"M15")["pro_result"]==core["_snr_zone_analysis"](d)
 p=core["build_key_level_signal"](d,pv,news_blocked=False)
 p["technical"]=core["technical_analysis"](d,pv,p)
-assert pro_strategy_engine.evaluate("technical",tf,"M15")["pro_result"]==p
+assert pro_strategy_engine.evaluate("technical",tf,"M15")["engine"]==pro_strategy_engine.TECHNICAL_VERSION
 for key,fn in (("fibonacci","_fibonacci_analysis"),):
     assert pro_strategy_engine.evaluate(key,tf,"M15")["pro_result"]==core[fn](pro_strategy_engine.candles(rows,320))
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
@@ -681,3 +681,38 @@ sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
 assert 'and "ict" not in keys' in app_text
 print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
+
+# Technical V3: synthetic positive and mirrored negative fixtures; causal, no repeat retest.
+assert ns["configured_timeframes"]({"strategy_timeframes":{"technical":"H1"}})["technical"]=="M5"
+bt=1800000000
+def rising_bars(n,step,end,price=2000.0,delta=.2):
+    return [[end-(n-i)*step,price+i*delta,price+(i+1)*delta+.15,price+i*delta-.15,price+(i+1)*delta] for i in range(n)]
+m15=rising_bars(60,900,bt)
+level=max(b[2] for b in m15[-21:-1])
+o=m15[-2][4]
+m15[-1]=[bt-900,o,level+.55,o-.15,level+.4]
+steps=[.30 if i%2==0 else -.20 for i in range(120)]
+price=level+.05-sum(steps);m5=[]
+for i,change in enumerate(steps):
+    end=price+change
+    m5.append([bt-(120-i)*300,price,max(price,end)+.12,min(price,end)-.12,end]);price=end
+m5.append([bt,level+.05,level+.35,level-.1,level+.3])
+fixture={"M5":m5,"M15":m15,"H1":rising_bars(250,3600,bt),"H4":rising_bars(250,14400,bt)}
+tech=pro_strategy_engine.evaluate("technical",fixture,"M5")
+assert tech["candidate"]=="BUY",(tech["reason"],tech["pro_result"],tech["levels"])
+assert tech["signal"]=="WAIT" and tech["engine"]==pro_strategy_engine.TECHNICAL_VERSION
+assert tech["levels"]["quality_score"]==100
+assert abs(tech["levels"]["rr_tp1"]-1)<1e-8 and abs(tech["levels"]["rr_tp2"]-2)<1e-8
+mirror={f:[[b[0],5000-b[1],5000-b[3],5000-b[2],5000-b[4]] for b in rows] for f,rows in fixture.items()}
+assert pro_strategy_engine.evaluate("technical",mirror,"M5")["candidate"]=="SELL"
+missing={**fixture,"H4":fixture["H4"][-199:]}
+assert pro_strategy_engine.evaluate("technical",missing,"M5")["candidate"]=="WAIT"
+future={**fixture,"H1":fixture["H1"]+[[bt,1000,1001,999,1000]],"M15":fixture["M15"]+[[bt,1000,1001,999,1000]]}
+assert pro_strategy_engine.evaluate("technical",future,"M5")==tech
+repeat={**fixture,"M5":m5+[[bt+300,level+.05,level+.35,level-.1,level+.3]]}
+assert pro_strategy_engine.evaluate("technical",repeat,"M5")["candidate"]=="WAIT"
+from research_backtest import simulate_technical
+testbars=[[bt,100,100.2,99.8,100],[bt+300,100,100.2,99.8,100],[bt+600,100,101.2,99.8,101],[bt+900,101,102.2,100.8,102]]
+sim=simulate_technical([(bt+300,"BUY",{"sl":99,"tp1":101,"tp2":102})],testbars,"XAU/USD",bt,bt+1501)
+assert sim["trades"]==1 and sim["wins"]==1 and sim["net_r"]>0,sim
+print("Technical V3 causal BUY/SELL, first retest, EMA, structural 1R/2R and partial-target research checks passed.")

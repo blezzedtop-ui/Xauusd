@@ -54,8 +54,115 @@ def plan(result, data, side, structural=False):
     return {"entry":e,"sl":sl,"tp1":t1,"tp2":t2,"rr_tp1":abs(t1-e)/risk,"rr_tp2":abs(t2-e)/risk}
 
 TRENDLINE_VERSION="active-trendline-v2"
+TECHNICAL_VERSION="technical-breakout-retest-v3"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else VERSION
+
+TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
+
+def technical_ema(values,period):
+    if len(values)<period:return None
+    v=sum(values[:period])/period
+    for x in values[period:]:v+=(x-v)*2/(period+1)
+    return v
+
+def technical_indicators(data,period=14):
+    if len(data)<2*period+1:return None
+    trs=[];plus=[];minus=[];gains=[];losses=[]
+    for a,b in zip(data,data[1:]):
+        trs.append(max(b["high"]-b["low"],abs(b["high"]-a["close"]),abs(b["low"]-a["close"])))
+        up=b["high"]-a["high"];down=a["low"]-b["low"]
+        plus.append(up if up>down and up>0 else 0)
+        minus.append(down if down>up and down>0 else 0)
+        change=b["close"]-a["close"];gains.append(max(0,change));losses.append(max(0,-change))
+    sums=[sum(x[:period]) for x in (trs,plus,minus,gains,losses)];dx=[]
+    for i in range(period-1,len(trs)):
+        if i>=period:
+            for j,series in enumerate((trs,plus,minus,gains,losses)):
+                sums[j]+=series[i]-sums[j]/period
+        tr,p,m,g,l=sums
+        dx.append(100*abs(p-m)/(p+m) if p+m>0 else 0)
+    adx=sum(dx[:period])/period
+    for x in dx[period:]:adx+=(x-adx)/period
+    return {"atr":sums[0]/period,"adx":adx,"rsi":100*sums[3]/(sums[3]+sums[4]) if sums[3]+sums[4]>0 else 50}
+
+def technical_v3(tf):
+    # Only fully closed candles available at the M5 decision timestamp.
+    # No future swing data, and each setup uses a first M5 retest only.
+    raw={"signal":"WAIT","reason":"Technical V3: yopilgan M5/M15/H1/H4 ma’lumotlari yetarli emas","score":0,"checks":{}}
+    lv={}
+    base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    ts=base[-1][0]+300
+    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],400) for f,sec in TECH_FRAMES.items()}
+    m5=data["M5"];m15=data["M15"]
+    if any(len(data[f])<(220 if f in ("H1","H4") else 60) for f in TECH_FRAMES):return raw,lv,m5
+    if any(ts-(data[f][-1]["time"]+sec)>=sec for f,sec in TECH_FRAMES.items()):
+        raw["reason"]="Technical V3: HTF / setup ma’lumotlari eskirgan";return raw,lv,m5
+    checks={};raw["checks"]=checks
+    biases=[]
+    for f in ("H4","H1"):
+        closes=[x["close"] for x in data[f]]
+        e50=technical_ema(closes,50);e200=technical_ema(closes,200);prior=technical_ema(closes[:-5],50)
+        d=1 if closes[-1]>e50>e200 and e50>prior else -1 if closes[-1]<e50<e200 and e50<prior else 0
+        biases.append(d);lv.update({f.lower()+"_ema50":e50,f.lower()+"_ema200":e200})
+    d=biases[0]
+    checks["htf_trend"]=bool(d and biases[1]==d)
+    raw["score"]=25 if checks["htf_trend"] else 0
+    raw["bias"]="BUY" if d==1 else "SELL" if d==-1 else "WAIT"
+    if not checks["htf_trend"]:
+        raw["reason"]="Technical V3: H4/H1 trend mos emas";return raw,lv,m5
+    x=m5[-1];close=x["close"]
+    e20=technical_ema([b["close"] for b in m5],20)
+    ind=technical_indicators(m5);mid=technical_indicators(m15)
+    a=ind["atr"];ma=mid["atr"]
+    lv.update(ema20=e20,adx=mid["adx"],rsi=ind["rsi"],atr=a,quality_score=raw["score"])
+    checks["ema"]=(close-e20)*d>0
+    checks["adx"]=mid["adx"]>=25
+    checks["rsi"]=55<=ind["rsi"]<=70 if d==1 else 30<=ind["rsi"]<=45
+    raw["score"]+=15*checks["ema"]+10*checks["adx"]+10*checks["rsi"]
+    if a<=0 or ma<=0:
+        raw["reason"]="Technical V3: ATR yetarli emas";return raw,lv,m5
+    found=None
+    # Latest qualifying M15 break of the previous 20 completed candles.
+    for i in range(len(m15)-1,max(19,len(m15)-5),-1):
+        b=m15[i];prior=m15[i-20:i]
+        level=max(y["high"] for y in prior) if d==1 else min(y["low"] for y in prior)
+        past=technical_indicators(m15[:i])
+        if not past or past["atr"]<=0:continue
+        ba=past["atr"]
+        if (b["close"]-level)*d>=.1*ba and (b["close"]-b["open"])*d>=.5*ba and (prior[-1]["close"]-level)*d<=0:
+            found=(i,b,level,ba);break
+    checks["breakout"]=bool(found);raw["score"]+=20*checks["breakout"]
+    if not found:
+        raw["reason"]="Technical V3: M15 yopilgan breakout yo‘q";lv["quality_score"]=raw["score"];return raw,lv,m5
+    i,b,level,ba=found
+    bt=b["time"]+900
+    tol=.2*ba
+    lv.update(breakout_level=level,breakout_time=b["time"],support=level if d==1 else min(y["low"] for y in m15[-20:]),resistance=level if d==-1 else max(y["high"] for y in m15[-20:]))
+    after=[y for y in m5 if y["time"]>=bt]
+    touched=lambda y:y["low"]<=level+tol and y["high"]>=level-tol
+    first=next((j for j,y in enumerate(after) if touched(y)),None)
+    invalid=any((y["close"]-level)*d< -tol for y in after)
+    # Require retest after the breakout bar has actually closed; no repeated retest entry.
+    span=x["high"]-x["low"]
+    rejection=span>0 and (x["close"]-x["open"])*d>=.25*a and ((x["close"]-x["low"])/span>=.65 if d==1 else (x["high"]-x["close"])/span>=.65)
+    checks["retest"]=bool(after and len(after)<=12 and first==len(after)-1 and not invalid and rejection and (close-level)*d>0)
+    raw["score"]+=15*checks["retest"]
+    if not checks["retest"]:
+        raw["reason"]="Technical V3: birinchi M5 retest/rejection kutilmoqda yoki breakout bekor";lv["quality_score"]=raw["score"];return raw,lv,m5
+    lv["retest_time"]=x["time"]
+    sl=min(x["low"],level)-.2*a if d==1 else max(x["high"],level)+.2*a
+    risk=(close-sl)*d
+    # Reject distant entries, excessively wide/tight stops and abnormal entry bars.
+    checks["atr"]=.5*a<=risk<=2.5*a and span<=2.5*a and abs(close-level)<=1.5*a
+    raw["score"]+=5*checks["atr"];lv["quality_score"]=raw["score"]
+    if not all(checks.get(k) for k in ("htf_trend","ema","adx","rsi","breakout","retest","atr")) or raw["score"]<85:
+        raw["reason"]="Technical V3: EMA/ADX/RSI/ATR filtri tasdiqlanmadi";return raw,lv,m5
+    raw.update(signal="BUY" if d==1 else "SELL",entry=close,stop_loss=sl,take_profit=[close+d*risk,close+2*d*risk],
+               reason="Technical V3: H4/H1 trend · M15 breakout · birinchi M5 retest · EMA/ADX/RSI/ATR tasdiq")
+    return raw,lv,m5
+
 
 def active_trendline(data):
     """Closed-bar active support/resistance, with causal breakout/retest.
@@ -141,6 +248,9 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="technical":
+        raw,lv,d=technical_v3(tf)
+        return result(raw,lv,d)
     if key=="ict":
         # The original PRO module is explicitly M30 -> M5, not arbitrary TF.
         d=candles(tf.get("M5",[]),260);h=candles(tf.get("M30",[]),260)
@@ -155,15 +265,10 @@ def evaluate(key,tf,frame):
     d=candles(tf.get(frame,[]),320 if key in ("trendline","fibonacci") else 220)
     minimum={"technical":40,"classic":60,"trendline":40,"fibonacci":40,"snr":35}[key]
     if len(d)<minimum:return result(reason=f"PRO {NAMES[key]}: {minimum} closed candles required")
-    if key in ("technical","classic"):
+    if key=="classic":
         ref=d[-2];pivot=CORE["calculate_pivot_levels"](ref["high"],ref["low"],ref["close"],d[-1]["close"])
         lv=get_levels(pivot);lv.update(support=pivot["s1"],resistance=pivot["r1"])
-        if key=="technical":
-            raw=CORE["build_key_level_signal"](d,pivot,news_blocked=False)
-            raw["technical"]=CORE["technical_analysis"](d,pivot,raw)
-            lv.update(get_levels(raw["technical"]))
-        else:
-            raw=CORE["_classic_trade"](d,pivot);lv.update(get_levels(raw))
+        raw=CORE["_classic_trade"](d,pivot);lv.update(get_levels(raw))
         for k in ("entry","stop_loss"):lv.pop(k,None)
         return result(raw,lv,d)
     if key=="trendline":
@@ -197,4 +302,4 @@ def evaluate(key,tf,frame):
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k=="ict" else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical") else entry_tf) for k in NAMES}
