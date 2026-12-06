@@ -54,6 +54,7 @@ print("Shared PRO strategy and safety smoke checks passed (synthetic data only; 
 # The chart is a display-only consumer and must exactly reuse the source series.
 rows=candles(500,17,.1,1)
 feed={}
+ns["merge_trendline_history"]=lambda previous,current,limit:current[-limit:]
 ns["save_strategy_chart_feed"](feed,{"M15":rows},{"M15":rows[-1][0]+900},{"technical":"M15"})
 cached=feed["strategy_chart_feed"]["M15"]
 assert cached["bars"]==rows[-400:]
@@ -625,7 +626,7 @@ print("Minute-stamped live stream: changing quotes remain visible; stale, frozen
 display_source_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="display_source")
 shared_rows=[[1700000000+i*300,100,101,99,100] for i in range(2100)]
 short={"bars":shared_rows[-400:],"close":shared_rows[-1][0]+300}
-shared_ns={"STATES":{"BTC/USD":{"strategy_chart_feed":{"M5":short}},"XAU/USD":{}},"LEGACY_MARKET_CACHE":{},"BASE_CACHE":{"BTC/USD":(1,shared_rows)},"TF_CACHE":{},"DISPLAY_HISTORY":{},"merge_trendline_history":merge_history}
+shared_ns={"TIMEFRAMES":{"M5":("5min",300),"H1":("1h",3600)},"aggregate":lambda rows,sec:[],"STATES":{"BTC/USD":{"strategy_chart_feed":{"M5":short}},"XAU/USD":{}},"LEGACY_MARKET_CACHE":{},"BASE_CACHE":{"BTC/USD":(1,shared_rows)},"TF_CACHE":{},"DISPLAY_HISTORY":{},"merge_trendline_history":merge_history}
 exec(compile(ast.Module(body=[display_source_node],type_ignores=[]),"shared_display","exec"),shared_ns)
 shared=shared_ns["display_source"]("BTC/USD","M5")
 assert len(shared["bars"])==2000 and shared["bars"]==shared_rows[-2000:]
@@ -681,3 +682,13 @@ sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
 assert 'and "ict" not in keys' in app_text
 print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
+
+# Independent ICT visual context: zones never become signals.
+visual=ict_v5.chart_context(m5,300)
+assert visual["buy_liquidity"]>visual["sell_liquidity"]
+assert "candidate" not in visual and "signal" not in visual
+assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
+assert 'strategy!="ict" and timeframe!=configured_timeframes' in app_text
+assert 'ict_context=ict_smart_engine.chart_context' in app_text
+assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
+print("ICT independent chart timeframe, visual context and explicit history gap passed.")
