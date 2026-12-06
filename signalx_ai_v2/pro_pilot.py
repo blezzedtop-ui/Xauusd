@@ -57,7 +57,9 @@ PROVIDERS += [
  ("sensenova","SenseNova Free Beta","SENSENOVA_API_KEY","SENSENOVA_FREE_MODEL","sensenova-6.8-flash-lite","https://token.sensenova.cn/v1"),
 ]
 ONEAI_IDS={"oneaiapikey","oneai_deepseek","oneai_qwen","oneai_glm"}
-ONEAI_MODELS={"oneaiapikey":"minimaxai-minimax-m3-1-flash:free","oneai_deepseek":"nvidia-deepseek-v4-1-flash:free","oneai_qwen":"qwen-qwen3.8-27b:free","oneai_glm":"z-ai-glm-5.3-flash:free"}
+ONEAI_MODELS={"oneaiapikey":"minimaxai-minimax-m3-1-flash:free","oneai_deepseek":"nvidia-deepseek-v4-1-flash:free","oneai_qwen":"qwen-qwen3.8-27b:free","oneai_glm":"z-ai-glm-5.3:free"}
+GLM_FREE_CANDIDATES=("z-ai-glm-5.3:free","glm-4.7-flash:free","glm-4.7-flash-1:free","glm-4.6v-flash:free","glm-4.6v-flash-1:free","z-ai-glm-5.3-flash:free")
+GLM_RESOLVED=None
 SUPPORTED=ONEAI_IDS|{"groq","gemini","openrouter","groq_qwen","mistral","cerebras","zai","seek100","oneaiapikey","sensenova"}
 ENABLED={}
 RESULTS={}
@@ -195,7 +197,12 @@ def providers():
         if pid=="openrouter":permitted=permitted and (model=="openrouter/free" or model.endswith(":free"))
         if pid=="zai":permitted=permitted and model in ("glm-4.7-flash","glm-4.5-flash")
         if pid=="seek100":permitted=permitted and model=="deepseek-v4.1-flash-free"
-        if pid in ONEAI_IDS:permitted=permitted and model==ONEAI_MODELS[pid]
+        if pid=="oneai_glm":
+            permitted=permitted and model in GLM_FREE_CANDIDATES
+            prior=PROBE_HISTORY.get(pid,{})
+            resolved=GLM_RESOLVED or (prior.get("model") if prior.get("status")=="ONLINE" else None)
+            if permitted and resolved in GLM_FREE_CANDIDATES:model=resolved
+        elif pid in ONEAI_IDS:permitted=permitted and model==ONEAI_MODELS[pid]
         if pid=="sensenova":permitted=permitted and model=="sensenova-6.8-flash-lite" and os.getenv("SENSENOVA_FREE_BETA_CONFIRMED","").lower()=="true"
         allowed=bool(key and permitted)
         enabled=allowed and ENABLED.get(pid,True)
@@ -214,9 +221,9 @@ def set_all(enabled):
         if p["eligible"]:ENABLED[p["id"]]=bool(enabled)
 
 def oneai_catalog_block(pid,model,rows):
-    # Exact allowlisted IDs only. The documented GLM free lane is a distinct
-    # model ID even when its priced sibling exists. Never select the sibling.
-    if model!=ONEAI_MODELS.get(pid) or not model.endswith(":free"):
+    # A :free alias with a priced twin can still bill the balance per provider docs.
+    allowed=GLM_FREE_CANDIDATES if pid=="oneai_glm" else (ONEAI_MODELS.get(pid),)
+    if model not in allowed or not model.endswith(":free"):
         return "Exact free model ID required"
     if not isinstance(rows,list):return "Free catalog invalid"
     matches=[m for m in rows if isinstance(m,dict) and m.get("id")==model]
@@ -231,11 +238,16 @@ def oneai_catalog_block(pid,model,rows):
                         if float(price[field])!=0:return "Nonzero or unknown free model price"
                     except (ValueError,TypeError):return "Nonzero or unknown free model price"
     ids={m.get("id") for m in rows if isinstance(m,dict)}
-    if model.removesuffix(":free") in ids and pid!="oneai_glm":
+    if model.removesuffix(":free") in ids:
         return "Priced twin blocked"
     return None
 
+def select_free_glm(rows,preferred):
+    candidates=list(dict.fromkeys([preferred,*GLM_FREE_CANDIDATES]))
+    return next((m for m in candidates if not oneai_catalog_block("oneai_glm",m,rows)),None)
+
 async def external_raw(client,pid,messages,max_tokens=1500):
+    global GLM_RESOLVED
     st=next((p for p in providers() if p["id"]==pid),None)
     if not st or st["status"]!="READY":return None
     _,_,keyvar,_,_,url=next(p for p in PROVIDERS if p[0]==pid)
@@ -249,7 +261,16 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         if pid in ONEAI_IDS:
             catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
             catalog.raise_for_status()
-            block=oneai_catalog_block(pid,model,catalog.json().get("data",[]))
+            rows=catalog.json().get("data",[])
+            if pid=="oneai_glm":
+                selected=select_free_glm(rows,model)
+                if not selected:
+                    RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","model":model,"reason":"No allowlisted GLM free ID without priced twin in API catalog"}
+                    route_outcome(pid,False,format_error=True)
+                    return None
+                model=selected
+                GLM_RESOLVED=model
+            block=oneai_catalog_block(pid,model,rows)
             if block:
                 RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":block}
                 route_outcome(pid,False,format_error=True)
