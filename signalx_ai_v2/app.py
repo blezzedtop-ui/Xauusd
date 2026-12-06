@@ -224,6 +224,7 @@ def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
                                "answered":len(valid),"attempted":len(votes),"timeframes":dict(timeframes or {})}
 
 def init_store():
+    global BTC_SOURCE
     global STORE_OK
     if not DB:
         return
@@ -324,6 +325,7 @@ def init_store():
                 state["last_poll"]=0
                 state.pop("chart_stale_base",None)
                 state["trendline_engine"]=LIVE_TRENDLINE_VERSION
+        if STATES["BTC/USD"].get("market_source")=="Coinbase BTC-USD spot":BTC_SOURCE="coinbase"
         STORE_OK = True
 
 def persist(symbol):
@@ -998,13 +1000,13 @@ def strategy_consensus(key,side,replies,total):
     valid=[v for v in replies if v in ("BUY","SELL","WAIT")]
     answered=len(valid)
     dynamic=True
-    rate=.75 if key in ("trendline","ict") else .8
+    rate=.8
     required=max(3,math.ceil(answered*rate))
     count=sum(v==side for v in valid) if side in ("BUY","SELL") else 0
     conflict=any(v in ("BUY","SELL") and v!=side for v in valid)
     approved=side in ("BUY","SELL") and total>=MIN_AI_MODELS and count>=required and not conflict
     return {"ai_confirmations":count,"ai_total":total,"ai_required":required,"ai_answered":answered,
-            "ai_policy":"answered" if dynamic else "enabled","ai_threshold_pct":75 if key in ("trendline","ict") else 80,
+            "ai_policy":"answered" if dynamic else "enabled","ai_threshold_pct":80,
             "ai_conflict":conflict,"ai_approved":approved}
 
 def record_trials(state, strategies, votes, atr, now):
@@ -1294,7 +1296,8 @@ def advance(bar, symbol):
             cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
             pnl=((price-p["entry"])*(1 if p["side"]=="BUY" else -1)-cost)*p["units"]*fraction
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2),strategies=p["strategies"],timeframes=p["timeframes"],candle_time=t,entry_time=p["entry_time"],structural=True)
+            p["realized_pnl"]=round(p.get("realized_pnl",0)+pnl,2)
+            entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p["strategies"],timeframes=p["timeframes"],candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2))
             if kind=="TP1":p["partial_done"]=True
             else:STATE["position"]=None
     elif p and t+300>p["entry_time"]:
@@ -1327,6 +1330,8 @@ def advance(bar, symbol):
             else:d=max(pending["atr"]*1.5,0.50 if symbol == "XAU/USD" else c*0.001)
             cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
             qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
+            if not math.isfinite(qty) or round(qty,6)<=0:
+                entry(STATE,"CANCEL",reason="Invalid paper quantity");STATE["last_bar"]=t;return
             buy=pending["side"]=="BUY"
             STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[]),"timeframes":pending.get("timeframes",{})}
             if structural:STATE["position"].update(plan,structural=True)
@@ -2155,8 +2160,8 @@ async def state(symbol:str="XAU/USD"):
         view["strategy_defaults"]=STRATEGY_DEFAULTS
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
-        view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
-        view["trendline_ai_policy"]={"min_confirmations":3,"threshold_pct":75,"denominator":"answered"}
+        view["ai_required"]=3
+        view["trendline_ai_policy"]={"min_confirmations":3,"threshold_pct":80,"denominator":"answered"}
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 # Display-only AI trendline analysis. Reuses the shared free provider router,
