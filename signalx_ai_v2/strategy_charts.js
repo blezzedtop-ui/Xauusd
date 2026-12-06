@@ -117,11 +117,11 @@ function draw(p,L){
    line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,start);
    line(levels.mss,'MSS',chartColors.purple,start);
  }
- if(p.strategy==='classic'){
-   line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
+ if(p.strategy==='classic'||p.strategy==='technical'){
+   line(levels.pivot,'PIVOT',chartColors.gold);line(levels.breakout_level,'BREAKOUT / RETEST',chartColors.gold,anchor(levels.breakout_time));
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
- if(p.strategy==='trendline'&&(historical||st.trendline_version===2)&& (historical||finite(levels.distance_atr)&&levels.distance_atr<=2.5)){
+ if(p.strategy==='trendline'&&(historical||st.engine==='pro-shared-v1')){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
@@ -131,19 +131,21 @@ function draw(p,L){
  }
  if(p.strategy==='fibonacci'){
    const start=anchor(levels.swing_start_time);
-   zone(levels.ote_low,levels.ote_high,'OTE 61.8–78.6%',chartColors.gold,'#e7c27020',start);
+   zone(levels.ote_low,levels.ote_high,historical&&historical.engine!=='pro-shared-v1'?'OLD OTE':'PRO 50–61.8%',chartColors.gold,'#e7c27020',start);
    zone(levels.confluence_low,levels.confluence_high,'OB / FVG',chartColors.green,'#30d59a25',start);
    for(const [key,price] of Object.entries(levels)){
      if(!key.startsWith('fib_'))continue;
      const ratio=Number(key.slice(4));
-     if(finite(ratio))line(price,'FIB '+(ratio*100).toFixed(1)+'%',ratio>=.618&&ratio<=.786?chartColors.gold:chartColors.muted,start);
+     if(finite(ratio))line(price,'FIB '+(ratio*100).toFixed(1)+'%',ratio>=.5&&ratio<=.618?chartColors.gold:chartColors.muted,start);
    }
  }
  if(p.strategy==='snr'){
    const atr=active.atr;
    if(finite(atr)&&atr>0){
-     if(finite(levels.support))zone(levels.support-.45*atr,levels.support+.45*atr,'SUPPORT',chartColors.green,'#30d59a22');
-     if(finite(levels.resistance))zone(levels.resistance-.45*atr,levels.resistance+.45*atr,'RESISTANCE',chartColors.red,'#f2788620');
+     if(finite(levels.support_low)&&finite(levels.support_high))zone(levels.support_low,levels.support_high,'SUPPORT',chartColors.green,'#30d59a22');
+     else if(historical&&finite(levels.support))zone(levels.support-.45*atr,levels.support+.45*atr,'OLD SUPPORT',chartColors.green,'#30d59a22');
+     if(finite(levels.resistance_low)&&finite(levels.resistance_high))zone(levels.resistance_low,levels.resistance_high,'RESISTANCE',chartColors.red,'#f2788620');
+     else if(historical&&finite(levels.resistance))zone(levels.resistance-.45*atr,levels.resistance+.45*atr,'OLD RESISTANCE',chartColors.red,'#f2788620');
    }
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
@@ -171,9 +173,9 @@ function draw(p,L){
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
- if(p.strategy==='trendline'&&!historical&&!p.market_closed){$('lw-legend').textContent=finite(levels.distance_atr)&&st.trendline_version===2?'Faol trendline · '+levels.touches+' touch · masofa '+levels.distance_atr.toFixed(2)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':'yangi breakout/retest tasdig‘i kutilmoqda'):'Faol trendline yo‘q · 3 touch, yaqinlik va sifat filtrlari. WAIT.';}
+ if(p.strategy==='trendline'&&!historical){$('lw-legend').textContent=finite(levels.anchor1_price)?'PRO trendline · '+levels.touches+' touch · power '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'PRO trendline: valid swing kutilmoqda.';}
  if(p.market_closed&&!historical)$('lw-legend').textContent='XAU/USD sessiyasi yopiq. Dam olish kunidagi narxlar chiqarilgan; yangi AI signal va virtual ijro bloklangan.';
- if(p.strategy==='technical')$('lw-legend').textContent+=' EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
+ if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
  requestFrame=picked;
 }
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
