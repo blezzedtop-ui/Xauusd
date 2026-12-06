@@ -169,9 +169,19 @@ for direction in (1,-1):
     assert not active(active_fixture(direction,break_at=31))["available"]
 # Realistic BTC-price scale with 18% move away from the old line.
 btc=[{**b,**{k:b[k]*520 for k in ("open","high","low","close")}} for b in active_fixture(-1)]
+before=active(btc)
+assert before["available"],before
 for b in btc[28:]:
     for k in ("open","high","low","close"):b[k]-9000
-assert not active(btc)["available"]
+# The regression is the *old* line, not the appearance of a genuinely new
+# near-price line after the move. Any replacement must satisfy the hard cap.
+after=active(btc)
+if after["available"]:
+    assert abs(after["current_line"]-btc[-1]["close"])<=min(2*core["atr"](btc),btc[-1]["close"]*.03),after
+    assert (after["p1"]["index"],after["p2"]["index"])!=(before["p1"]["index"],before["p2"]["index"]),after
+# Also check scale invariance on an isolated fixture without new pivots.
+scaled=[{**b,**{k:b[k]*520 for k in ("open","high","low","close")}} for b in active_fixture(-1,far=True)]
+assert not active(scaled)["available"],active(scaled)
 print("Active trendline V2: near support/resistance, stale, far BTC, body crossing, closed breakout and retest passed.")
 
 # PRO pilot stays read-only; legacy book and MTF reports serialize safely.
