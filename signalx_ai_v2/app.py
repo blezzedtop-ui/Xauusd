@@ -159,6 +159,11 @@ def chart_ema_series(rows, period, limit=400):
 def save_strategy_chart_feed(state, tf, ends, configured):
     # Reuse the analysis feed: viewing charts never consumes additional market API calls.
     cache=state.setdefault("strategy_chart_feed",{})
+    # Persist actual M5 history through deployments; do not alter analysis inputs.
+    if tf.get("M5"):
+        old=state.get("ict_m5_history",{})
+        rows=merge_trendline_history(old.get("bars",[]),tf["M5"],2000)
+        state["ict_m5_history"]={"bars":rows,"close":ends["M5"],"source":"native","updated":utcnow().isoformat()}
     for frame in set(configured.values()):
         rows=tf.get(frame)
         if rows:
@@ -2270,12 +2275,14 @@ def display_source(symbol,frame):
     trend=state.get("trendline_chart_feed",{})
     if trend.get("frame")==frame:choices.append(trend)
     if frame=="M5":
+        choices.append(state.get("ict_m5_history",{}))
         base=BASE_CACHE.get(symbol)
         if base and base[1]:choices.append({"bars":base[1],"close":base[1][-1][0]+300,"source":"native"})
     base=BASE_CACHE.get(symbol)
     sec=TIMEFRAMES[frame][1]
-    if base and 300<sec<=28800 and sec%300==0:
-        rows=aggregate(base[1],sec)
+    aggregate_source=base[1] if base and base[1] else state.get("ict_m5_history",{}).get("bars",[])
+    if aggregate_source and 300<sec<=28800 and sec%300==0:
+        rows=aggregate(aggregate_source,sec)
         if rows:choices.append({"bars":rows,"close":rows[-1][0]+sec,"source":"aggregate"})
     for key in ((symbol,frame,2400 if symbol=="XAU/USD" else 2000),(symbol,frame)):
         native=TF_CACHE.get(key)
@@ -2345,9 +2352,9 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     else:feed=await display_history(symbol,frame) or feed
     setup=s.get("strategies",{}).get(strategy,{})
     if strategy=="chart" or setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
-    ict_context=ict_smart_engine.chart_context(feed.get("bars",[])) if strategy=="ict" else {}
+    ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1]) if strategy=="ict" else {}
     if strategy=="ict" and not setup:
-        setup={"candidate":"WAIT","signal":"WAIT","reason":"ICT V5 · M5 analysis pending; "+s.get("note",""),"levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
+        setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V5 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V5 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
