@@ -87,6 +87,7 @@ CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
 ENGINE_VERSION = pro_strategy_engine.VERSION
 LIVE_TRENDLINE_VERSION = "strict-ai-trendline-v4"
+TRENDLINE_CONSENSUS_VERSION = 2
 
 def live_engine_for(key):
     return LIVE_TRENDLINE_VERSION if key=="trendline" else pro_strategy_engine.engine_for(key)
@@ -268,6 +269,12 @@ def init_store():
                 state["pending"]=None
                 state["model_trials"]=[]
                 state["engine_version"]=ENGINE_VERSION
+            if state.get("trendline_consensus_version")!=TRENDLINE_CONSENSUS_VERSION:
+                state.get("strategies",{}).pop("trendline",None)
+                state.get("strategy_scans",{}).pop("trendline",None)
+                if state.get("pending") and "trendline" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state["trendline_consensus_version"]=TRENDLINE_CONSENSUS_VERSION
             if state.get("trendline_engine")!=LIVE_TRENDLINE_VERSION:
                 state.get("strategies",{}).pop("trendline",None)
                 state.get("strategy_scans",{}).pop("trendline",None)
@@ -753,6 +760,20 @@ def selected_votes(state,key,votes):
     for v in ranked:unique.setdefault(model_identity(v["model"]),v)
     return list(unique.values())
 
+def strategy_consensus(key,side,replies,total):
+    # Input has already been validated and deduplicated by model identity.
+    valid=[v for v in replies if v in ("BUY","SELL","WAIT")]
+    answered=len(valid)
+    dynamic=key=="trendline"
+    rate=.75 if dynamic else .8
+    required=max(3,math.ceil(answered*rate)) if dynamic else max(MIN_AI_MODELS,math.ceil(total*rate))
+    count=sum(v==side for v in valid) if side in ("BUY","SELL") else 0
+    conflict=any(v in ("BUY","SELL") and v!=side for v in valid)
+    approved=side in ("BUY","SELL") and total>=MIN_AI_MODELS and count>=required and not conflict
+    return {"ai_confirmations":count,"ai_total":total,"ai_required":required,"ai_answered":answered,
+            "ai_policy":"answered" if dynamic else "enabled","ai_threshold_pct":75 if dynamic else 80,
+            "ai_conflict":conflict,"ai_approved":approved}
+
 def record_trials(state, strategies, votes, atr, now):
     # Prospective independent shadow outcomes. No real orders, no history fitting.
     trials=state.setdefault("model_trials",[])
@@ -1180,10 +1201,9 @@ async def tick(symbol):
                         counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
                         selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
                     if not selected:
-                        for setup in due.values():
+                        for key,setup in due.items():
                             setup["reason"]+=" | AI so‘rovi tejaldi"
-                            setup["ai_total"]=len(enabled_model_ids())
-                            setup["ai_required"]=max(MIN_AI_MODELS,math.ceil(setup["ai_total"]*.8))
+                            setup.update(strategy_consensus(key,setup["candidate"],[],len(enabled_model_ids())))
                         STATE["votes"]=[]
                         STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi"
                         STATE["updated"]=utcnow().isoformat()
@@ -1199,15 +1219,13 @@ async def tick(symbol):
                     remember_ai_snapshot(STATE,votes,utcnow().isoformat(),{k:configured[k] for k in due})
                     approved=[]
                     total=len(enabled_model_ids())
-                    required=max(MIN_AI_MODELS,math.ceil(total*0.8))
                     for key,setup in due.items():
                         side=setup["candidate"]
                         panel=selected_votes(STATE,key,votes)
                         replies=[v.get("strategies",{}).get(key) for v in panel]
-                        count=sum(x==side for x in replies)
-                        setup.update(ai_confirmations=count,ai_total=total,ai_required=required,ai_answered=len(replies))
+                        setup.update(strategy_consensus(key,side,replies,total))
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
-                        if total>=MIN_AI_MODELS and side!="WAIT" and count>=required and not any(x in ("BUY","SELL") and x!=side for x in replies):
+                        if setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
                         setup["ai_analyzed_at"]=utcnow().isoformat()
@@ -1705,6 +1723,7 @@ async def state(symbol:str="XAU/USD"):
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
         view["ai_required"]=max(MIN_AI_MODELS,math.ceil(view["ai_total"]*0.8))
+        view["trendline_ai_policy"]={"min_confirmations":3,"threshold_pct":75,"denominator":"answered"}
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
 # Display-only AI trendline analysis. Reuses the shared free provider router,
