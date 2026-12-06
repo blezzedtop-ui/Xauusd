@@ -86,6 +86,10 @@ READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
 ENGINE_VERSION = pro_strategy_engine.VERSION
+LIVE_TRENDLINE_VERSION = "strict-ai-trendline-v4"
+
+def live_engine_for(key):
+    return LIVE_TRENDLINE_VERSION if key=="trendline" else pro_strategy_engine.engine_for(key)
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -264,7 +268,7 @@ def init_store():
                 state["pending"]=None
                 state["model_trials"]=[]
                 state["engine_version"]=ENGINE_VERSION
-            if state.get("trendline_engine")!=pro_strategy_engine.TRENDLINE_VERSION:
+            if state.get("trendline_engine")!=LIVE_TRENDLINE_VERSION:
                 state.get("strategies",{}).pop("trendline",None)
                 state.get("strategy_scans",{}).pop("trendline",None)
                 state.get("strategy_ai_history",{}).pop("trendline",None)
@@ -272,7 +276,7 @@ def init_store():
                 if state.get("pending") and "trendline" in state["pending"].get("strategies",[]):state["pending"]=None
                 state["last_poll"]=0
                 state.pop("chart_stale_base",None)
-                state["trendline_engine"]=pro_strategy_engine.TRENDLINE_VERSION
+                state["trendline_engine"]=LIVE_TRENDLINE_VERSION
         STORE_OK = True
 
 def persist(symbol):
@@ -291,7 +295,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-pro-active-trendline-v2" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-pro-strict-ai-v4-pending" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -299,7 +303,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-active-trendline-v2")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-strict-ai-v4-pending")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -648,18 +652,18 @@ def select_active_trendline(bars, atr, trend):
 def strategy_set(tf, fs, entry_tf="M15", trend_frames=(), research_trend=None):
     return pro_strategy_engine.strategy_set(tf,fs,entry_tf,trend_frames,research_trend)
 
-def strategy_snapshot(key,frame,tf,ends):
-    result=pro_strategy_engine.evaluate(key,tf,frame)
+def strategy_snapshot(key,frame,tf,ends,symbol):
     rows=tf.get(frame,[])
+    atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0
+    result=trendline_trade_setup(rows[-400:],symbol,atr) if key=="trendline" else pro_strategy_engine.evaluate(key,tf,frame)
     result.update(timeframe=frame,trend_frames=["M30","M5"] if key=="ict" else [],
-                  candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,
-                  atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0)
+                  candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,atr=atr)
     return result
 
-def historical_strategies(tf,ends,configured):
+def historical_strategies(tf,ends,configured,symbol):
     setups={}
     for key,frame in configured.items():
-        result=strategy_snapshot(key,frame,tf,ends)
+        result=strategy_snapshot(key,frame,tf,ends,symbol)
         result["candidate"]="WAIT";result["signal"]="WAIT";result["historical"]=True
         result["reason"]="Tarixiy PRO tahlili · "+result["reason"]
         for k in ("entry","sl","tp1","tp2","rr_tp1","rr_tp2"):result["levels"].pop(k,None)
@@ -846,7 +850,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
-        "Evaluate each strategy independently. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
+        "Evaluate each strategy independently. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
     def decision_model(mid):
         slug=mid.removesuffix(":free").split("/")[-1]
@@ -1087,7 +1091,7 @@ async def tick(symbol):
                     if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
-                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg)
+                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg,symbol)
                         update_technical_views(STATE,closed_tf,closed_ends)
                         schedule_research(symbol,closed_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1108,7 +1112,7 @@ async def tick(symbol):
                     if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
-                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg)
+                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg,symbol)
                         update_technical_views(STATE,stale_tf,stale_ends)
                         schedule_research(symbol,stale_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1143,7 +1147,8 @@ async def tick(symbol):
                 now=time.time()
                 changed=STATE.get("engine_version")!=ENGINE_VERSION
                 for key,frame in configured.items():
-                    setup=strategy_snapshot(key,frame,tf,ends)
+                    prior=previous.get(key,{})
+                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==ends.get(frame) else strategy_snapshot(key,frame,tf,ends,symbol)
                     if frame not in fs or frame not in ends:
                         strategies[key]=setup;continue
                     close_ts=ends[frame]
@@ -1152,7 +1157,7 @@ async def tick(symbol):
                     age=now-close_ts
                     fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
                     old=previous.get(key,{})
-                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=pro_strategy_engine.engine_for(key)
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=live_engine_for(key)
                     if fresh and (is_new or changed):
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts}
@@ -1795,6 +1800,73 @@ def chart_line_candidates(rows,symbol):
             c["id"]=group+str(k);output.append(c)
     return output
 
+def trendline_trade_setup(rows,symbol,atr):
+    """Paper trade candidate from the SAME strict geometry as the chart.
+    The existing independent AI vote gate is the sole final signal approval.
+    """
+    result={"name":"Trendline Trade","candidate":"WAIT","signal":"WAIT",
+        "reason":"Strict AI trendline: yangi rejection yoki breakout/retest kutilmoqda",
+        "levels":{},"ai_confirmations":0,"engine":LIVE_TRENDLINE_VERSION,"pro_signal":"WAIT"}
+    if len(rows)<40 or not math.isfinite(atr) or atr<=0:return result
+    n=len(rows);last=n-1;idx={b[0]:i for i,b in enumerate(rows)}
+    _,o,h,l,c=rows[-1]
+    if c<=0:return result
+    candidates=chart_line_candidates(rows,symbol)
+    result["reason"]+=f" · {len(candidates)} geometrik nomzod"
+    setups=[]
+    for line in candidates:
+        a,b=idx[line["start"]],idx[line["anchor2"]]
+        w=line["pivot_strength"];d=1 if line["up"] else -1
+        slope=(line["anchor2_price"]-line["price"])/(b-a)
+        def at(k):return line["price"]+slope*(k-a)
+        def confirmed_before(k):
+            return sum(idx[t]+w<k for t in line["touch_times"])
+        def rejection(side):
+            span=h-l
+            if span<=0 or (c-o)*side<.10*atr:return False
+            wick=min(o,c)-l if side==1 else h-max(o,c)
+            return ((c-l if side==1 else h-c)>=.60*span and wick>=.15*abs(c-o))
+        level=at(last)
+        if level<=0 or abs(c-level)>1.5*atr:continue
+        side=None;event=None;breakout=None
+        if line["status"]=="ACTIVE":
+            touch=l if d==1 else h
+            if confirmed_before(last)>=3 and b+w<last and abs(touch-level)<=.20*atr and (c-level)*d>=.12*atr and rejection(d):
+                side=d;event="BOUNCE"
+        else:
+            invalid=idx.get(line.get("break_time"))
+            if invalid is None or invalid<last-8 or invalid>=last:continue
+            # Geometry may be invalidated by a wick; a trade additionally
+            # requires a decisive close break and a later confirmed retest.
+            k=next((q for q in range(invalid,last) if (rows[q][4]-at(q))*d<-.15*atr),None)
+            if k is None or b+w>=k or confirmed_before(k)<3:continue
+            if (rows[k][1]-rows[k][4])*d<.40*atr:continue
+            if any((rows[q][4]-at(q))*d>.15*atr for q in range(k+1,n)):continue
+            touch=h if d==1 else l
+            if abs(touch-level)<=.25*atr and (c-level)*d<=-.12*atr and rejection(-d):
+                side=-d;event="BREAK_RETEST";breakout=rows[k][0]
+        if side is None:continue
+        direction="BUY" if side==1 else "SELL"
+        risk=max(atr*1.5,.50 if symbol=="XAU/USD" else c*.001)
+        sl=c-side*risk;tp1=c+side*risk*1.5;tp2=c+side*risk*2
+        if min(sl,tp1,tp2)<=0:continue
+        lv={"entry":c,"sl":sl,"tp1":tp1,"tp2":tp2,"rr_tp1":1.5,"rr_tp2":2.0,
+            "anchor1_time":line["start"],"anchor1_price":line["price"],
+            "anchor2_time":line["anchor2"],"anchor2_price":line["anchor2_price"],
+            "trendline_now":level,"line_end_time":line["end"],"line_end_price":line["price2"],
+            "touches":line["touches"],"distance_atr":abs(c-level)/atr,
+            "body_crosses":line["body_crosses"],"trade_group":line["group"],"trade_event":event,
+            "line_status":line["status"],"breakout_time":breakout}
+        score=line["score"]-15*abs(c-level)/atr
+        setups.append((direction,score,lv))
+    if not setups:return result
+    if len({x[0] for x in setups})>1:
+        result["reason"]="Strict AI trendline: qarama-qarshi texnik tasdiqlar · WAIT";return result
+    direction,_,lv=max(setups,key=lambda x:x[1])
+    result.update(candidate=direction,pro_signal=direction,levels=lv,
+        reason=f"Strict AI trendline · {lv['trade_group']} · {lv['trade_event']} · {lv['touches']} touch · 0 body cross · AI tasdig‘i kutilmoqda")
+    return result
+
 def parse_chart_ai(answer,candidates):
     by_id={c["id"]:c for c in candidates}
     groups={g:{c["id"] for c in candidates if c["group"]==g} for g in CHART_LINE_GROUPS}
@@ -1849,7 +1921,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     frame=configured_timeframes(s)[strategy]
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     setup=s.get("strategies",{}).get(strategy,{})
-    if setup.get("timeframe")!=frame or setup.get("engine")!=pro_strategy_engine.engine_for(strategy):setup={}
+    if setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
