@@ -456,7 +456,10 @@ print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, i
 
 # Exact documented free GLM identifier is distinct from its priced sibling.
 glm=pro_pilot.ONEAI_MODELS["oneai_glm"]
-assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm,"pricing":{"prompt":"0","completion":"0"}},{"id":glm.removesuffix(":free")}]) is None
+assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm,"pricing":{"prompt":"0","completion":"0"}},{"id":glm.removesuffix(":free")}])=="Priced twin blocked"
+assert pro_pilot.select_free_glm([{"id":"glm-4.7-flash:free","pricing":{"prompt":"0","completion":"0"}}],glm)=="glm-4.7-flash:free"
+assert pro_pilot.select_free_glm([{"id":glm},{"id":glm.removesuffix(":free")}],glm) is None
+assert pro_pilot.select_free_glm([{"id":glm,"pricing":{"prompt":"1"}}],glm) is None
 assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm.removesuffix(":free")}])
 assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm,"pricing":{"prompt":"0.01","completion":"0"}}])
 assert pro_pilot.oneai_catalog_block("oneai_glm",glm.removesuffix(":free"),[{"id":glm}])
