@@ -325,8 +325,8 @@ assert "experiential_probes" in model_html
 print("Batch free model diagnostics: eligible-only lane grouping, model identity and display checks passed.")
 
 # Independent chart groups: synthetic alternating major/minor structures.
-chart_ns={"math":math,"json":json}
-chart_nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in ("chart_line_candidates","parse_chart_ai")) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CHART_LINE_GROUPS" for t in n.targets))]
+chart_ns={"math":math,"json":json,"LIVE_TRENDLINE_VERSION":"strict-ai-trendline-v4"}
+chart_nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in ("chart_line_candidates","parse_chart_ai","trendline_trade_setup")) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CHART_LINE_GROUPS" for t in n.targets))]
 exec(compile(ast.Module(body=chart_nodes,type_ignores=[]),"chart_groups","exec"),chart_ns)
 groups=chart_ns["CHART_LINE_GROUPS"]
 
@@ -399,3 +399,57 @@ for symbol in ("XAU/USD","BTC/USD"):
     assert candidates and any(c["up"] for c in candidates)
     assert_chart_geometry(stressed,candidates)
 print("Strict trendline geometry: zero candle-body crossings, wick envelope, anchor accuracy and pre-breach endpoints passed.")
+
+# Test trade events with controlled verified line geometry. This separates
+# causal entry logic tests from the independent geometry regression above.
+real_candidates=chart_ns["chart_line_candidates"]
+def fixture(up=True,broken=False):
+    rows=[]
+    for i in range(60):
+        t=1700000000+i*300
+        line=100+i*.1 if up else 120-i*.1
+        if up:rows.append([t,line+.8,line+1.4,line+.1,line+1.1])
+        else:rows.append([t,line-.8,line-.1,line-1.4,line-1.1])
+    def level(i):return 100+i*.1 if up else 120-i*.1
+    field=3 if up else 2
+    for i in (10,20,35):rows[i][field]=level(i)
+    p=level(59)
+    if broken:
+        for i in range(55,60):
+            x=level(i);t=rows[i][0]
+            if up:rows[i]=[t,x-.3,x-.15,x-1.4,x-1.0]
+            else:rows[i]=[t,x+.3,x+1.4,x+.15,x+1.0]
+        x=level(55);t=rows[55][0]
+        rows[55]=[t,x+.4,x+.7,x-1.2,x-.9] if up else [t,x-.4,x+1.2,x-.7,x+.9]
+        t=rows[59][0]
+        rows[59]=[t,p-.4,p+.04,p-1.1,p-.95] if up else [t,p+.4,p+1.1,p-.04,p+.95]
+    else:
+        t=rows[59][0]
+        rows[59]=[t,p+.35,p+1.1,p+.02,p+.95] if up else [t,p-.35,p-.02,p-1.1,p-.95]
+    e=54 if broken else 59
+    line={"start":rows[10][0],"anchor2":rows[20][0],"end":rows[e][0],"price":level(10),"anchor2_price":level(20),"price2":level(e),"pivot_strength":2,
+          "up":up,"touches":3,"touch_times":[rows[i][0] for i in (10,20,35)],"status":"BROKEN" if broken else "ACTIVE",
+          "break_time":rows[55][0] if broken else None,"body_crosses":0,"group":"LOCAL_ASC" if up else "LOCAL_DESC","score":100}
+    return rows,line
+try:
+    for up in (True,False):
+        for broken in (True,False):
+            rows,line=fixture(up,broken)
+            chart_ns["chart_line_candidates"]=lambda rows,symbol:[line]
+            trade=chart_ns["trendline_trade_setup"](rows,"XAU/USD",1.0)
+            side="BUY" if up!=broken else "SELL"
+            assert trade["candidate"]==side,(up,broken,trade)
+            assert trade["signal"]=="WAIT" # only live AI consensus can approve
+            lv=trade["levels"]
+            assert lv["trade_event"]==("BREAK_RETEST" if broken else "BOUNCE")
+            assert lv["body_crosses"]==0 and lv["rr_tp1"]==1.5
+            assert (lv["sl"]<lv["entry"]<lv["tp1"]<lv["tp2"]) if side=="BUY" else (lv["sl"]>lv["entry"]>lv["tp1"]>lv["tp2"])
+            line["touch_times"]=line["touch_times"][:2]
+            assert chart_ns["trendline_trade_setup"](rows,"XAU/USD",1.0)["candidate"]=="WAIT"
+    chart_ns["chart_line_candidates"]=lambda rows,symbol:[]
+    assert chart_ns["trendline_trade_setup"](fixture()[0],"BTC/USD",1.0)["candidate"]=="WAIT"
+finally:
+    chart_ns["chart_line_candidates"]=real_candidates
+assert 'trendline_trade_setup(rows[-400:],symbol,atr)' in app_text
+assert 'count>=required and not any' in app_text
+print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, insufficient touches and WAIT-only before AI approval passed.")
