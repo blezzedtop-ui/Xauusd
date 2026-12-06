@@ -13,16 +13,16 @@ let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,
 let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
 function refreshAITrend(p,L,fetcher,g){
  if(p.strategy!=='trendline'||!p.bars?.length||!p.candle_close)return;
- if(aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
+ if(aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
  if(aiRequest||Date.now()-aiRequestedAt<20000)return;
  aiRequestedAt=Date.now();const controller=new AbortController();aiRequest=controller;
  const timeout=setTimeout(()=>controller.abort(),65000);
  (async()=>{try{
    const res=await fetcher('/api/strategy-chart/ai-trendlines?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{method:'POST',signal:controller.signal});
    if(!res.ok)throw Error('AI request failed');const result=await res.json();
-   if(g!==generation||lastPayload?.candle_close!==p.candle_close)return;
-   aiTrend=result.candle_close===p.candle_close?result:{status:'AI_WAIT',candle_close:p.candle_close,lines:[]};
- }catch(e){if(g===generation&&lastPayload?.candle_close===p.candle_close)aiTrend={status:'AI_UNAVAILABLE',candle_close:p.candle_close,lines:[]};}
+   if(g!==generation||lastPayload?.history_key!==p.history_key||lastPayload?.candle_close!==p.candle_close)return;
+   aiTrend=result.candle_close===p.candle_close&&result.history_key===p.history_key?result:{status:result.status==='AI_UNAVAILABLE'?'AI_UNAVAILABLE':'AI_WAIT',candle_close:p.candle_close,history_key:p.history_key,lines:[]};
+ }catch(e){if(g===generation&&lastPayload?.history_key===p.history_key&&lastPayload?.candle_close===p.candle_close)aiTrend={status:'AI_UNAVAILABLE',candle_close:p.candle_close,history_key:p.history_key,lines:[]};}
  finally{clearTimeout(timeout);if(aiRequest===controller)aiRequest=null;if(g===generation&&lastPayload)draw(lastPayload,L);}})();
 }
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
@@ -112,7 +112,7 @@ function draw(p,L){
      series.applyOptions({visible:pts.length>0});series.setData(pts);
    }
    lastBarsKey=barKey;
-   if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-90),to:bars.length+6});hadBars=true;}
+   if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-(p.strategy==='trendline'?180:90)),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
  for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4'?' · OLD':''),h.id));
@@ -155,7 +155,7 @@ function draw(p,L){
  }
  // Structural overlays are not signals and remain available in WAIT.
  if(p.strategy==='trendline'&&!historical){
-   structure=aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
+   structure=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
    for(const t of structure){
      const color=t.up?'#32e7a7':'#ff6377';
      items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
@@ -202,12 +202,12 @@ function draw(p,L){
  $('lw-signal').className='lw-signal '+(confirmed?side:'WAIT');
  const age=finite(p.candle_close)?(Date.now()/1000-p.candle_close):Infinity;
  const timing=p.market_closed?'BOZOR YOPIQ · oxirgi sessiya':p.halted?'Ijro to‘xtatilgan':age>Math.max(600,frameSeconds(p.timeframe)*2)?'Eski / oxirgi yopilgan sham':'Yopilgan sham';
- $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham':'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
+ $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham'+(p.strategy==='trendline'?' / '+(p.history_limit||2000)+' · '+(p.history_source==='native'?'bevosita tarix':p.history_source==='fallback'?'qisqa zaxira tarix':'tarix yuklanmoqda'):''):'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
- if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
+ if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud '+bars.length+' sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
  if(p.strategy==='trendline'&&!historical){
-   const result=aiTrend?.candle_close===p.candle_close?aiTrend:null;
+   const result=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close?aiTrend:null;
    const tradeText=confirmed?'AI '+st.signal+' · '+(levels.trade_event||'TRENDLINE')+' · AutoTrade virtual':(['BUY','SELL'].includes(st.candidate)?'Texnik '+st.candidate+' · AI tasdig‘i kutilmoqda':'Savdo signali WAIT');
    const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
    $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
@@ -246,7 +246,7 @@ async function render(symbol,strategy,timeframe,fetcher){
 function init(){
  $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.LightweightCharts)draw(lastPayload,window.LightweightCharts);};
  $('lw-fit').onclick=()=>{if(chart)chart.timeScale().fitContent();};
- $('lw-latest').onclick=()=>{if(!lastPayload)return;picked='current';draw(lastPayload,window.LightweightCharts);const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-90),to:n+6});};
+ $('lw-latest').onclick=()=>{if(!lastPayload)return;picked='current';draw(lastPayload,window.LightweightCharts);const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-(lastPayload.strategy==='trendline'?180:90)),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 window.SignalXStrategyChart={render,leave};

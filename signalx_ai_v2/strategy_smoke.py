@@ -450,7 +450,7 @@ try:
     assert chart_ns["trendline_trade_setup"](fixture()[0],"BTC/USD",1.0)["candidate"]=="WAIT"
 finally:
     chart_ns["chart_line_candidates"]=real_candidates
-assert 'trendline_trade_setup(rows[-400:],symbol,atr)' in app_text
+assert 'trendline_trade_setup(rows[-2000:],symbol,atr)' in app_text
 assert 'count>=required and not conflict' in app_text
 print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, insufficient touches and WAIT-only before AI approval passed.")
 
@@ -491,3 +491,33 @@ for side,opposite in (("BUY","SELL"),("SELL","BUY")):
         assert check(key,side,[side]*7,8)["ai_approved"]
         assert not check(key,side,[side]*7+[opposite],8)["ai_approved"]
 print("Trendline dynamic consensus: minimum three agreeing, 75% valid replies, conflict blocked; other strategies unchanged.")
+
+# Long history merge preserves real candle timestamps and latest values.
+history_ns={}
+history_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="merge_trendline_history")
+exec(compile(ast.Module(body=[history_node],type_ignores=[]),"history","exec"),history_ns)
+merge_history=history_ns["merge_trendline_history"]
+long_rows=[[1700000000+i*3600,100,101,99,100] for i in range(2300)]
+assert merge_history([],long_rows)==long_rows[-2000:]
+assert merge_history(long_rows[:1500],long_rows[1400:])==long_rows[-2000:]
+assert merge_history(long_rows[:100],long_rows[1200:])==long_rows[1200:]
+changed=[list(b) for b in long_rows[1400:]]
+changed[0][4]=100.5
+combined=merge_history(long_rows[:1500],changed)
+assert next(b for b in combined if b[0]==changed[0][0])==changed[0]
+# Verify broad and local searches are still geometrically valid on 2000
+# bars and that local anchors stay inside the most recent 100 candles.
+long_wave=[]
+for i in range(2000):
+    center=1000+(i*.08 if i<1000 else 80-(i-1000)*.13 if i<1800 else -24+(i-1800)*.15)
+    c=center+5*math.sin(i*math.pi/7)
+    long_wave.append([1700000000+i*3600,c,c+.8,c-.8,c])
+long_candidates=chart_ns["chart_line_candidates"](long_wave,"XAU/USD")
+assert any(c["scope"]=="GLOBAL" for c in long_candidates)
+assert any(c["scope"]=="LOCAL" for c in long_candidates)
+assert_chart_geometry(long_wave,long_candidates)
+for c in long_candidates:
+    if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-100][0]
+assert 'native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)' in app_text
+assert '"history_limit":2000 if strategy=="trendline" else 400' in app_text
+print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-100 local scope passed.")

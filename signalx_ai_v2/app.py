@@ -103,6 +103,8 @@ IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
+TRENDLINE_HISTORY_LIMIT=2000
+TRENDLINE_HISTORY_RETRY={}
 BASE_CACHE = {}
 LEGACY_MARKET_CACHE = {}
 LEGACY_M1_LOCK=asyncio.Lock()
@@ -269,6 +271,11 @@ def init_store():
                 state["pending"]=None
                 state["model_trials"]=[]
                 state["engine_version"]=ENGINE_VERSION
+            if state.get("trendline_history_version")!=1:
+                state.pop("trendline_chart_feed",None)
+                state.pop("chart_stale_base",None)
+                state["last_poll"]=0
+                state["trendline_history_version"]=1
             if state.get("trendline_consensus_version")!=TRENDLINE_CONSENSUS_VERSION:
                 state.get("strategies",{}).pop("trendline",None)
                 state.get("strategy_scans",{}).pop("trendline",None)
@@ -474,15 +481,15 @@ def trend_context(frame):
     if frame=="W1":return ("W1","MN1")
     return ("MN1","MN1")
 
-async def native_bars(client,symbol,frame):
+async def native_bars(client,symbol,frame,limit=400):
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
     # Cache by interval. Market worker still polls at most every five minutes.
     bucket=int(now)//max(60,min(seconds,3600 if seconds>=86400 else seconds))
-    key=(symbol,frame)
+    key=(symbol,frame) if limit==400 else (symbol,frame,limit)
     old=TF_CACHE.get(key)
     if old and old[0]==bucket:return old[1:]
-    resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":400,"timezone":"UTC","apikey":MARKET},timeout=15)
+    resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":limit,"timezone":"UTC","apikey":MARKET},timeout=15)
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
         raise ValueError("Selected timeframe feed unavailable")
@@ -537,6 +544,54 @@ async def timeframe_data(client,symbol,base,frames):
     # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
     LEGACY_MARKET_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
     return tf,ends
+
+def merge_trendline_history(previous, current, limit=2000):
+    # Only actual closed candles. Current values take precedence on overlap.
+    # Never splice a disjoint older series into the current series.
+    if not current:return []
+    current_times={b[0] for b in current}
+    older=previous if any(b[0] in current_times for b in previous) else []
+    by_time={b[0]:b for b in older}
+    by_time.update({b[0]:b for b in current})
+    return [by_time[t] for t in sorted(by_time)][-limit:]
+
+def trendline_history_due(symbol,state,frame):
+    old=state.get("trendline_chart_feed",{})
+    return old.get("frame")!=frame or (old.get("source")!="native" and time.monotonic()>=TRENDLINE_HISTORY_RETRY.get((symbol,frame),0))
+
+async def refresh_trendline_history(client,symbol,state,tf,ends,configured):
+    frame=configured["trendline"];short=tf.get(frame,[]);close=ends.get(frame)
+    old=state.get("trendline_chart_feed",{})
+    if old.get("frame")!=frame:old={}
+    key=(symbol,frame);now=time.monotonic()
+    # The M5 direct market feed already contains up to 2400 observations.
+    native=[];native_close=None
+    if frame=="M5" and short:
+        native,native_close=short,close
+    elif old.get("source")=="native" and close is not None and old.get("close")==close:
+        return old
+    elif now>=TRENDLINE_HISTORY_RETRY.get(key,0):
+        TRENDLINE_HISTORY_RETRY[key]=now+300
+        try:
+            native,native_close=await native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)
+        except (ValueError,httpx.HTTPError,KeyError,TypeError):
+            pass
+    # A delayed native response must not replace a newer valid closed bar.
+    if native and (close is None or native_close>=close):
+        current,close,source=native,native_close,"native"
+    elif short:
+        current,source=short,"fallback"
+    elif old:
+        return old
+    else:return {}
+    if old and old.get("close",0)>close:return old
+    if old.get("source")=="native" and old.get("close")==close and source=="fallback":
+        return old
+    history=merge_trendline_history(old.get("bars",[]),current,TRENDLINE_HISTORY_LIMIT)
+    record={"frame":frame,"bars":history,"close":close,"source":source,"updated":utcnow().isoformat(),
+            "history_key":f"{close}:{history[0][0]}:{len(history)}"}
+    state["trendline_chart_feed"]=record
+    return record
 
 def ema(values, n):
     v=values[0]
@@ -662,15 +717,16 @@ def strategy_set(tf, fs, entry_tf="M15", trend_frames=(), research_trend=None):
 def strategy_snapshot(key,frame,tf,ends,symbol):
     rows=tf.get(frame,[])
     atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0
-    result=trendline_trade_setup(rows[-400:],symbol,atr) if key=="trendline" else pro_strategy_engine.evaluate(key,tf,frame)
+    result=trendline_trade_setup(rows[-2000:],symbol,atr) if key=="trendline" else pro_strategy_engine.evaluate(key,tf,frame)
     result.update(timeframe=frame,trend_frames=["M30","M5"] if key=="ict" else [],
                   candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,atr=atr)
     return result
 
-def historical_strategies(tf,ends,configured,symbol):
+def historical_strategies(tf,ends,configured,symbol,trend_feed=None):
     setups={}
     for key,frame in configured.items():
-        result=strategy_snapshot(key,frame,tf,ends,symbol)
+        source_tf,source_ends=({frame:trend_feed["bars"]},{frame:trend_feed["close"]}) if key=="trendline" and trend_feed and trend_feed.get("bars") else (tf,ends)
+        result=strategy_snapshot(key,frame,source_tf,source_ends,symbol)
         result["candidate"]="WAIT";result["signal"]="WAIT";result["historical"]=True
         result["reason"]="Tarixiy PRO tahlili · "+result["reason"]
         for k in ("entry","sl","tp1","tp2","rr_tp1","rr_tp2"):result["levels"].pop(k,None)
@@ -867,7 +923,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
@@ -1109,10 +1165,11 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
-                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg,symbol)
+                        trend_feed=await refresh_trendline_history(client,symbol,STATE,closed_tf,closed_ends,cfg)
+                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg,symbol,trend_feed)
                         update_technical_views(STATE,closed_tf,closed_ends)
                         schedule_research(symbol,closed_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1130,10 +1187,11 @@ async def tick(symbol):
                     # Keep weekend/closed-market charts available without allowing stale execution.
                     cfg=configured_timeframes(STATE)
                     cached_feed=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
-                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg,symbol)
+                        trend_feed=await refresh_trendline_history(client,symbol,STATE,stale_tf,stale_ends,cfg)
+                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg,symbol,trend_feed)
                         update_technical_views(STATE,stale_tf,stale_ends)
                         schedule_research(symbol,stale_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1157,6 +1215,7 @@ async def tick(symbol):
                 # PRO uses its own selected timeframe; ICT alone uses M30 and M5.
                 tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1"})
                 save_strategy_chart_feed(STATE,tf,ends,configured)
+                trend_feed=await refresh_trendline_history(client,symbol,STATE,tf,ends,configured)
                 update_technical_views(STATE,tf,ends)
                 schedule_research(symbol,tf,configured)
                 fs={k:features(v) for k,v in tf.items() if len(v)>=24}
@@ -1169,10 +1228,13 @@ async def tick(symbol):
                 changed=STATE.get("engine_version")!=ENGINE_VERSION
                 for key,frame in configured.items():
                     prior=previous.get(key,{})
-                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==ends.get(frame) else strategy_snapshot(key,frame,tf,ends,symbol)
-                    if frame not in fs or frame not in ends:
+                    long_history=key=="trendline" and trend_feed.get("frame")==frame and bool(trend_feed.get("bars"))
+                    source_tf,source_ends=({frame:trend_feed["bars"]},{frame:trend_feed["close"]}) if long_history else (tf,ends)
+                    # Never reissue an already scanned signal just because older history arrived.
+                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==source_ends.get(frame) else strategy_snapshot(key,frame,source_tf,source_ends,symbol)
+                    if (frame not in fs and not long_history) or frame not in source_ends:
                         strategies[key]=setup;continue
-                    close_ts=ends[frame]
+                    close_ts=source_ends[frame]
                     # M1 is sampled on the shared five-minute worker; longer frames
                     # have a conservative freshness window. No unclosed candles.
                     age=now-close_ts
@@ -1214,7 +1276,13 @@ async def tick(symbol):
                     await asyncio.to_thread(persist,symbol)
                     # Include only the newly due setups in the actionable vote set.
                     payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
-                    votes=await ai_votes(client,fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
+                    vote_fs=dict(fs)
+                    if "trendline" in due and trend_feed.get("bars"):
+                        # Separate context for the selected trendline timeframe;
+                        # do not change another strategy's underlying features.
+                        payload_set["trendline"]["trendline_market_features"]=features(trend_feed["bars"])
+                        if configured["trendline"] not in vote_fs:vote_fs[configured["trendline"]]=payload_set["trendline"]["trendline_market_features"]
+                    votes=await ai_votes(client,vote_fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
                     remember_ai_snapshot(STATE,votes,utcnow().isoformat(),{k:configured[k] for k in due})
                     approved=[]
@@ -1751,7 +1819,7 @@ def chart_line_candidates(rows,symbol):
         # Multiple pivot strengths are searched independently; broad lines
         # must span a meaningful fraction of the available timeframe history.
         windows=(12,8,5,3) if global_scope else (7,5,3,2)
-        min_span=max(16,int(n*.12)) if global_scope else 4
+        min_span=max(16,min(160,int(n*.12))) if global_scope else 4
         max_span=n-1 if global_scope else max(12,min(55,int(n*.28)))
         local_start=0 if global_scope else max(0,n-100)
         candidates={}
@@ -1761,8 +1829,15 @@ def chart_line_candidates(rows,symbol):
                 v=rows[i][field]
                 if all((rows[j][field]>=v if up else rows[j][field]<=v) and not (j<i and rows[j][field]==v) for j in range(i-w,i+w+1) if j!=i):
                     pivots.append(i)
-            for ai,i in enumerate(pivots):
-                for j in pivots[ai+1:]:
+            # For a long history, sample anchor candidates across the WHOLE
+            # period, retaining extreme highs/lows per chronological segment.
+            # Validate against every intervening candle, and count all pivots.
+            anchors=pivots
+            if global_scope and len(pivots)>56:
+                chunk=math.ceil(len(pivots)/28)
+                anchors=sorted({min(pivots[k:k+chunk],key=lambda q:rows[q][field]) if up else max(pivots[k:k+chunk],key=lambda q:rows[q][field]) for k in range(0,len(pivots),chunk)}|set(pivots[-16:])|{pivots[0],pivots[-1]})
+            for ai,i in enumerate(anchors):
+                for j in anchors[ai+1:]:
                     span=j-i
                     if span<min_span or span>max_span:continue
                     v=rows[i][field];delta=rows[j][field]-v
@@ -1909,11 +1984,14 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     if symbol not in STATES or timeframe!=configured_timeframes(STATES[symbol])["trendline"]:
         raise HTTPException(400,"Instrument or timeframe mismatch")
     key=(symbol,timeframe)
-    feed=STATES[symbol].get("strategy_chart_feed",{}).get(timeframe,{})
+    state=STATES[symbol]
+    feed=state.get("trendline_chart_feed",{})
+    if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
     rows=feed.get("bars",[]);close=feed.get("close")
     if not rows or not close:return {"status":"NO_DATA","lines":[]}
+    history_key=feed.get("history_key") or f"{close}:{rows[0][0]}:{len(rows)}"
     cached=CHART_AI_CACHE.get(key)
-    if cached and cached["candle_close"]==close:return cached
+    if cached and cached.get("history_key")==history_key:return cached
     if key in CHART_AI_PENDING or time.monotonic()<CHART_AI_RETRY.get(key,0) or LOCK.locked():
         return {"status":"AI_WAIT","candle_close":close,"lines":[]}
     CHART_AI_PENDING.add(key)
@@ -1923,12 +2001,16 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
         if not candidates:
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
         else:
-            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer ACTIVE lines with meaningful clean anchors and accurate touches; do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,len(rows)//80)],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
+            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer ACTIVE lines with meaningful clean anchors and accurate touches; do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,math.ceil(len(rows)/80))],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
             raw=await legacy_shared_ai(LegacyAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
-        current=STATES[symbol].get("strategy_chart_feed",{}).get(timeframe,{})
-        if current.get("close")!=close:return {"status":"AI_WAIT","candle_close":close,"lines":[]}
+        current=STATES[symbol].get("trendline_chart_feed",{})
+        if current.get("frame")!=timeframe:current=STATES[symbol].get("strategy_chart_feed",{}).get(timeframe,{})
+        current_rows=current.get("bars",[])
+        current_key=current.get("history_key") or (f"{current.get('close')}:{current_rows[0][0]}:{len(current_rows)}" if current_rows else None)
+        if current_key!=history_key:return {"status":"AI_WAIT","candle_close":close,"lines":[]}
+        result["history_key"]=history_key
         CHART_AI_CACHE[key]=result
         return result
     except (HTTPException,ValueError,TypeError,KeyError):
@@ -1944,6 +2026,8 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     s=STATES[symbol]
     frame=configured_timeframes(s)[strategy]
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
+    extended=s.get("trendline_chart_feed",{})
+    if strategy=="trendline" and extended.get("frame")==frame and extended.get("bars"):feed=extended
     setup=s.get("strategies",{}).get(strategy,{})
     if setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
@@ -1953,6 +2037,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
+        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000 if strategy=="trendline" else 400,"history_source":feed.get("source"),
         "ema":feed.get("ema",{}) if strategy=="technical" else {},
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
