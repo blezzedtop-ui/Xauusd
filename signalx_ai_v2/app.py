@@ -5,6 +5,7 @@ from pathlib import Path
 from technical_views import build_views
 from research_backtest import run_research
 import pro_pilot
+import legacy_host
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
@@ -1281,12 +1282,14 @@ async def lifespan(app):
         for state in STATES.values():
             state["note"]="Database unavailable"
     task=asyncio.create_task(worker())
+    legacy_task=asyncio.create_task(legacy_host.supervise(db_url())) if STORE_OK else None
     try:
         yield
     finally:
         task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        if legacy_task:legacy_task.cancel()
+        await asyncio.gather(task,*RESEARCH_TASKS.values(),*([legacy_task] if legacy_task else []),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -1299,6 +1302,10 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
+    if path=="/api/internal/legacy-ai":
+        if request.method!="POST" or not request.client or request.client.host not in ("127.0.0.1","::1") or not secrets.compare_digest(request.headers.get("X-Legacy-Bridge",""),legacy_host.BRIDGE_TOKEN):
+            return JSONResponse({"detail":"Not found"},status_code=404,headers={"Cache-Control":"no-store"})
+        return await call_next(request)
     if request.method not in ("GET","HEAD","OPTIONS"):
         origin=request.headers.get("origin","")
         host=request.headers.get("host","")
@@ -1341,6 +1348,50 @@ async def logout(request:Request):
 @app.get("/")
 def home():
     return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
+
+@app.get("/pro")
+async def legacy_redirect():
+    return RedirectResponse("/pro/",status_code=307)
+
+@app.api_route("/pro/{legacy_path:path}",methods=["GET","HEAD","POST"])
+async def legacy_proxy(legacy_path:str,request:Request):
+    return await legacy_host.proxy(request,legacy_path,market_closed=not gold_session_open(time.time()))
+
+@app.get("/api/legacy-status")
+async def legacy_status():
+    return {"status":legacy_host.STATUS,"paper_only":True,"path":"/pro/"}
+
+LEGACY_AI_LAST=0.0
+class LegacyAIInput(BaseModel):
+    prompt:str=Field(min_length=1,max_length=32000)
+
+@app.post("/api/internal/legacy-ai")
+async def legacy_shared_ai(body:LegacyAIInput):
+    global LEGACY_AI_LAST
+    # Parent lock serializes token reservation with the main AI engine.
+    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"] or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25:
+        raise HTTPException(429,"Shared AI busy or disabled")
+    async with LOCK:
+        LEGACY_AI_LAST=time.monotonic()
+        async with httpx.AsyncClient(timeout=18) as client:
+            await refresh_catalog(client)
+            pool=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
+            pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),m))
+            q=await refresh_free_quota(client,force=True)
+            if not pool or not q.get("available") or q["remaining"]<len(body.prompt.encode("utf-8"))+8192:
+                raise HTTPException(429,"Verified shared free quota unavailable")
+            model=pool[0]
+            try:
+                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt. Do not invent market data. No orders or account actions. Return the requested format."},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
+                if resp.status_code!=200:
+                    COOLDOWN[model]=time.time()+300
+                    raise HTTPException(503,"Shared provider unavailable")
+                answer=resp.json()["choices"][0]["message"]["content"]
+                if not isinstance(answer,str) or not answer.strip():raise ValueError("empty answer")
+                return {"text":answer,"model":model}
+            except HTTPException:raise
+            except Exception:raise HTTPException(503,"Shared provider response unavailable")
+            finally:await refresh_free_quota(client,force=True)
 
 @app.get("/api/health")
 def health():
