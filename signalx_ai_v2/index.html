@@ -154,7 +154,7 @@ let models=[];let catalog={models:[],stats:{}};let catalogPage=0;
 let data=null,symbol='XAU/USD',page='dashboard';
 const navLabels={"dashboard":"Dashboard","chart":"Chart","analysis":"AI Analysis","models":"AI Modellar","autotrade":"AutoTrade","ict":"ICT Trade","technical":"Technical Trade","technical-views":"Technical Views","backtest":"Backtest Lab","pro-pilot":"SignalX PRO · Demo","classic":"Classik Trade","trendline":"Trendline Trade","fibonacci":"Fibonachi Trade","snr":"SNR Trade","mt5":"MT5","gold":"XAUUSD","btc":"BTCUSD","history":"History"};
 const strategyNames={ict:'ICT Trade',technical:'Technical Trade',classic:'Classik Trade',trendline:'Trendline Trade',fibonacci:'Fibonachi Trade',snr:'SNR Trade'};
-const ruleText={ict:'Liquidity sweep · MSS · displacement · FVG/OB retest',technical:'EMA 20/50/200 · Wilder RSI14 · ADX14 ≥ 25 · pullback',classic:'Range breakout · retest · price action',trendline:'3 confirmed touches · breakout · retest',fibonacci:'OTE 61.8–78.6% · OB/FVG · rejection',snr:'Higher-timeframe S/R clusters · rejection · trend filter'};
+const ruleText={ict:'PRO ICT · M30 → M5 · liquidity · MSS · OB/FVG · 85 ball',technical:'PRO · Pivot retest/breakout · RSI · EMA20/50 · MACD',classic:'PRO · Adaptive trend · Pivot · SNR · momentum · candlestick',trendline:'PRO · confirmed swings · structure · breakout/retest',fibonacci:'PRO · dominant impulse · 50–61.8% zone · candle confirmation',snr:'PRO · clustered swings · retests · proximity · strength ≥82'};
 const defaultStrategyTF={ict:'M5',technical:'M15',classic:'M15',trendline:'M5',fibonacci:'M15',snr:'H1'};
 const chartTFMap={M1:'1',M5:'5',M15:'15',M30:'30',M45:'45',H1:'60',H2:'120',H4:'240',H8:'480',D1:'D',W1:'W',MN1:'M'};
 function strategyTF(s,key){return s?.strategy_timeframes?.[key]||s?.strategy_defaults?.[key]||defaultStrategyTF[key]||'M15';}
@@ -197,10 +197,10 @@ function paintBacktest(data){const box=$('bt-results'),r=data.result;box.replace
  if(r.status!=='complete'){$('bt-status').textContent='Sinov yakunlanmagan: '+(r.reason||r.status);return;}
  const matches=JSON.stringify(r.config,Object.keys(r.config||{}).sort())===JSON.stringify(data.current_config,Object.keys(data.current_config||{}).sort());
  $('bt-status').textContent=(data.running?'Yangilanmoqda · oldingi natija. ':'')+(matches?'':'Oldingi timeframe sozlamalari natijasi · ')+btDate(r.from)+' — '+btDate(r.to)+' · '+r.base_bars+' M5 sham. Qisqa tarixiy namuna, tasdiqlangan strategiya emas.';
- const names={strict:'Strict · amaldagi',continuation:'Continuation',reversal:'Reversal'};
+ const names={pro:'PRO · amaldagi',strict:'Oldingi strict',continuation:'Oldingi continuation',reversal:'Oldingi reversal'};
  for(const v of r.rows||[]){const card=document.createElement('div');card.className='bt-card';const title=document.createElement('h3');title.textContent=(strategyNames[v.strategy]||v.strategy)+' · '+v.timeframe;card.append(title);
  if(v.status!=='tested'){const p=document.createElement('p');p.className='muted';p.textContent='Tarix yetarli emas: '+v.reason;card.append(p);box.append(card);continue;}
- const meta=document.createElement('p');meta.className='muted';meta.textContent=v.evaluations+' tekshirilgan sham · Test: '+btDate(v.split)+' dan. '+(v.qualified?.length?'Mezonga mos tadqiqot varianti: '+v.qualified.join(', ')+' (avtomatik yoqilmagan)':'Tasdiqlangan yangi variant yo‘q.');card.append(meta);
+ const meta=document.createElement('p');meta.className='muted';meta.textContent=v.evaluations+' tekshirilgan sham · Test: '+btDate(v.split)+' dan. PRO texnik nomzodlari · tarixiy AI ovozlari yo‘q; virtual ATR ijrosi.';card.append(meta);
  const scroll=document.createElement('div');scroll.className='bt-scroll';const table=document.createElement('table');const head=document.createElement('tr');for(const a of ['Variant','Train bitim / R','Test signal','Test bitim','Win %','Net R','PF','Max DD R','Ochiq']){const th=document.createElement('th');th.textContent=a;head.append(th);}const thead=document.createElement('thead');thead.append(head);table.append(thead);const body=document.createElement('tbody');
  for(const [k,m] of Object.entries(v.modes||{})){const tr=document.createElement('tr');const t=m.test,a=m.train;const vals=[names[k]||k,a.trades+' / '+a.net_r,t.signals,t.trades,t.win_rate??'—',t.net_r,t.profit_factor??'—',t.max_dd_r,t.open];for(const value of vals){const td=document.createElement('td');td.textContent=String(value);tr.append(td);}body.append(tr);}table.append(body);scroll.append(table);card.append(scroll);box.append(card);}
 }
@@ -263,10 +263,10 @@ function paintTimeframe(s){
  const scope=symbol+':'+page;
  if(scope!==tfScope){tfScope=scope;tfDraft=null;$('tf-status').textContent='';}
  const actual=strategyTF(s,page);
- const options=s?.timeframes||timeframeOptions;
+ const options=page==='ict'?['M5']:(s?.timeframes||timeframeOptions);
  $('tf-buttons').replaceChildren();
  for(const tf of options){const b=document.createElement('button');b.type='button';b.textContent=tf;b.setAttribute('aria-pressed',String((tfDraft||actual)===tf));b.style.background=(tfDraft||actual)===tf?'#d9b46a':'#111a27';b.style.color=(tfDraft||actual)===tf?'#111827':'#cbd5e1';b.style.border='1px solid #33435a';b.disabled=tfBusy;b.onclick=()=>{tfDraft=tf===actual?null:tf;$('tf-status').textContent='';paintTimeframe(data);};$('tf-buttons').append(b);}
- $('tf-current').textContent='Amaldagi: '+actual+(s?.strategies?.[page]?.trend_frames?.length?' · Trend filtri: '+[...new Set(s.strategies[page].trend_frames)].join(' / '):'')+' · M1 tanlanganda 1 daqiqalik tekshiruv; boshqa intervallarda 5 daqiqagacha.';
+ $('tf-current').textContent='Amaldagi: '+actual+(s?.strategies?.[page]?.trend_frames?.length?' · PRO konteksti: '+[...new Set(s.strategies[page].trend_frames)].join(' / '):'')+' · M1 tanlanganda 1 daqiqalik tekshiruv; boshqa intervallarda 5 daqiqagacha.';
  $('tf-save-box').hidden=!tfDraft;
  $('tf-selection').textContent='Tanlangan: '+(tfDraft||actual)+' · AI va virtual AutoTrade uchun saqlash';
 }
@@ -293,7 +293,7 @@ function renderStrategies(s){
  $('strategy-all-votes').textContent='BUY '+(all.BUY??'—')+' · SELL '+(all.SELL??'—')+' · WAIT '+(all.WAIT??'—')+' | Joriy tasdiq talabi: '+(v.ai_required??s?.ai_required??'—')+' (80%)';
  const levels=v.levels||{};const plan=$('strategy-plan');plan.replaceChildren();const active=['BUY','SELL'].includes(v.candidate);
  for(const k of ['entry','sl','tp1','tp2']){const cell=document.createElement('div');cell.className='tile';const title=document.createElement('div');title.className='muted';title.textContent=levelLabel(k);const val=document.createElement('strong');val.className=k==='sl'?'SELL':k.startsWith('tp')?'BUY':'';val.textContent=active&&Number.isFinite(levels[k])?levels[k].toFixed(2):'—';cell.append(title,val);plan.append(cell);}
- $('strategy-plan-note').textContent=active?'Texnik reja (yopilgan sham narxi). TP1 1.5R · TP2 2R. AI tasdig‘i va virtual ijro alohida; amaldagi ijro ATR risk qoidasi bilan.':'BUY/SELL texnik shartlari tasdiqlanmaguncha entry rejasi ko‘rsatilmaydi.';
+ $('strategy-plan-note').textContent=active?'PRO texnik reja. ENTRY/SL/TP PRO darajalaridan; AI tasdig‘i va virtual ATR ijrosi alohida.':'BUY/SELL texnik shartlari tasdiqlanmaguncha entry rejasi ko‘rsatilmaydi.';
  $('strategy-levels').replaceChildren();if(!Object.keys(levels).length){const el=document.createElement('p');el.className='muted';el.textContent='Texnik darajalar hisoblanishi kutilmoqda.';$('strategy-levels').append(el);}
  for(const [k,val] of Object.entries(levels)){if(['entry','sl','tp1','tp2','rr_tp1','rr_tp2'].includes(k))continue;const el=document.createElement('div');el.className='tile';const l=document.createElement('div');l.className='muted';l.textContent=levelLabel(k);const n=document.createElement('div');n.className='metric';n.textContent=k.endsWith('_time')?analysisTime(val):typeof val==='number'?(k.endsWith('touches')?String(val):val.toFixed(2)):'—';el.append(l,n);$('strategy-levels').append(el);}
  $('strategy-drawing-note').textContent='Darajalar shu bo‘limdagi Lightweight Charts grafikida avtomatik chiziladi. AI tasdiqlangan signal rejasi va haqiqiy virtual ijro alohida. Tarixiy rejani grafikdagi Signal tarixi menyusidan tanlang.';
