@@ -154,3 +154,23 @@ assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
 assert all("key" not in row for row in pro_pilot.providers())
 json.dumps(pro,allow_nan=False)
 print("PRO pilot legacy report and provider safety checks passed.")
+
+# Regression: a provider's qualitative confidence must not expose raw JSON.
+qa_tree=ast.parse(Path(__file__).with_name("legacy").joinpath("legacy_boot.py").read_text(encoding="utf-8"))
+qa_node=next(n for n in qa_tree.body if isinstance(n,ast.FunctionDef) and n.name=="extract_qa_answer")
+qa_ns={"math":math}
+exec(compile(ast.Module(body=[qa_node],type_ignores=[]),"<qa-parser>","exec"),qa_ns)
+parse_qa=qa_ns["extract_qa_answer"]
+assert parse_qa('{"answer":"Salom!","confidence":"Past","bias":"NEUTRAL"}')["answer"]=="Salom!"
+assert parse_qa('{"answer":"Tahlil","confidence":"O‘rtacha"}')["confidence"]==0
+assert parse_qa('{"answer":"Tahlil","confidence":"75%"}')["confidence"]==75
+assert parse_qa('{"answer":"Tahlil","confidence":"NaN"}')["confidence"]==0
+assert parse_qa('{"answer":"Tahlil","confidence":140}')["confidence"]==100
+assert parse_qa('Salom!')["answer"]=="Salom!"
+try:
+    parse_qa('{"answer":')
+except ValueError:
+    pass
+else:
+    raise AssertionError("Malformed JSON must not render")
+print("PRO Q&A response parser regression checks passed.")
