@@ -179,7 +179,7 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
@@ -300,7 +300,7 @@ function draw(p,L){
    }
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
- if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
+ if(p.strategy==='technical')$('lw-legend').textContent+=' Technical V3 M5 EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;
  applyLive(p);
