@@ -506,7 +506,7 @@ changed[0][4]=100.5
 combined=merge_history(long_rows[:1500],changed)
 assert next(b for b in combined if b[0]==changed[0][0])==changed[0]
 # Verify broad and local searches are still geometrically valid on 2000
-# bars and that local anchors stay inside the most recent 100 candles.
+# bars and that local anchors stay inside the most recent 400 candles.
 long_wave=[]
 for i in range(2000):
     center=1000+(i*.08 if i<1000 else 80-(i-1000)*.13 if i<1800 else -24+(i-1800)*.15)
@@ -517,10 +517,10 @@ assert any(c["scope"]=="GLOBAL" for c in long_candidates)
 assert any(c["scope"]=="LOCAL" for c in long_candidates)
 assert_chart_geometry(long_wave,long_candidates)
 for c in long_candidates:
-    if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-100][0]
+    if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-400][0]
 assert 'native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)' in app_text
 assert '"history_limit":2000 if strategy=="trendline" else 400' in app_text
-print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-100 local scope passed.")
+print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-400 local scope passed.")
 
 # Live display is isolated from signal and execution data.
 live_ns={"math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
@@ -585,3 +585,15 @@ ranked=display_ns["chart_display_candidates"](long_wave,"XAU/USD")
 assert ranked
 assert_chart_geometry(long_wave,ranked)
 print("Current market chart ranking: recent global swings prioritized, historical fallback labeled, geometry preserved.")
+
+# Prove the local window can discover older valid swings, not merely stay in bounds.
+local_window_rows=[]
+for i in range(500):
+    c=1000+i*.1+5*math.sin(i*math.pi/7) if i<350 else 1040+(i-350)*.1
+    local_window_rows.append([1700000000+i*300,c,c+.8,c-.8,c])
+local_window_candidates=[c for c in chart_ns["chart_line_candidates"](local_window_rows,"BTC/USD") if c["scope"]=="LOCAL"]
+assert local_window_candidates
+assert all(c["start"]>=local_window_rows[-400][0] for c in local_window_candidates)
+assert any(c["start"]<local_window_rows[-100][0] for c in local_window_candidates)
+assert_chart_geometry(local_window_rows,local_window_candidates)
+print("Local 400-candle search: older valid swings discovered; strict geometry preserved.")
