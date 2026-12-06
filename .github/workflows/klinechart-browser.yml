@@ -1,0 +1,33 @@
+name: KLineChart browser smoke
+on:
+  push:
+    branches: [feature/klinechart-ai]
+  pull_request:
+    branches: [signalx-ai-v2]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: signalx_ai_v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python vendor_fetch.py
+      - run: node --check strategy_charts.js && node --check klinechart_browser_smoke.cjs
+      - run: npm install --no-save --no-package-lock playwright@1.51.1
+      - run: npx playwright install --with-deps chromium
+      - run: node klinechart_browser_smoke.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: klinechart-test-screenshots
+          path: signalx_ai_v2/klinechart-*.png
