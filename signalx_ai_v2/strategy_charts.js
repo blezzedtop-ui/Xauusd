@@ -36,7 +36,7 @@ function applyLive(p){
  if(!p||p.strategy!=='trendline'||!candle)return;
  const bars=barsOf(p),last=bars.at(-1),v=liveSnapshot;
  const current=picked==='current'&&!p.market_closed;
- const fresh=v?.status==='LIVE'&&finite(v.receivedAt)&&Date.now()-v.receivedAt<10000;
+ const fresh=['LIVE','STREAMING_MINUTE'].includes(v?.status)&&finite(v.receivedAt)&&Date.now()-v.receivedAt<10000;
  const a=current&&fresh?v.forming:null;
  const valid=Array.isArray(a)&&a.length===5&&a.every(finite)&&last&&a[0]>last.time&&a[3]<=Math.min(a[1],a[4])&&a[2]>=Math.max(a[1],a[4]);
  if(liveBarTime!==null&&(!valid||liveBarTime!==a[0])){candle.setData(bars);liveBarTime=null;}
@@ -46,7 +46,7 @@ function applyLive(p){
  if(!current){liveLabel('TARIXIY REJA',chartColors.muted);return;}
  if(fresh){const left=finite(v.ends_at)?Math.max(0,v.ends_at-v.server_time-Math.floor((Date.now()-v.receivedAt)/1000)):null;
    const countdown=left===null?'':' · '+String(Math.floor(left/3600)).padStart(2,'0')+':'+String(Math.floor(left/60)%60).padStart(2,'0')+':'+String(left%60).padStart(2,'0');
-   liveLabel('LIVE · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown,chartColors.green);return;}
+   liveLabel((v.status==='STREAMING_MINUTE'?'STREAM · 1 min vaqt belgisi':'LIVE')+' · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown,v.status==='STREAMING_MINUTE'?chartColors.gold:chartColors.green);return;}
  const label=v?.status==='UNAVAILABLE'?'WS RUXSAT YO‘Q':v?.status==='DELAYED'?'DELAYED':v?.status==='RECONNECTING'?'QAYTA ULANISH':v?.status==='MARKET_CLOSED'?'MARKET CLOSED':'TICK KUTILMOQDA';
  liveLabel(label+' · yopilgan sham narxi',chartColors.gold);
 }
