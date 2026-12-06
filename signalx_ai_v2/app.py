@@ -1357,6 +1357,7 @@ async def run_all_free_probes_once():
                 except asyncio.TimeoutError:await report(pid,model,"OFFLINE",reason="TIMEOUT")
                 except Exception as exc:await report(pid,model,"ERROR",reason=type(exc).__name__)
     async def experiential_models():
+        global EXPLABS_RETRY_UNTIL
         if not EXPLABS:return
         async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
             await refresh_catalog(client,force=True)
@@ -1406,9 +1407,11 @@ async def run_all_free_probes_once():
                     COOLDOWN[model]=time.time()+120
                     await report("experiential",model,"ERROR",reason=type(exc).__name__)
     rows=pro_pilot.providers()
-    groups=pro_pilot.probe_groups(rows)
+    groups=[] if os.getenv("ALL_FREE_PROBE_SCOPE","").strip()=="experiential" else pro_pilot.probe_groups(rows)
     print("BATCH_MODEL_START "+json.dumps({"external_count":sum(map(len,groups)),"nonce":nonce}),flush=True)
-    await asyncio.gather(experiential_models(),*(external_lane(group) for group in groups),return_exceptions=True)
+    results=await asyncio.gather(experiential_models(),*(external_lane(group) for group in groups),return_exceptions=True)
+    for result in results:
+        if isinstance(result,BaseException):print("BATCH_MODEL_ERROR "+type(result).__name__,flush=True)
     print("BATCH_MODEL_END "+nonce,flush=True)
 
 async def worker():
