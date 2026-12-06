@@ -125,18 +125,11 @@ async function loadSignalEngine(){
 }
 async function loadMain(force=false){
   try{
-    const d=await api(`/api/v1/book-openai-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}${force?'&fresh=1':''}`);
-    renderBookOpenAI(d);
-    if(token && d.signal && ['BUY','SELL'].includes(String(d.signal).toUpperCase())){
-      const ai=d.openai||{};
-      await recordModuleSignal('Book + OpenAI',d,{signal:d.signal,confidence:ai.confidence,entry:d.entry,stop_loss:d.stop_loss,take_profit:d.take_profit||[],candle_time:d.candle?.time||d.candle_time},interval,d.candle?.time||d.candle_time);
-    }
-    // The price beside the chart is updated only by the canonical TradingView/OANDA quote heartbeat.
-    // Do not paint the Book candle-feed price here: it can be a different provider/feed.
-    countdownData=d.candle||countdownData; updateCountdown();
-    if(d.signal) markSignal(d.signal, d.candles?.[d.candles.length-1]?.time || Math.floor(Date.now()/1000));
+    // Overview is a read-only technical report, never a separate Book signal.
+    const d=await api(`/api/v1/analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);
+    renderAnalysis(d);
     return d;
-  }catch(e){$('signalReason').textContent='Book/OpenAI analysis error: '+(e.message||'unknown');return null;}
+  }catch(e){$('signalReason').textContent='Technical analysis error: '+(e.message||'unknown');return null;}
 }
 async function loadChartHistory(){
  const c=await api(`/api/v1/candles/${encodeURIComponent(symbol)}?interval=${interval}&limit=500`);
@@ -201,19 +194,9 @@ async function loadPivots(tf=pivotInterval){
   }
 }
 async function loadAISmart(tf=aiInterval){
-  aiInterval=tf; $('aiSummary').textContent='OpenAI second opinion yuklanmoqda...';
-  try{ const d=await api(`/api/v1/book-openai-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(tf)}`); renderBookOpenAI(d); }
-  catch(e){ $('aiMode').textContent='ERROR'; $('aiSummary').textContent=e.message||'OpenAI analysis ishlamadi'; }
-}
-function renderBookOpenAI(d){
- const sig=d.signal||'WAIT', cls=sig==='BUY'?'buy':sig==='SELL'?'sell':'wait';
- $('signalMain').textContent=sig; $('signalMain').className='signal-main '+cls;
- const book=d.book||{}, ai=d.openai||{};
- const confirmed=(book.patterns||[]).filter(x=>x.signal==='BUY'||x.signal==='SELL').map(x=>x.name).join(', ');
- $('signalReason').textContent=`Book: ${book.signal||'WAIT'}${confirmed?' · '+confirmed:''} | OpenAI: ${ai.signal||'WAIT'} · ${ai.reason||'—'}`;
- $('entry').textContent=fmt(d.entry);$('sl').textContent=fmt(d.stop_loss);$('tp1').textContent=fmt((d.take_profit||[])[0]);$('tp2').textContent=fmt((d.take_profit||[])[1]);
- $('bias').textContent=`Book ${book.signal||'WAIT'} · AI ${ai.signal||'WAIT'}`;
- setText('aiMode',ai.mode||'—');setText('aiSummary',ai.reason||'—');setText('confidence',ai.confidence!=null?ai.confidence+'%':'—');setText('aiBias',ai.signal||'WAIT');setText('aiAdvice',sig==='WAIT'?'Book va OpenAI bir xil yo‘nalishda tasdiqlamadi.':'Book pattern + OpenAI second opinion bir xil yo‘nalishni tasdiqladi.');
+  aiInterval=tf;
+  try{const d=await api(`/api/v1/analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(tf)}`);renderAnalysis(d);}
+  catch(e){setText('aiMode','ERROR');setText('aiSummary',e.message||'Analysis unavailable');}
 }
 function renderAnalysis(d){const s=d?.setup||{},ta=d?.technical||{},lv=d?.levels||{};setText('signalMain',d?.direction||'WAIT');const sm=$("signalMain");if(sm){const dir=String(d?.direction||'WAIT').toLowerCase();sm.className='signal-main '+(dir==='buy'?'buy':dir==='sell'?'sell':'wait')}setText('signalReason',d?.headline||s.reason||'—');setText('entry',fmt(s.entry));setText('sl',fmt(s.stop_loss));setText('tp1',fmt((s.take_profit||[])[0]));setText('tp2',fmt((s.take_profit||[])[1]));setText('bias',lv.bias||s.pivot_filter||'—');setText('pivotFilter',lv.bias||'—');const levelsEl=$("levels");if(levelsEl){levelsEl.innerHTML=[['R3',lv.r3,'res'],['R2',lv.r2,'res'],['R1',lv.r1,'res'],['Pivot',lv.pivot,'piv'],['S1',lv.s1,'sup'],['S2',lv.s2,'sup'],['S3',lv.s3,'sup']].map(x=>`<div class="row"><span>${x[0]}</span><b class="${x[2]}">${fmt(x[1])}</b></div>`).join('')}setText('rsi',fmt(ta.rsi));setText('atr',fmt(ta.atr));setText('rsiState',ta.rsi_state||'—');setText('taTrend',ta.trend||'—');setText('taState',d?.interval?.toUpperCase()||interval);setText('taSummary',(ta.summary||'—')+(ta.ai_validation?` | AI: ${ta.ai_consensus||'—'} · ${ta.ai_validation.confidence??0}%`:''));const ai=d?.ai||{};setText('aiMode',ai.mode||'—');setText('aiSummary',ai.summary||'—');setText('confidence',ai.confidence!=null?ai.confidence+'%':'—');setText('aiBias',ai.bias||'—');setText('aiAdvice',ai.advice||'—');}
 function updateCountdown(){const ts=countdownData?.close_timestamp; if(!ts)return;$('countdown').textContent=fmtDuration(Math.max(0,ts*1000-Date.now())); const close=new Date(ts*1000); $('closeTime').textContent='Close time: '+close.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});}function fmtDuration(ms){let s=Math.floor(ms/1000),h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);s%=60;return h?`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`}
