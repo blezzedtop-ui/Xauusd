@@ -9,6 +9,15 @@ s=s.replace("printf('%06d', id)","CAST(id AS VARCHAR)")
 # Do not expose hardcoded default passwords or legacy auto-trade worker.
 assert os.getenv("ADMIN_PASSWORD") and os.getenv("AUTOTRADE_INTERNAL_TOKEN")
 assert os.getenv("MT5_AUTO_TRADING")=="false" and os.getenv("AUTO_ENTRY_ENABLED")=="false"
+# The original Trend Line route was the only module still reading MT5 directly.
+s=s.replace("candles_data = get_mt5_candles(interval, 320, key)","candles_data, shared_mode, shared_warning = await get_candles(key, interval, 320)")
+s=s.replace("closed = candles_data[:-1] if len(candles_data) > 1 else candles_data\n        tl = _trendline_analysis(closed)","closed = candles_data\n        tl = _trendline_analysis(closed)")
+s=s.replace('"mode": "mt5", "warning": None, "provider": "Exness MT5", "source": f"MT5 {key} terminal candles"','"mode": shared_mode, "warning": shared_warning, "provider": "Twelve Data", "source": f"Twelve Data {key} closed candles"')
+s=s.replace('"mode": "mt5_unavailable", "warning": str(exc), "provider": "Exness MT5"','"mode": "unavailable", "warning": str(exc), "provider": "Twelve Data"')
+s=s.replace("Based ONLY on the supplied XAU/USD technical context","Based ONLY on the supplied instrument-specific technical context")
+s=s.replace("quantitative XAU/USD trading system","quantitative trading system for the supplied instrument")
+s=s.replace("second-opinion validator for XAU/USD","second-opinion validator for the supplied instrument")
+s=s.replace("for XAU/USD and EUR/USD","for XAU/USD and BTC/USD")
 source.write_text(s,encoding="utf-8")
 import main as core
 import httpx
@@ -17,6 +26,8 @@ from fastapi import Request
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo
 import asyncio, time, math
+from contextvars import ContextVar
+REQUEST_SYMBOL=ContextVar("pro_request_symbol",default="XAU/USD")
 core.app.router.on_startup.clear()
 # All original analysis functions share the parent worker's validated OHLC feed.
 # Keep original formulas; do not use a separate TradingView websocket or vendor key.
@@ -78,12 +89,14 @@ core.AI_PROVIDER_ENABLED["openai"]=False
 core.AI_PROVIDER_ENABLED["experiential"]=True
 core.AI_FALLBACK_ORDER=[p for p in core.AI_FALLBACK_ORDER if p!="openai"]
 async def bridge(prompt):
-    if market_closed():raise RuntimeError("XAU/USD market closed; historical analysis only")
+    symbol=REQUEST_SYMBOL.get()
+    feed=await shared_feed(symbol,"5min")
+    if feed["market_closed"] or feed["stale"]:raise RuntimeError("Market closed or stale; historical analysis only")
     if core.AI_PROVIDER_ENABLED.get("experiential",True):
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 r=await client.post(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-ai",
-                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt})
+                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol})
                 if r.status_code==200:
                     d=r.json();answer=d.get("text")
                     if isinstance(answer,str) and answer.strip():
@@ -98,7 +111,11 @@ core.ai_json_completion=bridge
 async def bridge_provider_status(request:Request,call_next):
     # Only loopback proxy is permitted to invoke legacy. Keep all existing
     # FastAPI auth checks; this middleware only augments provider status.
-    response=await call_next(request)
+    symbol=request.headers.get("X-SignalX-Symbol","XAU/USD")
+    if symbol not in ("XAU/USD","BTC/USD"):return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
+    token=REQUEST_SYMBOL.set(symbol)
+    try:response=await call_next(request)
+    finally:REQUEST_SYMBOL.reset(token)
     if request.url.path=="/api/v1/ai/providers" and response.status_code==200:
         import json
         body=b"".join([chunk async for chunk in response.body_iterator])
