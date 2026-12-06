@@ -115,7 +115,7 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-90),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='active-trendline-v2'?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4'?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
@@ -136,13 +136,21 @@ function draw(p,L){
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
  let activeTrendDrawn=false,activeTrendUp=null,structure=[];
- if(p.strategy==='trendline'&&historical&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
+ if(p.strategy==='trendline'&&historical&&historical.engine!=='strict-ai-trendline-v4'){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
      activeTrendDrawn=true;activeTrendUp=levels.anchor2_price>levels.anchor1_price;
      items.push({kind:'slope',start:a,end:b,price:levels.anchor1_price,price2:levels.anchor2_price,color,width:2});
      if(current!==null&&finite(levels.trendline_now))items.push({kind:'slope',start:b,end:current,price:levels.anchor2_price,price2:levels.trendline_now,color,width:2,label:'TRENDLINE'});
+   }
+ }
+ // The exact geometrically validated line behind the worker's AI signal.
+ if(p.strategy==='trendline'&&active.engine==='strict-ai-trendline-v4'&&levels.body_crosses===0&&
+    (historical||(!p.market_closed&&!p.halted&&st.candle_close===p.candle_close&&['BUY','SELL'].includes(st.signal)))){
+   const a=anchor(levels.anchor1_time),end=anchor(levels.line_end_time);
+   if(a!==null&&end!==null&&finite(levels.anchor1_price)&&finite(levels.line_end_price)){
+     items.push({kind:'slope',start:a,end,price:levels.anchor1_price,price2:levels.line_end_price,color:'#e7c270',width:3,dash:levels.line_status==='BROKEN',label:'AI '+(historical?historical.side:st.signal)+' · '+(levels.trade_event||'TRENDLINE')});
    }
  }
  // Structural overlays are not signals and remain available in WAIT.
@@ -200,7 +208,7 @@ function draw(p,L){
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
  if(p.strategy==='trendline'&&!historical){
    const result=aiTrend?.candle_close===p.candle_close?aiTrend:null;
-   const tradeText=confirmed?'AI tasdiqlangan savdo rejasi':'Savdo signali WAIT';
+   const tradeText=confirmed?'AI '+st.signal+' · '+(levels.trade_event||'TRENDLINE')+' · AutoTrade virtual':(['BUY','SELL'].includes(st.candidate)?'Texnik '+st.candidate+' · AI tasdig‘i kutilmoqda':'Savdo signali WAIT');
    const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
    $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
    const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');
