@@ -544,3 +544,20 @@ assert snapshot("XAU/USD","M30",feed,start+70)["status"]=="MARKET_CLOSED"
 assert json.dumps(feed)==original
 assert "async def strategy_chart_live" in app_text
 print("Live chart display: real tick OHLC, countdown, stale rejection, closed market and immutable closed candles passed.")
+
+# Real-time health telemetry distinguishes continuing updates from repeated/stale ticks.
+health_ns={"LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_QUOTES":{},"LIVE_STATUS":{"BTC/USD":"STREAMING","XAU/USD":"CONNECTING"},"gold_session_open":lambda t:False}
+health_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("observe_live_tick","live_health_window")]
+exec(compile(ast.Module(body=health_nodes,type_ignores=[]),"health","exec"),health_ns)
+observe=health_ns["observe_live_tick"];health=health_ns["live_health_window"]
+for t,p,now in [(100,1000,100),(100,1000,101),(105,1001,106),(106,1002,140)]:
+    q={"timestamp":t,"price":p}
+    health_ns["LIVE_QUOTES"]["BTC/USD"]=q
+    observe("BTC/USD",q,now)
+h=health(140,30)
+assert h["BTC/USD"]["accepted_ticks"]==4 and h["BTC/USD"]["fresh_ticks"]==3 and h["BTC/USD"]["stale_ticks"]==1
+assert h["BTC/USD"]["timestamp_advances"]==3 and h["BTC/USD"]["price_changes"]==2
+assert h["BTC/USD"]["max_provider_gap_seconds"]==5 and h["BTC/USD"]["last_tick_age_seconds"]==34
+assert h["BTC/USD"]["status"]=="DELAYED" and h["XAU/USD"]["status"]=="MARKET_CLOSED"
+assert health(170,30)["BTC/USD"]["accepted_ticks"]==0
+print("Live continuity telemetry: tick count, timestamp advances, duplicate/stale distinction, age and window reset passed.")
