@@ -173,6 +173,7 @@ function draw(p,L){
    }
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
+ if(p.strategy!=='trendline'||historical){const panel=$('lw-ai-trend-panel');if(panel)panel.hidden=true;}
  const side=historical?historical.side:(p.halted||p.market_closed)?'WAIT':st.signal;
  const confirmed=['BUY','SELL'].includes(side);
  if(confirmed){const suffix=historical?' · tarix':'';
@@ -202,6 +203,10 @@ function draw(p,L){
    const tradeText=confirmed?'AI tasdiqlangan savdo rejasi':'Savdo signali WAIT';
    const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.up?'support':'resistance')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
    $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
+   const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');
+   if(panel&&source&&cards){panel.hidden=false;source.textContent=visualText+(result?.provider?' · Provider: '+result.provider:'');cards.replaceChildren();
+     for(const t of structure){const el=document.createElement('div');el.className='tile';const title=document.createElement('strong');title.style.color=t.up?chartColors.green:chartColors.red;title.textContent=(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch';const details=document.createElement('p');details.className='muted';details.textContent='A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Joriy: '+fmt(t.price2)+' · '+fmt(t.dist)+' ATR';el.append(title,details);cards.append(el);}
+   }
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
@@ -210,7 +215,7 @@ function draw(p,L){
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
 async function render(symbol,strategy,timeframe,fetcher){
  const next=symbol+':'+strategy+':'+timeframe;
- if(scope!==next){leave();scope=next;$('lw-empty').hidden=false;$('lw-empty-text').textContent='Grafik ma’lumotlari yuklanmoqda…';$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';}
+ if(scope!==next){leave();scope=next;$('lw-empty').hidden=false;$('lw-empty-text').textContent='Grafik ma’lumotlari yuklanmoqda…';$('lw-history').replaceChildren(new Option('Joriy tahlil','current'));$('lw-status').textContent='Yopilgan shamlar yuklanmoqda…';$('lw-price').textContent='—';$('lw-signal').textContent='WAIT';$('lw-signal').className='lw-signal WAIT';$('lw-legend').textContent='';if(strategy==='trendline'){const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');if(panel)panel.hidden=false;if(source)source.textContent='Tanlangan timeframe AI tahlili kutilmoqda';cards?.replaceChildren();}}
  if(busy||Date.now()-lastRequest<5000)return;
  clearTimeout(retryTimer);retryTimer=null;busy=true;lastRequest=Date.now();const g=generation;let delay=5000;
  try{
