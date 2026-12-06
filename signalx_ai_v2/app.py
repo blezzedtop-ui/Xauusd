@@ -2216,26 +2216,87 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     finally:
         CHART_AI_PENDING.discard(key)
 
+# Shared display-only history, keyed by instrument and timeframe, not by strategy.
+DISPLAY_HISTORY={}
+DISPLAY_RETRY={}
+DISPLAY_LOCK=asyncio.Lock()
+DISPLAY_NEXT=0
+
+def display_source(symbol,frame):
+    state=STATES[symbol]
+    choices=[state.get("strategy_chart_feed",{}).get(frame,{}),
+             LEGACY_MARKET_CACHE.get(symbol,{}).get(frame,{})]
+    trend=state.get("trendline_chart_feed",{})
+    if trend.get("frame")==frame:choices.append(trend)
+    if frame=="M5":
+        base=BASE_CACHE.get(symbol)
+        if base and base[1]:choices.append({"bars":base[1],"close":base[1][-1][0]+300,"source":"native"})
+    native=TF_CACHE.get((symbol,frame,2400 if symbol=="XAU/USD" else 2000))
+    if native and native[1]:choices.append({"bars":native[1],"close":native[2],"source":"native"})
+    choices.append(DISPLAY_HISTORY.get((symbol,frame),{}))
+    valid=[x for x in choices if x.get("bars") and x.get("close")]
+    if not valid:return {}
+    latest=max(valid,key=lambda x:(x["close"],len(x["bars"])))
+    bars=latest["bars"][-2000:]
+    for other in sorted(valid,key=lambda x:len(x["bars"]),reverse=True):
+        bars=merge_trendline_history(other["bars"],bars,2000)
+    return {**latest,"bars":bars,"source":"native" if any(x.get("source")=="native" and len(x["bars"])>=len(bars) for x in valid) else "fallback",
+            "history_key":f"{latest['close']}:{bars[0][0]}:{len(bars)}"}
+
+async def display_history(symbol,frame):
+    global DISPLAY_NEXT
+    key=(symbol,frame)
+    feed=display_source(symbol,frame)
+    now=time.monotonic()
+    market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    age=time.time()-feed.get("close",0)
+    need=len(feed.get("bars",[]))<2000 or (not market_closed and age>=max(300,TIMEFRAMES[frame][1]+60))
+    if MARKET and need and now>=DISPLAY_RETRY.get(key,0) and now>=DISPLAY_NEXT and not DISPLAY_LOCK.locked():
+        async with DISPLAY_LOCK:
+            DISPLAY_NEXT=time.monotonic()+10
+            DISPLAY_RETRY[key]=time.monotonic()+(3600 if market_closed or TIMEFRAMES[frame][1]>=86400 else 300)
+            try:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    rows,close=await asyncio.wait_for(native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000),timeout=9)
+                old=display_source(symbol,frame)
+                if not old or close>=old.get("close",0):
+                    bars=merge_trendline_history(old.get("bars",[]),rows,2000)
+                    DISPLAY_HISTORY[key]={"bars":bars,"close":close,"source":"native","updated":utcnow().isoformat()}
+                else:
+                    bars=merge_trendline_history(rows,old["bars"],2000)
+                    DISPLAY_HISTORY[key]={**old,"bars":bars}
+            except (ValueError,httpx.HTTPError,KeyError,TypeError,asyncio.TimeoutError):
+                pass
+            feed=display_source(symbol,frame)
+    return feed
+
 @app.get("/api/strategy-chart/live")
-async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15"):
-    if symbol not in STATES or timeframe!=configured_timeframes(STATES[symbol])["trendline"]:
+async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:str="trendline"):
+    if symbol not in STATES or timeframe not in TIMEFRAMES or (strategy not in STRATEGIES and strategy not in ("chart","views")):
         raise HTTPException(400,"Instrument yoki timeframe noto‘g‘ri")
-    state=STATES[symbol];feed=state.get("trendline_chart_feed",{})
-    if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
+    state=STATES[symbol]
+    if strategy in STRATEGIES and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
+    if strategy=="views" and timeframe not in ("M5","M30"):raise HTTPException(400,"Timeframe mismatch")
+    if strategy=="trendline":
+        feed=state.get("trendline_chart_feed",{})
+        if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
+    else:feed=display_source(symbol,timeframe)
     return JSONResponse(live_chart_snapshot(symbol,timeframe,feed,time.time()),headers={"Cache-Control":"no-store"})
 
 @app.get("/api/strategy-chart")
-async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
-    if symbol not in STATES or strategy not in STRATEGIES:
+async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str="M15"):
+    if symbol not in STATES or (strategy not in STRATEGIES and strategy!="chart") or timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
     # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
     s=STATES[symbol]
-    frame=configured_timeframes(s)[strategy]
+    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES else timeframe
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     extended=s.get("trendline_chart_feed",{})
-    if strategy=="trendline" and extended.get("frame")==frame and extended.get("bars"):feed=extended
+    if strategy=="trendline":
+        if extended.get("frame")==frame and extended.get("bars"):feed=extended
+    else:feed=await display_history(symbol,frame) or feed
     setup=s.get("strategies",{}).get(strategy,{})
-    if setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
+    if strategy=="chart" or setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
@@ -2243,8 +2304,8 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
-        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000 if strategy=="trendline" else 400,"history_source":feed.get("source"),
-        "ema":feed.get("ema",{}) if strategy=="technical" else {},
+        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
+        "ema":({str(n):chart_ema_series(feed.get("bars",[]),n,2000) for n in (20,50)} if strategy=="technical" else {}),
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
@@ -2293,11 +2354,13 @@ async def research_backtest(symbol:str="XAU/USD"):
     return JSONResponse({"symbol":symbol,"running":bool(job and not job.done()),"result":RESEARCH_RESULTS.get(symbol),"current_config":configured_timeframes(STATES[symbol])},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/technical-views")
-async def technical_views_report(symbol:str="XAU/USD"):
+async def technical_views_report(symbol:str="XAU/USD",timeframe:str="M30"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
     s=STATES[symbol]
     closed=symbol=="XAU/USD" and not gold_session_open(time.time())
-    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views"),"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
+    if timeframe not in ("M30","M5"):raise HTTPException(400,"Timeframe mismatch")
+    feed=await display_history(symbol,timeframe)
+    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views"),"chart_feed":feed,"chart_frame":timeframe,"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
 
 @app.get("/assets/technical-views.js")
 def technical_views_script():
