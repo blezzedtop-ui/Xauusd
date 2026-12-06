@@ -3,6 +3,7 @@ import asyncio, datetime as dt, json, math, os, secrets, time, hashlib, hmac
 from contextlib import asynccontextmanager
 from pathlib import Path
 from technical_views import build_views
+from research_backtest import run_research
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
@@ -103,6 +104,9 @@ def new_state():
          "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0,"strategy_timeframes":{},"strategy_scans":{}}
 STATES = {symbol: new_state() for symbol in SYMBOLS}
 STORE_OK = False
+RESEARCH_RESULTS={}
+RESEARCH_TASKS={}
+RESEARCH_ATTEMPTS={}
 
 def utcnow():
     return dt.datetime.now(dt.timezone.utc)
@@ -189,6 +193,9 @@ def init_store():
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_auth_guard (id integer PRIMARY KEY, failures integer NOT NULL, window_start double precision NOT NULL, blocked_until double precision NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_sessions (digest text PRIMARY KEY, expires double precision NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v3_research (symbol text PRIMARY KEY, payload jsonb NOT NULL)")
+        for symbol,payload in conn.execute("SELECT symbol,payload FROM signalx_v3_research"):
+            if symbol in STATES and isinstance(payload,dict):RESEARCH_RESULTS[symbol]=payload
         auto=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=3").fetchone()
         if auto and isinstance(auto[0],dict):
             AUTO_SETTINGS["enabled"]=auto[0].get("enabled") is True
@@ -237,6 +244,32 @@ def persist(symbol):
     with psycopg.connect(db_url(), connect_timeout=8) as conn:
         conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
                      (IDS[symbol], json.dumps(STATES[symbol], allow_nan=False)))
+
+def persist_research(symbol,result):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v3_research(symbol,payload) VALUES (%s,%s::jsonb) ON CONFLICT(symbol) DO UPDATE SET payload=excluded.payload",(symbol,json.dumps(result,allow_nan=False)))
+
+def schedule_research(symbol,tf,configured):
+    # Separate bounded CPU task; the execution engine never consumes this output.
+    cfg=dict(configured);now=time.time()
+    signature=json.dumps(cfg,sort_keys=True)
+    old=RESEARCH_RESULTS.get(symbol,{})
+    task=RESEARCH_TASKS.get(symbol)
+    if task and not task.done():return
+    if old.get("config")==cfg and now-old.get("generated_ts",0)<86400:return
+    attempt=RESEARCH_ATTEMPTS.get(symbol)
+    if attempt and attempt[0]==signature and now-attempt[1]<3600:return
+    RESEARCH_ATTEMPTS[symbol]=(signature,now)
+    snapshot={k:list(v) for k,v in tf.items()}
+    async def run():
+        try:
+            result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-v1")
+            await asyncio.to_thread(persist_research,symbol,result)
+            RESEARCH_RESULTS[symbol]=result
+        except Exception as exc:
+            RESEARCH_RESULTS[symbol]={"status":"error","reason":type(exc).__name__,"config":cfg,"generated_ts":time.time()}
+    RESEARCH_TASKS[symbol]=asyncio.create_task(run())
 
 def persist_settings(settings):
     with psycopg.connect(db_url(),connect_timeout=8) as conn:
@@ -497,11 +530,12 @@ def momentum_indicators(bars):
         for d in dx[period:]:adx=(adx*(period-1)+d)/period
     return ema(closes,20),ema(closes,50) if len(closes)>=50 else None,ema(closes,200) if len(closes)>=200 else None,rsi,adx
 
-def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4")):
+def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4"), research_trend=None):
     """Version 3: deterministic closed-candle hypotheses, not backtested rankings."""
     bars=tf[entry_tf]; c=bars[-1]; close=c[4]; atr=max(fs[entry_tf]["atr"],1e-9)
     trend_a,trend_b=(fs[k]["trend"] for k in trend_frames)
     trend=trend_a if trend_a==trend_b else "WAIT"
+    if research_trend in ("BUY","SELL","WAIT"):trend=research_trend
     out={}; prior=bars[:-1]
     def put(key, side, reason, stop=None, **levels):
         # Indicative price plan, separate from the existing virtual execution.
@@ -1022,10 +1056,11 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views"):
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not RESEARCH_RESULTS.get(symbol):
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         update_technical_views(STATE,closed_tf,closed_ends)
+                        schedule_research(symbol,closed_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
                     STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                     STATE["signal"]="WAIT"
@@ -1045,6 +1080,7 @@ async def tick(symbol):
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
                         update_technical_views(STATE,stale_tf,stale_ends)
+                        schedule_research(symbol,stale_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
                     raise ValueError("No fresh closed market candle")
                 last=STATE["last_bar"]
@@ -1067,6 +1103,7 @@ async def tick(symbol):
                 tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1"})
                 save_strategy_chart_feed(STATE,tf,ends,configured)
                 update_technical_views(STATE,tf,ends)
+                schedule_research(symbol,tf,configured)
                 fs={k:features(v) for k,v in tf.items() if len(v)>=24}
                 STATE["features"]=fs
                 previous=STATE.get("strategies",{})
@@ -1201,7 +1238,8 @@ async def lifespan(app):
         yield
     finally:
         task.cancel()
-        await asyncio.gather(task,return_exceptions=True)
+        for research_task in RESEARCH_TASKS.values():research_task.cancel()
+        await asyncio.gather(task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -1329,6 +1367,12 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
+
+@app.get("/api/research-backtest")
+async def research_backtest(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    job=RESEARCH_TASKS.get(symbol)
+    return JSONResponse({"symbol":symbol,"running":bool(job and not job.done()),"result":RESEARCH_RESULTS.get(symbol),"current_config":configured_timeframes(STATES[symbol])},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/technical-views")
 async def technical_views_report(symbol:str="XAU/USD"):
