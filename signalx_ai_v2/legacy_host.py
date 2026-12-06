@@ -26,16 +26,14 @@ def isolated_url(db):
     parts=urlsplit(db.replace("postgresql+psycopg://","postgresql://",1).replace("postgres://","postgresql://",1))
     if parts.scheme!="postgresql":raise RuntimeError("PostgreSQL required")
     query=dict(parse_qsl(parts.query,keep_blank_values=True))
-    query["options"]="-csearch_path="+SCHEMA
-    return urlunsplit((parts.scheme,parts.netloc,parts.path,urlencode(query),parts.fragment))
+    query.pop("options",None)
+    return urlunsplit((parts.scheme,parts.netloc,"/signalx_legacy",urlencode(query),parts.fragment))
 def prepare(db):
-    db=db.replace("postgresql+psycopg://","postgresql://",1).replace("postgres://","postgresql://",1)
-    with psycopg.connect(db,connect_timeout=8) as conn:
-        conn.execute("CREATE SCHEMA IF NOT EXISTS signalx_legacy")
     isolated=isolated_url(db)
-    # Fail closed before legacy ORM performs ANY migrations.
+    # Neon pooler may reject the startup search_path option; a distinct database
+    # is stronger isolation and cannot accidentally address the parent tables.
     with psycopg.connect(isolated,connect_timeout=8) as conn:
-        if conn.execute("SELECT current_schema()").fetchone()[0]!=SCHEMA:raise RuntimeError("Legacy schema isolation failed")
+        if conn.execute("SELECT current_database()").fetchone()[0]!="signalx_legacy":raise RuntimeError("Legacy database isolation failed")
     return isolated
 def child_env(db):
     env={k:v for k,v in os.environ.items() if k in {"PATH","HOME","LANG","LC_ALL","TZ","SSL_CERT_FILE","SSL_CERT_DIR","PYTHONUNBUFFERED","PYTHONDONTWRITEBYTECODE"}}
@@ -81,7 +79,9 @@ async def supervise(db):
                     if r.status_code==200:STATUS="ready";break
                 except httpx.HTTPError:pass
                 await asyncio.sleep(1)
-            if STATUS!="ready":STATUS="legacy startup failed";CHILD.terminate()
+            if STATUS!="ready":
+                STATUS="legacy startup failed"
+                if CHILD.returncode is None:CHILD.terminate()
             await CHILD.wait()
             STATUS="legacy backend stopped"
         except asyncio.CancelledError:raise
