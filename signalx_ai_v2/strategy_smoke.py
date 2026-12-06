@@ -262,7 +262,7 @@ with patch.dict(pro_pilot.ROUTE_HEALTH,{},clear=True), patch.dict(pro_pilot.ROUT
         assert order==["gemini","zai"] and got["provider"]=="zai",order
 assert "EXPLABS_RETRY_UNTIL" in app_text
 assert "external_window=50" in app_text and "max_attempts=4,deadline=deadline" in app_text
-assert "required=max(MIN_AI_MODELS,math.ceil(total*0.8))" in app_text
+assert "max(MIN_AI_MODELS,math.ceil(total*rate))" in app_text
 print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
 
 
@@ -451,7 +451,7 @@ try:
 finally:
     chart_ns["chart_line_candidates"]=real_candidates
 assert 'trendline_trade_setup(rows[-400:],symbol,atr)' in app_text
-assert 'count>=required and not any' in app_text
+assert 'count>=required and not conflict' in app_text
 print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, insufficient touches and WAIT-only before AI approval passed.")
 
 # Exact documented free GLM identifier is distinct from its priced sibling.
@@ -463,3 +463,28 @@ assert pro_pilot.oneai_catalog_block("oneai_glm",glm.removesuffix(":free"),[{"id
 qwen=pro_pilot.ONEAI_MODELS["oneai_qwen"]
 assert pro_pilot.oneai_catalog_block("oneai_qwen",qwen,[{"id":qwen},{"id":qwen.removesuffix(":free")}])=="Priced twin blocked"
 print("One AI GLM exact free ID and price safety tests passed.")
+
+# Dynamic consensus applies only to trendline; valid replies are deduplicated upstream.
+consensus_ns={"math":math,"MIN_AI_MODELS":2}
+consensus_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="strategy_consensus")
+exec(compile(ast.Module(body=[consensus_node],type_ignores=[]),"consensus","exec"),consensus_ns)
+check=consensus_ns["strategy_consensus"]
+for side,opposite in (("BUY","SELL"),("SELL","BUY")):
+    for votes,approved,required in [
+        ([side]*3,True,3),([side]*3+["WAIT"],True,3),
+        ([side]*2+["UNAVAILABLE"]*6,False,3),
+        ([side]*3+["UNAVAILABLE"]*5,True,3),
+        ([side]*3+["WAIT"]*2,False,4),
+        ([side]*5+["WAIT"]*2,False,6),
+        ([side]*6+["WAIT"]*2,True,6),
+        ([side]*7+[opposite],False,6)]:
+        result=check("trendline",side,votes,8)
+        assert result["ai_approved"]==approved and result["ai_required"]==required
+        assert result["ai_answered"]==sum(v in ("BUY","SELL","WAIT") for v in votes)
+    assert not check("trendline","WAIT",["WAIT"]*8,8)["ai_approved"]
+    assert check("trendline","WAIT",["WAIT"]*8,8)["ai_confirmations"]==0
+    for key in ("ict","technical","classic","fibonacci","snr"):
+        assert not check(key,side,[side]*3,8)["ai_approved"]
+        assert check(key,side,[side]*7,8)["ai_approved"]
+        assert not check(key,side,[side]*7+[opposite],8)["ai_approved"]
+print("Trendline dynamic consensus: minimum three agreeing, 75% valid replies, conflict blocked; other strategies unchanged.")
