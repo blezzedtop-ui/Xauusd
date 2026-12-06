@@ -561,3 +561,26 @@ assert h["BTC/USD"]["max_provider_gap_seconds"]==5 and h["BTC/USD"]["last_tick_a
 assert h["BTC/USD"]["status"]=="DELAYED" and h["XAU/USD"]["status"]=="MARKET_CLOSED"
 assert health(170,30)["BTC/USD"]["accepted_ticks"]==0
 print("Live continuity telemetry: tick count, timestamp advances, duplicate/stale distinction, age and window reset passed.")
+
+# Chart ranking should prefer current major swings without changing the
+# underlying trade candidates or inventing anchors.
+display_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="chart_display_candidates")
+display_ns={"CHART_LINE_GROUPS":chart_ns["CHART_LINE_GROUPS"]}
+exec(compile(ast.Module(body=[display_node],type_ignores=[]),"display","exec"),display_ns)
+fixture_rows=[[i,100,101,99,100] for i in range(2000)]
+old={"group":"GLOBAL_DESC","start":100,"anchor2":500,"touch_times":[100,500],"end":700,"status":"BROKEN","touches":2,"score":200}
+recent={"group":"GLOBAL_DESC","start":1720,"anchor2":1930,"touch_times":[1720,1930],"end":1999,"status":"ACTIVE","touches":2,"score":80}
+local={"group":"LOCAL_ASC","start":1920,"anchor2":1970,"touch_times":[1920,1970],"end":1999,"status":"ACTIVE","touches":2,"score":70}
+display_ns["chart_line_candidates"]=lambda rows,symbol:[old,local] if len(rows)>320 else [recent,local]
+result=display_ns["chart_display_candidates"](fixture_rows,"BTC/USD")
+assert next(c for c in result if c["group"]=="GLOBAL_DESC")["start"]==1720
+assert not next(c for c in result if c["group"]=="GLOBAL_DESC")["historical_only"]
+assert "id" not in recent and "id" not in old
+display_ns["chart_line_candidates"]=lambda rows,symbol:[old,local] if len(rows)>320 else [local]
+fallback=display_ns["chart_display_candidates"](fixture_rows,"BTC/USD")
+assert next(c for c in fallback if c["group"]=="GLOBAL_DESC")["historical_only"]
+display_ns["chart_line_candidates"]=chart_ns["chart_line_candidates"]
+ranked=display_ns["chart_display_candidates"](long_wave,"XAU/USD")
+assert ranked
+assert_chart_geometry(long_wave,ranked)
+print("Current market chart ranking: recent global swings prioritized, historical fallback labeled, geometry preserved.")

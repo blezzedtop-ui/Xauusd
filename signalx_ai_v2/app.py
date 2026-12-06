@@ -2100,6 +2100,47 @@ def trendline_trade_setup(rows,symbol,atr):
         reason=f"Strict AI trendline · {lv['trade_group']} · {lv['trade_event']} · {lv['touches']} touch · 0 body cross · AI tasdig‘i kutilmoqda")
     return result
 
+def chart_display_candidates(rows,symbol):
+    """Keep full history available, but prefer major lines in current structure.
+    Do not alter the worker's existing trade-candidate or risk logic."""
+    full=chart_line_candidates(rows,symbol)
+    recent=chart_line_candidates(rows[-320:],symbol) if len(rows)>320 else full
+    idx={b[0]:i for i,b in enumerate(rows)}
+    n=len(rows);out=[]
+    for group in CHART_LINE_GROUPS:
+        broad=[c for c in full if c["group"]==group]
+        if group.startswith("LOCAL"):
+            chosen=broad
+        else:
+            pool=[c for c in recent if c["group"]==group]
+            # Keep older anchors if their meaningful touches or break are
+            # recent, rather than preferring an unrelated old historical line.
+            for c in broad:
+                last_touch=idx.get(c["touch_times"][-1],-1)
+                end=idx.get(c["end"],-1)
+                if last_touch>=n-100 or (c["status"]=="BROKEN" and end>=n-100):
+                    pool.append(c)
+            distinct={}
+            for c in pool:
+                k=(c["start"],c["anchor2"])
+                if k not in distinct or c["score"]>distinct[k]["score"]:distinct[k]=c
+            def rank(c):
+                latest=idx.get(c["touch_times"][-1],-1)
+                end=idx.get(c["end"],-1)
+                return (latest>=n-100 or (c["status"]=="BROKEN" and end>=n-100),
+                        c["status"]=="ACTIVE",latest>=n-320,
+                        min(c["touches"],6),latest,c["score"])
+            chosen=sorted(distinct.values(),key=rank,reverse=True)[:5] or broad
+            # If relevant current candidates exist, exclude obsolete structures
+            # from the AI choice rather than forcing an old line on the chart.
+            relevant=[c for c in chosen if rank(c)[0]]
+            if relevant:chosen=relevant
+        for i,c in enumerate(chosen,1):
+            c=dict(c);c["id"]=group+str(i)
+            c["historical_only"]=idx.get(c["touch_times"][-1],-1)<n-320 and not (c["status"]=="BROKEN" and idx.get(c["end"],-1)>=n-100)
+            out.append(c)
+    return out
+
 def parse_chart_ai(answer,candidates):
     by_id={c["id"]:c for c in candidates}
     groups={g:{c["id"] for c in candidates if c["group"]==g} for g in CHART_LINE_GROUPS}
@@ -2131,11 +2172,11 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     CHART_AI_PENDING.add(key)
     CHART_AI_RETRY[key]=time.monotonic()+90
     try:
-        candidates=chart_line_candidates(rows,symbol)
+        candidates=await asyncio.to_thread(chart_display_candidates,rows,symbol)
         if not candidates:
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
         else:
-            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer ACTIVE lines with meaningful clean anchors and accurate touches; do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,math.ceil(len(rows)/80))],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
+            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer current market structure, recent confirmed touches and ACTIVE lines with meaningful clean anchors. The global group uses both full history and recent major swings; do not prefer obsolete structures merely because they are longer. Historical-only candidates are fallback, not current support/resistance. Do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,math.ceil(len(rows)/80))],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
             raw=await legacy_shared_ai(LegacyAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
