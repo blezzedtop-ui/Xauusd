@@ -1122,7 +1122,7 @@ def advance(bar, symbol):
             cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
             pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}))
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"])
             STATE["position"]=None
     pending=STATE["pending"]
     if pending and t+300>pending["after"]:
@@ -2302,11 +2302,12 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str="
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
     if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:
         history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
+    outcomes=[{"time":e["candle_time"],"kind":e["kind"]+" HIT","side":e.get("side")} for e in s.get("journal",[]) if e.get("kind") in ("TP","SL") and isinstance(e.get("candle_time"),(int,float)) and (strategy=="chart" or (strategy in e.get("strategies",[]) and e.get("timeframes",{}).get(strategy)==frame))]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
         "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
-        "ema":({str(n):chart_ema_series(feed.get("bars",[]),n,2000) for n in (20,50)} if strategy=="technical" else {}),
-        "setup":setup,"history":history,
+        "ema":({str(n):[[b[0],pro_strategy_engine.CORE["_ema"]([x[4] for x in feed["bars"][max(0,i-window+1):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n,window in ((20,80),(50,120))} if strategy=="technical" else {}),
+        "setup":setup,"history":history,"outcomes":outcomes,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 
