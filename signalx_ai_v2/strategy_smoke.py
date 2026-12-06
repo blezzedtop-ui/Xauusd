@@ -231,6 +231,40 @@ assert "external_quota" in app_text and "signalx_external_usage_day" in app_text
 assert model_html.count('id="all-quota-rows"')==1 and model_html.count('id="dash-provider-quota"')==1
 assert "Provayderdan olinmagan" in model_html
 print("Multi-provider quota panel grouping, unit separation and actual usage parser passed.")
+# Smart fallback V2: actual call routing with fake provider results only.
+import asyncio
+from unittest.mock import AsyncMock
+with patch.dict(pro_pilot.ROUTE_HEALTH,{},clear=True), patch.dict(pro_pilot.ROUTE_RETRY,{},clear=True), patch.dict(pro_pilot.NEXT_CALL,{},clear=True), patch.dict(pro_pilot.USAGE_CACHE,{},clear=True):
+    routes=[{"id":p,"enabled":True} for p in ("groq","groq_qwen","gemini","zai")]
+    pro_pilot.route_outcome("gemini",True)
+    assert pro_pilot.available_routes(routes)[0]["id"]=="gemini"
+    pro_pilot.route_outcome("groq",False,429)
+    assert pro_pilot.route_block("groq")=="COOLDOWN"
+    assert pro_pilot.route_block("groq_qwen")=="COOLDOWN"
+    pro_pilot.route_outcome("zai",False,404)
+    assert pro_pilot.route_block("zai")=="COOLDOWN"
+    pro_pilot.ROUTE_RETRY["zai"]=0
+    pro_pilot.ROUTE_HEALTH["zai"]["last_attempt"]=pro_pilot.time.monotonic()-601
+    assert pro_pilot.available_routes(routes)[0]["id"]=="zai"
+    pro_pilot.route_outcome("zai",True)
+    assert pro_pilot.ROUTE_HEALTH["zai"]["failures"]==0
+    pro_pilot.USAGE_CACHE[(pro_pilot.usage_day(),"oneaiapikey")]={"requests":100,"tokens":10}
+    assert all(pro_pilot.route_block(pid)=="LOCAL_REQUEST_CAP" for pid in pro_pilot.ONEAI_IDS)
+    pro_pilot.USAGE_CACHE[(pro_pilot.usage_day(),"groq_qwen")]={"requests":1,"tokens":200000}
+    assert pro_pilot.local_quota_block("groq_qwen")=="LOCAL_TOKEN_CAP"
+    order=[]
+    async def fake_raw(client,pid,messages,max_tokens=1500):
+        order.append(pid)
+        return {"provider":pid,"text":"ok"} if pid=="zai" else None
+    with patch.object(pro_pilot,"providers",return_value=[{"id":"gemini","enabled":True},{"id":"zai","enabled":True}]), patch.object(pro_pilot,"external_raw",side_effect=fake_raw):
+        # Both are healthy, but Gemini was successful earlier.
+        got=asyncio.run(pro_pilot.first_external(None,[],max_attempts=4))
+        assert order==["gemini","zai"] and got["provider"]=="zai",order
+assert "EXPLABS_RETRY_UNTIL" in app_text
+assert "external_window=50" in app_text and "max_attempts=4,deadline=deadline" in app_text
+assert "required=max(MIN_AI_MODELS,math.ceil(total*0.8))" in app_text
+print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
+
 
 # Explicit probe can only select a known free core model; no credentials in logs.
 probe_node=next(n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name=="explabs_probe_model")
