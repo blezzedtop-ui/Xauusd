@@ -475,13 +475,13 @@ exec(compile(ast.Module(body=[consensus_node],type_ignores=[]),"consensus","exec
 check=consensus_ns["strategy_consensus"]
 for side,opposite in (("BUY","SELL"),("SELL","BUY")):
     for votes,approved,required in [
-        ([side]*3,True,3),([side]*3+["WAIT"],True,3),
+        ([side]*3,True,3),([side]*3+["WAIT"],False,4),
         ([side]*2+["UNAVAILABLE"]*6,False,3),
         ([side]*3+["UNAVAILABLE"]*5,True,3),
         ([side]*3+["WAIT"]*2,False,4),
         ([side]*5+["WAIT"]*2,False,6),
-        ([side]*6+["WAIT"]*2,True,6),
-        ([side]*7+[opposite],False,6)]:
+        ([side]*6+["WAIT"]*2,False,7),
+        ([side]*7+[opposite],False,7)]:
         result=check("trendline",side,votes,8)
         assert result["ai_approved"]==approved and result["ai_required"]==required
         assert result["ai_answered"]==sum(v in ("BUY","SELL","WAIT") for v in votes)
@@ -491,10 +491,11 @@ for side,opposite in (("BUY","SELL"),("SELL","BUY")):
     assert not check("ict",side,[side]*2,8)["ai_approved"]
     assert not check("ict",side,[side]*3+[opposite],8)["ai_approved"]
     for key in ("technical","classic","fibonacci","snr"):
-        assert not check(key,side,[side]*3,8)["ai_approved"]
+        assert check(key,side,[side]*3,8)["ai_approved"]
+        assert not check(key,side,[side]*3+["WAIT"],8)["ai_approved"]
         assert check(key,side,[side]*7,8)["ai_approved"]
         assert not check(key,side,[side]*7+[opposite],8)["ai_approved"]
-print("Trendline dynamic consensus: minimum three agreeing, 75% valid replies, conflict blocked; other strategies unchanged.")
+print("All strategies: minimum three agreeing, 80% valid replies, conflict blocked; no fake votes.")
 
 # Long history merge preserves real candle timestamps and latest values.
 history_ns={}
@@ -680,7 +681,7 @@ assert ict_v5.news_state([event],cutoff,cutoff-3601)["status"]=="UNKNOWN"
 sim_bars=[[cutoff,103.5,104,103,103.5],[cutoff+300,103.5,lv["tp1"]+.2,103,lv["tp1"]]]
 sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
-assert 'not {"ict","technical"}.intersection(keys)' in app_text
+assert '"paper_only":True,"research_locked":[]' in app_text
 print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
 
 # Independent ICT visual context: zones never become signals.
@@ -727,3 +728,24 @@ testbars=[[bt,100,100.2,99.8,100],[bt+300,100,100.2,99.8,100],[bt+600,100,101.2,
 sim=simulate_technical([(bt+300,"BUY",{"sl":99,"tp1":101,"tp2":102})],testbars,"XAU/USD",bt,bt+1501)
 assert sim["trades"]==1 and sim["wins"]==1 and sim["net_r"]>0,sim
 print("Technical V3 causal BUY/SELL, first retest, EMA, structural 1R/2R and partial-target research checks passed.")
+
+# Market failover and structural paper execution fixtures; no external calls or orders.
+recovery_ns={"math":math}
+recovery_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("coinbase_rows","structural_plan","structural_exit")]
+exec(compile(ast.Module(body=recovery_nodes,type_ignores=[]),"recovery-fixtures","exec"),recovery_ns)
+parse=recovery_ns["coinbase_rows"]
+assert parse([[300,99,102,100,101,10],[600,100,103,101,102,20],[900,1,2,1,2,1],[0,10,9,10,10,1]],300,0,900)=={300:[300,100.,102.,99.,101.],600:[600,101.,103.,100.,102.]}
+plan=recovery_ns["structural_plan"]
+assert plan("BUY",{"sl":99,"tp1":101,"tp2":102},100,[0,100,100.5,99.5,100])["risk"]==1
+assert plan("SELL",{"sl":101,"tp1":99,"tp2":98},100,[0,100,100.5,99.5,100])["risk"]==1
+assert plan("BUY",{"sl":99,"tp1":101,"tp2":102},100,[0,100,101.1,99.5,100]) is None
+exit_=recovery_ns["structural_exit"]
+p={"side":"BUY","sl":99,"tp1":101,"tp2":102,"partial_done":False}
+assert exit_(p,[0,100,102.5,98.9,101])==[("SL",99,1.)]
+assert exit_(p,[0,100,101.1,99.5,101])==[("TP1",101,.5)]
+assert exit_(p,[0,100,102.1,99.5,102])==[("TP1",101,.5),("TP",102,.5)]
+assert exit_({**p,"partial_done":True},[0,98,100,97,98])==[("SL",98,.5)]
+assert exit_({**p,"partial_done":True},[0,101,102.5,100,102])==[("TP",102,.5)]
+assert exit_({"side":"SELL","sl":101,"tp1":99,"tp2":98,"partial_done":False},[0,100,100.5,97.5,98])==[("TP1",99,.5),("TP",98,.5)]
+assert "MARKET_QUOTA_COOLDOWN" in app_text and "MARKET_FALLBACK BTC/USD Coinbase" in app_text
+print("Market recovery and structural PAPER ONLY: closed Coinbase candles, valid next-bar entry, stop-first, both target halves and risk checks passed.")
