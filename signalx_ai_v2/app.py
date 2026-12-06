@@ -1305,7 +1305,12 @@ async def run_external_probe_once():
         async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
             raw=await pro_pilot.external_raw(client,pid,[{"role":"user","content":"Reply with OK only."}],max_tokens=256)
         result=pro_pilot.RESULTS.get(pid,{})
-        report("ONLINE" if raw else result.get("status","UNAVAILABLE"),model=row["model"],http_status=200 if raw else result.get("http_status"))
+        result={"model":row["model"],"status":"ONLINE" if raw else result.get("status","UNAVAILABLE"),"http_status":200 if raw else result.get("http_status"),"reason":result.get("reason"),"checked_at":utcnow().isoformat()}
+        pro_pilot.PROBE_HISTORY[pid]=result
+        if pid in pro_pilot.RESULTS:pro_pilot.RESULTS[pid].update(checked_at=result["checked_at"])
+        try:await asyncio.to_thread(persist_probe_result,pid,row["model"],result)
+        except Exception:pass
+        report(result["status"],model=row["model"],http_status=result["http_status"],reason=result["reason"])
     except Exception as exc:
         report("ERROR",reason=type(exc).__name__)
 
