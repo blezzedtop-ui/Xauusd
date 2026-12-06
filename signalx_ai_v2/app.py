@@ -1413,6 +1413,7 @@ async def legacy_market(symbol:str="XAU/USD",interval:str="5min",limit:int=260):
             "candles":[dict(zip(("time","open","high","low","close"),b)) for b in rows[-max(1,min(500,limit)):]]}
 
 LEGACY_AI_LAST=0.0
+LEGACY_MANUAL_WAITERS=0
 class LegacyAIInput(BaseModel):
     prompt:str=Field(min_length=1,max_length=32000)
     symbol:str="XAU/USD"
@@ -1420,19 +1421,30 @@ class LegacyAIInput(BaseModel):
 
 @app.post("/api/internal/legacy-ai")
 async def legacy_shared_ai(body:LegacyAIInput):
-    global LEGACY_AI_LAST
+    global LEGACY_AI_LAST, LEGACY_MANUAL_WAITERS
     if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
     base=BASE_CACHE.get(body.symbol)
     historical=(body.symbol=="XAU/USD" and not gold_session_open(time.time())) or not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
     if historical and not body.manual:
         raise HTTPException(409,"Market closed or stale; historical analysis only")
     # Parent lock serializes token reservation with the main AI engine.
-    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"] or (LOCK.locked() and not body.manual) or time.monotonic()-LEGACY_AI_LAST<25:
-        raise HTTPException(429,"Shared AI busy or disabled")
-    try:await asyncio.wait_for(LOCK.acquire(),timeout=8 if body.manual else .2)
-    except asyncio.TimeoutError:raise HTTPException(429,"Shared AI busy; retry later")
+    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"]:
+        raise HTTPException(429,"Shared free AI disabled")
+    if not body.manual and (LEGACY_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25):
+        raise HTTPException(429,"Automatic AI deferred")
+    if body.manual:LEGACY_MANUAL_WAITERS+=1
     try:
-        if time.monotonic()-LEGACY_AI_LAST<25:raise HTTPException(429,"Shared AI cooldown")
+        try:await asyncio.wait_for(LOCK.acquire(),timeout=12 if body.manual else .2)
+        except asyncio.TimeoutError:raise HTTPException(429,"Shared AI busy; retry later")
+    finally:
+        if body.manual:LEGACY_MANUAL_WAITERS-=1
+    try:
+        # Local automatic throttling is not the provider's limit. Manual requests
+        # share the quota and provider cooldown, but are not blocked for 25s.
+        if not body.manual and time.monotonic()-LEGACY_AI_LAST<25:raise HTTPException(429,"Automatic AI cooldown")
+        if body.manual:
+            delay=max(0,5-(time.monotonic()-LEGACY_AI_LAST))
+            if delay:await asyncio.sleep(delay)
         LEGACY_AI_LAST=time.monotonic()
         async with httpx.AsyncClient(timeout=18) as client:
             await refresh_catalog(client)
@@ -1443,7 +1455,7 @@ async def legacy_shared_ai(body:LegacyAIInput):
                 raise HTTPException(429,"Verified shared free quota unavailable")
             model=pool[0]
             try:
-                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("Market is closed or feed stale: use historical data only and explicitly label the answer historical, not a fresh trading signal." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
+                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
                 if resp.status_code!=200:
                     COOLDOWN[model]=time.time()+300
                     raise HTTPException(503,"Shared provider unavailable")
