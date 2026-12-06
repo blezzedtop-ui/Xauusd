@@ -213,6 +213,28 @@ def set_all(enabled):
     for p in providers():
         if p["eligible"]:ENABLED[p["id"]]=bool(enabled)
 
+def oneai_catalog_block(pid,model,rows):
+    # Exact allowlisted IDs only. The documented GLM free lane is a distinct
+    # model ID even when its priced sibling exists. Never select the sibling.
+    if model!=ONEAI_MODELS.get(pid) or not model.endswith(":free"):
+        return "Exact free model ID required"
+    if not isinstance(rows,list):return "Free catalog invalid"
+    matches=[m for m in rows if isinstance(m,dict) and m.get("id")==model]
+    if not matches:return "Exact free model ID missing from API catalog"
+    for m in matches:
+        price=m.get("pricing")
+        if price is not None:
+            if not isinstance(price,dict):return "Free price metadata invalid"
+            for field in ("prompt","completion","input","output","input_price","output_price","input_nano_usd_per_million_tokens","output_nano_usd_per_million_tokens"):
+                if field in price:
+                    try:
+                        if float(price[field])!=0:return "Nonzero or unknown free model price"
+                    except (ValueError,TypeError):return "Nonzero or unknown free model price"
+    ids={m.get("id") for m in rows if isinstance(m,dict)}
+    if model.removesuffix(":free") in ids and pid!="oneai_glm":
+        return "Priced twin blocked"
+    return None
+
 async def external_raw(client,pid,messages,max_tokens=1500):
     st=next((p for p in providers() if p["id"]==pid),None)
     if not st or st["status"]!="READY":return None
@@ -227,9 +249,9 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         if pid in ONEAI_IDS:
             catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
             catalog.raise_for_status()
-            ids={m.get("id") for m in catalog.json().get("data",[]) if isinstance(m,dict)}
-            if model not in ids or model.removesuffix(":free") in ids:
-                RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":"Free-only model not verified; priced twin blocked"}
+            block=oneai_catalog_block(pid,model,catalog.json().get("data",[]))
+            if block:
+                RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":block}
                 route_outcome(pid,False,format_error=True)
                 return None
         attempted=True
