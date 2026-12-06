@@ -91,6 +91,7 @@ MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
 MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
+EXPLABS_RETRY_UNTIL=0.0
 SYMBOLS = ("XAU/USD", "BTC/USD")
 IDS = {"XAU/USD": 1, "BTC/USD": 2}
 LOCK = asyncio.Lock()
@@ -710,9 +711,15 @@ def unique_free():
 def choose_models(state,strategies):
     # Oldest attempted first: every eligible model gets a turn even if a
     # single market scan cannot finish the entire catalog before its deadline.
-    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time()] if AI_SETTINGS["free"] else []
+    now=time.time()
+    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=now] if AI_SETTINGS["free"] and EXPLABS_RETRY_UNTIL<=now else []
     attempts=state.setdefault("model_attempts",{})
-    return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
+    def priority(m):
+        a=attempts.get(m,{})
+        last=a.get("time",0)
+        # Recheck stale or previously unavailable models, otherwise prefer proven responses.
+        return (0 if last and now-last>=600 else 1 if a.get("status")=="OK" else 2 if not last else 3,last,m)
+    return sorted(available,key=priority)
 
 def model_identity(mid):
     slug=mid.removesuffix(":free").split("/")[-1]
@@ -829,6 +836,7 @@ def ai_scope(fs,strategies):
     return out
 
 async def ai_votes(client, fs, candidate, symbol, strategies):
+    global EXPLABS_RETRY_UNTIL
     await refresh_catalog(client)
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
@@ -914,55 +922,68 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     attempted=state.setdefault("model_attempts",{})
     deadline=time.monotonic()+MODEL_SCAN_SECONDS
     stop_reason=""
-    if pool:
-        q=await refresh_free_quota(client,force=True)
-        if not q["available"] or q["remaining"]<quota_reserve(payload,system,pool):
-            stop_reason=q.get("error") or "Bepul token qoldig‘i to‘liq model tahlili uchun yetarli emas"
-            pool=[]
+    # Leave an independent-provider window even when Experiential is slow.
+    external_window=50 if pro_pilot.available_routes(external_vote_models()) else 0
+    exp_deadline=deadline-external_window
     for i in range(0,len(pool),MODEL_BATCH):
-        if time.monotonic()+45>deadline:
-            stop_reason="Vaqt chegarasi; qolgan modellar keyingi tahlilda"
+        if time.monotonic()+45>exp_deadline:
+            stop_reason="Experiential navbati; boshqa provayderlarga vaqt ajratildi"
+            break
+        q=await refresh_free_quota(client,force=True)
+        if not q["available"]:
+            stop_reason=q.get("error") or "Experiential qoldig‘i tasdiqlanmadi"
             break
         batch=pool[i:i+MODEL_BATCH]
-        q=await refresh_free_quota(client,force=True)
-        if not q["available"] or q["remaining"]<quota_reserve(payload,system,batch):
-            stop_reason=q.get("error") or "Bepul token himoyasi: yangi so‘rov yuborilmadi"
+        while batch and q["remaining"]<quota_reserve(payload,system,batch):
+            batch=batch[:-1]
+        if not batch:
+            stop_reason="Experiential bepul token himoyasi"
             break
-        # Record before request; oldest-first scheduling survives restarts.
         for mid in batch:
             prior=attempted.get(mid,{})
             attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
         await asyncio.to_thread(persist,symbol)
         results=await asyncio.gather(*(ask(m) for m in batch))
-        await refresh_free_quota(client,force=True)
         votes.extend(results)
         for v in results:
             rec=attempted[v["model"]]
             rec.update(status="OK" if v.get("strategies") else v.get("billing") if v.get("billing")=="APPROVAL_REQUIRED" else "UNAVAILABLE",reason=v.get("reason",""),successes=rec.get("successes",0)+int(bool(v.get("strategies"))))
         if any(v.get("billing")=="APPROVAL_REQUIRED" or v.get("http_status")==429 for v in results):
-            stop_reason="API limitiga yetildi; qolgan modellar navbatda"
+            EXPLABS_RETRY_UNTIL=time.time()+300
+            stop_reason="Experiential limitiga yetildi; boshqa provayderlarga o‘tildi"
             break
+        if len(batch)<min(MODEL_BATCH,len(pool)-i):break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
-    # Extra verified free models share the same strategy parser and existing
-    # consensus threshold; no duplicate alias or automatic paid fallback.
+    # Healthy direct models first; use independent lanes in bounded parallel waves.
+    # Relays and generic routers remain Q&A-only; do not fabricate independent votes.
     already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
-    external_attempts=0
-    for route in external_vote_models():
-        mid=route["model"]
-        if model_identity(mid) in already_external:continue
-        if external_attempts>=3 or time.monotonic()+25>=deadline:break
-        external_attempts+=1
-        raw=await pro_pilot.external_raw(client,route["id"],messages,max_tokens=1500)
-        if not raw:continue
+    tried=set()
+    async def ask_external(route):
+        pid=route["id"];mid=route["model"]
         try:
+            raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=1500),timeout=min(20,max(1,deadline-time.monotonic())))
+            if not raw:return None
             response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
             result=parse(response,mid,"FREE")
-        except Exception:continue
-        result["provider"]=route["id"]
-        result["label"]=route["label"]+" · "+mid
-        votes.append(result)
-        already_external.add(model_identity(mid))
-    state["model_coverage"]["external_attempted"]=external_attempts
+        except asyncio.TimeoutError:return None
+        except Exception:
+            pro_pilot.RESULTS[pid]={"status":"OFFLINE","reason":"Invalid strategy response"}
+            pro_pilot.route_outcome(pid,False,format_error=True)
+            return None
+        result.update(provider=pid,label=route["label"]+" · "+mid)
+        return result
+    while time.monotonic()+3<deadline and len(tried)<8:
+        wave=[];lanes=set();identities=set()
+        for route in pro_pilot.available_routes(external_vote_models()):
+            pid=route["id"];identity=model_identity(route["model"]);lane=pro_pilot.provider_lane(pid)
+            if pid in tried or identity in already_external or identity in identities or lane in lanes:continue
+            wave.append(route);lanes.add(lane);identities.add(identity);tried.add(pid)
+            if len(wave)>=3 or len(tried)>=8:break
+        if not wave:break
+        for result in await asyncio.gather(*(ask_external(p) for p in wave)):
+            if result and model_identity(result["model"]) not in already_external:
+                votes.append(result);already_external.add(model_identity(result["model"]))
+    state["model_coverage"]["external_attempted"]=len(tried)
     state["model_coverage"]["external_answered"]=sum(bool(v.get("provider")) for v in votes)
     # Explicit owner-approved paid mode supplements free votes, or works alone.
     if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
@@ -1148,8 +1169,8 @@ async def tick(symbol):
                     actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
                     # SMART/ECO skip WAIT; MAX reviews WAIT only while quota is healthy.
                     selected=due if mode=="MAX_POWER" and not quota_high(q) else actionable
-                    if quota_high(q):
-                        # Reserve final 10% for aligned independent technical setups.
+                    if quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
+                        # Reserve final 10% only when no external free route is currently usable.
                         counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
                         selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
                     if not selected:
@@ -1429,14 +1450,14 @@ class LegacyAIInput(BaseModel):
 
 @app.post("/api/internal/legacy-ai")
 async def legacy_shared_ai(body:LegacyAIInput):
-    global LEGACY_AI_LAST, LEGACY_MANUAL_WAITERS
+    global LEGACY_AI_LAST, LEGACY_MANUAL_WAITERS, EXPLABS_RETRY_UNTIL
     if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
     base=BASE_CACHE.get(body.symbol)
     historical=(body.symbol=="XAU/USD" and not gold_session_open(time.time())) or not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
     if historical and not body.manual:
         raise HTTPException(409,"Market closed or stale; historical analysis only")
     # Parent lock serializes token reservation with the main AI engine.
-    if not STORE_OK or not ((body.experiential and EXPLABS and AI_SETTINGS["free"]) or any(p["enabled"] for p in pro_pilot.providers())):
+    if not STORE_OK or not AI_SETTINGS["free"] or not ((body.experiential and EXPLABS) or any(p["enabled"] for p in pro_pilot.providers())):
         raise HTTPException(429,"Shared free AI disabled")
     if not body.manual and (LEGACY_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25):
         raise HTTPException(429,"Automatic AI deferred")
@@ -1456,23 +1477,35 @@ async def legacy_shared_ai(body:LegacyAIInput):
         LEGACY_AI_LAST=time.monotonic()
         async with httpx.AsyncClient(timeout=18) as client:
             messages=[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}]
-            if body.experiential and EXPLABS and AI_SETTINGS["free"]:
+            deadline=time.monotonic()+28
+            async def try_experiential():
+                global EXPLABS_RETRY_UNTIL
+                if not body.experiential or not EXPLABS or EXPLABS_RETRY_UNTIL>time.time():return None
+                model=None
                 try:
                     await refresh_catalog(client)
-                    pool=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
-                    pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),m))
+                    pool=[m for m in choose_models(STATES[body.symbol],{}) if m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
+                    pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),))
                     q=await refresh_free_quota(client,force=True)
-                    if pool and q.get("available") and q["remaining"]>=len(body.prompt.encode("utf-8"))+8192:
-                        model=pool[0]
-                        try:
-                            resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=12)
-                            if resp.status_code==200:
-                                answer=resp.json()["choices"][0]["message"]["content"]
-                                if isinstance(answer,str) and answer.strip():return {"text":answer,"model":model,"provider":"experiential","historical":historical}
-                            COOLDOWN[model]=time.time()+300
-                        except Exception:COOLDOWN[model]=time.time()+300
-                except Exception:pass
-            raw=await pro_pilot.first_external(client,messages,max_tokens=1800,max_attempts=1)
+                    if not pool or not q.get("available") or q["remaining"]<len(body.prompt.encode("utf-8"))+8192:return None
+                    model=pool[0]
+                    resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=12)
+                    if resp.status_code==200:
+                        answer=resp.json()["choices"][0]["message"]["content"]
+                        if isinstance(answer,str) and answer.strip():return {"text":answer,"model":model,"provider":"experiential","historical":historical}
+                    if resp.status_code==429:EXPLABS_RETRY_UNTIL=time.time()+300
+                    COOLDOWN[model]=time.time()+300
+                except asyncio.CancelledError:
+                    if model:COOLDOWN[model]=time.time()+120
+                    raise
+                except Exception:
+                    if model:COOLDOWN[model]=time.time()+120
+                return None
+            try:
+                primary=await asyncio.wait_for(try_experiential(),timeout=10 if pro_pilot.available_routes(pro_pilot.providers()) else 24)
+            except asyncio.TimeoutError:primary=None
+            if primary:return primary
+            raw=await pro_pilot.first_external(client,messages,max_tokens=1800,max_attempts=4,deadline=deadline)
             if raw:return {**raw,"historical":historical}
             raise HTTPException(503,"No approved free AI provider responded")
     finally:LOCK.release()
