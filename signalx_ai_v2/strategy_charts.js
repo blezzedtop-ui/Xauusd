@@ -1,6 +1,5 @@
-/* SignalX strategy-only charts. Lightweight Charts v5, TradingView (Apache-2.0).
-   All candles and analysis coordinates are supplied by the authenticated server.
-   The original dashboard TradingView embed is not modified. */
+/* SignalX AI charts. KLineChart v9.8.12 (Apache-2.0).
+   The authenticated server supplies candles and analysis coordinates. No trading rules are changed. */
 (function(){
 'use strict';
 const $=id=>document.getElementById(id);
@@ -40,7 +39,7 @@ function applyLive(p){
  const a=current&&fresh?v.forming:null;
  const valid=Array.isArray(a)&&a.length===5&&a.every(finite)&&last&&a[0]>last.time&&a[3]<=Math.min(a[1],a[4])&&a[2]>=Math.max(a[1],a[4]);
  if(liveBarTime!==null&&(!valid||liveBarTime!==a[0])){candle.setData(bars);liveBarTime=null;}
- if(valid){if(liveBarTime===null&&p.symbol==='BTC/USD'&&v.missing_bars>0&&v.missing_bars<=300){const sec=frameSeconds(p.timeframe);for(let t=last.time+sec;t<a[0];t+=sec)candle.update({time:t});}candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});liveBarTime=a[0];}
+ if(valid){candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});liveBarTime=a[0];}
  $('lw-price').textContent=fmt(current&&fresh&&finite(v.price)?v.price:last?.close);
  if(p.market_closed){liveLabel('MARKET CLOSED',chartColors.muted);return;}
  if(!current){liveLabel('TARIXIY REJA',chartColors.muted);return;}
@@ -76,70 +75,101 @@ function refreshAITrend(p,L,fetcher,g){
 }
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
 function libraryLoad(){
- if(window.LightweightCharts)return Promise.resolve(window.LightweightCharts);
+ if(window.klinecharts)return Promise.resolve(window.klinecharts);
  if(!library)library=new Promise((resolve,reject)=>{
-   const tag=document.createElement('script');tag.src='/assets/lightweight-charts.js';tag.async=true;
-   tag.onload=()=>window.LightweightCharts?resolve(window.LightweightCharts):reject(Error('Kutubxona mavjud emas'));
+   const tag=document.createElement('script');tag.src='/assets/klinecharts.js';tag.async=true;
+   tag.onload=()=>window.klinecharts?resolve(window.klinecharts):reject(Error('KLineChart mavjud emas'));
    tag.onerror=()=>reject(Error('Grafik kutubxonasi yuklanmadi'));document.head.append(tag);
  }).catch(e=>{library=null;throw e;});
  return library;
 }
-class AnalysisPrimitive{
- constructor(){this.items=[];this.indices=new Map();this.att=null;this.views=[{zOrder:()=> 'normal',renderer:()=>({drawBackground:t=>this.paint(t,true),draw:t=>this.paint(t,false)})}];}
- attached(info){this.att=info;}
- detached(){this.att=null;}
- paneViews(){return this.views;}
- updateAllViews(){}
- setBars(bars){this.indices=new Map(bars.map((b,i)=>[b.time,i]));}
- setItems(items){this.items=items;this.att?.requestUpdate();}
- autoscaleInfo(from,to){
-   let low=Infinity,high=-Infinity;
-   for(const it of this.items){
-     if(!it.trendGroup||!finite(it.price)||!finite(it.price2))continue;
-     const a=this.indices.get(it.start),b=this.indices.get(it.end);
-     if(!finite(a)||!finite(b)||b<a||b<from||a>to)continue;
-     const at=x=>b===a?it.price:it.price+(it.price2-it.price)*(x-a)/(b-a);
-     const p=at(Math.max(a,from)),q=at(Math.min(b,to));low=Math.min(low,p,q);high=Math.max(high,p,q);
-   }
-   return finite(low)&&finite(high)?{priceRange:{minValue:low,maxValue:high}}:null;
+// Locked native overlays. The existing analysis pipeline remains the source of every level.
+let overlayRegistered=false;
+function registerAnalysisOverlays(L){
+ if(overlayRegistered)return;
+ const text=(x,y,t,color)=>({type:'text',attrs:{x,y,text:t,align:'left',baseline:'middle'},styles:{color,size:11,backgroundColor:'#0b1622dd',paddingLeft:3,paddingRight:3},ignoreEvent:true});
+ const line=(coordinates,color,size=1,style='solid')=>({type:'line',attrs:{coordinates},styles:{color,size,style,dashedValue:[5,4]},ignoreEvent:true});
+ L.registerOverlay({name:'signalx_level',totalStep:3,lock:true,needDefaultPointFigure:false,needDefaultXAxisFigure:false,needDefaultYAxisFigure:false,
+ createPointFigures:({coordinates:c,bounding:b,overlay:o})=>{
+  const it=o.extendData;if(!it||c.length<2)return [];
+  const a=c[0],z=c[1],x1=it.start==null?0:a.x,x2=it.end==null?b.width:z.x,y1=a.y,y2=it.kind==='slope'||it.kind==='zone'?z.y:a.y;
+  if(![x1,x2,y1,y2].every(finite))return [];
+  const left=Math.min(x1,x2),right=Math.max(x1,x2);if(right<0||left>b.width)return [];
+  const result=[];
+  if(it.kind==='zone'){
+   const x=Math.max(0,left),top=Math.min(y1,y2),w=Math.max(1,Math.min(b.width,right)-x);
+   result.push({type:'rect',attrs:{x,y:top,width:w,height:Math.max(1,Math.abs(y2-y1))},styles:{style:'stroke_fill',color:it.fill||'#e7c27018',borderColor:it.color,borderSize:1},ignoreEvent:true});
+   if(it.label&&top>=0&&top<b.height)result.push(text(Math.max(3,x+4),Math.min(b.height-7,top+9),it.label,it.color));
+  }else{
+   result.push(line([{x:x1,y:y1},{x:x2,y:y2}],it.color,it.width||1.2,it.dash?'dashed':'solid'));
+   if(it.label&&y2>=0&&y2<b.height){const t=it.label+(it.value?' '+fmt(it.price):'');result.push(text(Math.max(3,Math.min(b.width-t.length*6-8,x2-t.length*6-8)),Math.max(8,y2-8),t,it.color));}
+  }
+  return result;
+ }});
+ L.registerOverlay({name:'signalx_marker',totalStep:2,lock:true,needDefaultPointFigure:false,needDefaultXAxisFigure:false,needDefaultYAxisFigure:false,
+ createPointFigures:({coordinates:c,overlay:o})=>{
+  if(!c.length||!o.extendData)return [];const a=c[0],m=o.extendData,below=m.position==='belowBar',dy=below?1:-1;
+  const mark=m.shape==='circle'?{type:'circle',attrs:{x:a.x,y:a.y+dy*7,r:3},styles:{color:m.color},ignoreEvent:true}:{type:'polygon',attrs:{coordinates:[{x:a.x,y:a.y+dy*3},{x:a.x-5,y:a.y+dy*12},{x:a.x+5,y:a.y+dy*12}]},styles:{color:m.color,style:'fill'},ignoreEvent:true};
+  return [mark,text(a.x+5,a.y+dy*17,m.text,m.color)];
+ }});
+ L.registerOverlay({name:'signalx_ema',totalStep:2,lock:true,needDefaultPointFigure:false,needDefaultXAxisFigure:false,needDefaultYAxisFigure:false,
+ createPointFigures:({coordinates:c,overlay:o})=>c.length>1?[line(c,o.extendData?.color||'#e7c270')]:[]});
+ overlayRegistered=true;
+}
+function makeKlineAdapter(L,node){
+ registerAnalysisOverlays(L);
+ const native=L.init(node,{styles:'dark',timezone:'Asia/Tashkent'});
+ if(!native)throw Error('KLineChart init failed');
+ native.setTimezone('Asia/Tashkent');native.setPriceVolumePrecision(2,0);
+ native.setStyles({grid:{horizontal:{color:'#25364666'},vertical:{color:'#25364666'}},candle:{bar:{upColor:chartColors.green,downColor:chartColors.red,noChangeColor:chartColors.muted,upBorderColor:chartColors.green,downBorderColor:chartColors.red,upWickColor:chartColors.green,downWickColor:chartColors.red}},xAxis:{tickText:{color:'#b9c9da',size:11}},yAxis:{tickText:{color:'#b9c9da',size:11}}});
+ native.setOffsetRightDistance(56);
+ let data=[],closed=[],items=[],marks=[],ema=new Map(),observer=null;
+ const timeToIndex=new Map();
+ const normalize=b=>({timestamp:b.time*1000,open:b.open,high:b.high,low:b.low,close:b.close});
+ const point=(t,v)=>({timestamp:t*1000,value:v});
+ const add=(name,group,points,extendData,zLevel=0)=>native.createOverlay({name,groupId:group,lock:true,zLevel,points,extendData,onRightClick:()=>true},'candle_pane');
+ function rebuildLevels(){
+  native.removeOverlay({groupId:'signalx-levels'});
+  if(!closed.length)return;const first=closed[0].time,last=closed.at(-1).time;
+  for(const it of items){
+   const start=it.start??first,end=it.end??last;
+   if(!finite(it.price)||!timeToIndex.has(start)||!timeToIndex.has(end))continue;
+   const endPrice=it.kind==='line'?it.price:it.price2;if(!finite(endPrice))continue;
+   add('signalx_level','signalx-levels',[point(start,it.price),point(end,endPrice)],it,it.kind==='zone'?-1:1);
+  }
  }
- paint(target,background){
-   if(!this.att)return;
-   target.useMediaCoordinateSpace(({context:ctx,mediaSize:size})=>{
-     const xs=this.att.chart.timeScale(),series=this.att.series;
-     const X=t=>t==null?null:(this.indices.has(t)?xs.logicalToCoordinate(this.indices.get(t)):xs.timeToCoordinate(t));
-     const Y=p=>finite(p)?series.priceToCoordinate(p):null;
-     ctx.save();ctx.beginPath();ctx.rect(0,0,size.width,size.height);ctx.clip();
-     ctx.font='11px system-ui, sans-serif';ctx.textBaseline='middle';
-     for(const it of this.items){
-       if(background!== (it.kind==='zone'))continue;
-       const y=Y(it.price),y2=Y(it.price2);
-       if(y===null||!finite(y))continue;
-       const x1=it.start==null?0:X(it.start),x2=it.end==null?size.width:X(it.end);
-       if(x1===null||x2===null||!finite(x1)||!finite(x2))continue;
-       if(it.kind==='zone'){
-         if(y2===null||!finite(y2))continue;
-         const top=Math.min(y,y2),height=Math.max(2,Math.abs(y-y2)),left=Math.min(x1,x2),width=Math.max(2,Math.abs(x2-x1));
-         ctx.fillStyle=it.fill||'#e7c27018';ctx.fillRect(left,top,width,height);
-         ctx.strokeStyle=it.color;ctx.lineWidth=.7;ctx.strokeRect(left,top,width,height);
-         if(it.label&&top>=0&&top<size.height){ctx.fillStyle=it.color;ctx.fillText(it.label,Math.max(4,Math.min(size.width-70,left+5)),Math.max(9,top+9));}
-         continue;
-       }
-       const endY=it.kind==='slope'?y2:y;
-       if(endY===null||!finite(endY))continue;
-       ctx.beginPath();ctx.strokeStyle=it.color;ctx.lineWidth=it.width||1.2;ctx.setLineDash(it.dash?[5,4]:[]);
-       ctx.moveTo(x1,y);ctx.lineTo(x2,endY);ctx.stroke();ctx.setLineDash([]);
-       if(it.label&&(it.kind==='slope'?endY:y)>=0&&(it.kind==='slope'?endY:y)<=size.height){
-         const label=it.label+(it.value?' '+fmt(it.price):'');
-         const labelW=ctx.measureText(label).width+10;
-         const lx=it.kind==='slope'?Math.max(4,Math.min(size.width-labelW-3,x2-labelW)):Math.max(4,size.width-labelW-5);
-         const ly=Math.max(9,Math.min(size.height-9,endY-8));
-         ctx.fillStyle='#0b1622e8';ctx.fillRect(lx,ly-7,labelW,15);ctx.fillStyle=it.color;ctx.fillText(label,lx+5,ly);
-       }
-     }
-     ctx.restore();
-   });
+ function rebuildMarkers(){
+  native.removeOverlay({groupId:'signalx-markers'});
+  for(const m of marks){const bar=closed[timeToIndex.get(m.time)];if(!bar)continue;
+   add('signalx_marker','signalx-markers',[point(m.time,m.position==='belowBar'?bar.low:m.position==='aboveBar'?bar.high:bar.close)],m,3);
+  }
  }
+ function rebuildEMA(n){
+  const id='signalx-ema-'+n;native.removeOverlay({groupId:id});const e=ema.get(n);if(!e?.visible)return;
+  const pts=e.pts.filter(x=>timeToIndex.has(x.time)).map(x=>point(x.time,x.value));
+  if(pts.length>1)add('signalx_ema',id,pts,{color:e.color});
+ }
+ function setData(bars){
+  closed=bars.slice();data=bars.slice();timeToIndex.clear();closed.forEach((b,i)=>timeToIndex.set(b.time,i));
+  native.applyNewData(data.map(normalize),false);rebuildLevels();rebuildMarkers();for(const n of ema.keys())rebuildEMA(n);
+ }
+ function update(b){
+  // A missing interval is not represented by an invented OHLC candle.
+  if(![b.time,b.open,b.high,b.low,b.close].every(finite))return;
+  if(data.at(-1)?.time===b.time)data[data.length-1]=b;else if(!data.length||b.time>data.at(-1).time)data.push(b);else return;
+  native.updateData(normalize(b));
+ }
+ function range(){const r=native.getVisibleRange(),n=data.length;if(!n)return null;const a=data[Math.max(0,Math.min(n-1,Math.floor(r.from)))],b=data[Math.max(0,Math.min(n-1,Math.ceil(r.to)-1))];return a&&b?{from:a.time,to:b.time}:null;}
+ function setRange({from,to}){
+  if(!data.length||!finite(from)||!finite(to)||to<=from)return;
+  const w=node.clientWidth||600;native.setBarSpace(Math.max(1,Math.min(50,(w-75)/Math.max(1,to-from))));
+  if(to>=data.length-1)native.scrollToRealTime(0);else native.scrollToDataIndex(Math.max(0,Math.floor(to)-1),0);
+ }
+ const scale={getVisibleRange:range,setVisibleRange:r=>{const a=data.findIndex(b=>b.time>=r.from),b=data.findIndex(x=>x.time>=r.to);if(a>=0)setRange({from:a,to:b<0?data.length:b+1});},setVisibleLogicalRange:setRange,fitContent:()=>setRange({from:0,to:data.length+7}),applyOptions:()=>{}};
+ if(typeof ResizeObserver==='function'){observer=new ResizeObserver(()=>{if(node.clientWidth&&node.clientHeight)native.resize();});observer.observe(node);}
+ return {chart:{remove:()=>{observer?.disconnect();L.dispose(node);},timeScale:()=>scale,priceScale:()=>({applyOptions:()=>{}})},candle:{setData,update},
+ primitive:{setBars:()=>{},setItems:v=>{items=v;rebuildLevels();}},markerApi:{setMarkers:v=>{marks=v;rebuildMarkers();}},
+ emaSeries:[[20,'#e5b959'],[50,'#7ca8ff'],[200,'#c6a0f8']].map(([n,color])=>{const e={color,visible:false,pts:[]};ema.set(n,e);return [n,{applyOptions:o=>{e.visible=!!o.visible;},setData:pts=>{e.pts=pts;rebuildEMA(n);}}];})};
 }
 function clean(){
  if(chart){chart.remove();chart=null;}
@@ -149,13 +179,7 @@ function clean(){
 function leave(){generation++;stopLive();scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
- chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
- candle=chart.addSeries(L.CandlestickSeries,{upColor:chartColors.green,downColor:chartColors.red,borderVisible:false,wickUpColor:chartColors.green,wickDownColor:chartColors.red,priceFormat:{type:'price',precision:2,minMove:.01}});
- primitive=new AnalysisPrimitive();candle.attachPrimitive(primitive);
- markerApi=L.createSeriesMarkers(candle,[]);
- for(const [n,color] of [[20,'#e5b959'],[50,'#7ca8ff'],[200,'#c6a0f8']]){
-   emaSeries.push([n,chart.addSeries(L.LineSeries,{color,lineWidth:1,lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false,title:'EMA '+n,visible:false})]);
- }
+ ({chart,candle,primitive,markerApi,emaSeries}=makeKlineAdapter(L,node));
 }
 function barsOf(p){
  let prev=-Infinity;const result=[];
@@ -334,10 +358,10 @@ async function render(symbol,strategy,timeframe,fetcher){
  finally{if(g===generation){busy=false;retryTimer=setTimeout(()=>render(symbol,strategy,timeframe,fetcher),delay+100);}}
 }
 function init(){
- $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.LightweightCharts)draw(lastPayload,window.LightweightCharts);};
+ $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.klinecharts)draw(lastPayload,window.klinecharts);};
  $('lw-fit').onclick=()=>{trendAutoFit=false;if(chart){chart.priceScale('right').applyOptions({autoScale:true});chart.timeScale().fitContent();}};
  $('lw-all-trends').onclick=()=>{trendAutoFit=false;fitTrendlines();};
- $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.LightweightCharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
+ $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.klinecharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 window.SignalXStrategyChart={render,leave};

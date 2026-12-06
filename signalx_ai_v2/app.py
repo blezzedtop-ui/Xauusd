@@ -2439,6 +2439,14 @@ def technical_views_script():
 def strategy_chart_script():
     return FileResponse(ROOT/"strategy_charts.js",media_type="application/javascript")
 
+@app.get("/assets/klinecharts.js")
+def klinechart_script():
+    return FileResponse(ROOT/"vendor"/"klinecharts.min.js",media_type="application/javascript")
+
+@app.get("/assets/klinecharts-license")
+def klinechart_license():
+    return FileResponse(ROOT/"vendor"/"KLINECHARTS_LICENSE",media_type="text/plain")
+
 @app.get("/assets/lightweight-charts.js")
 def lightweight_chart_script():
     return FileResponse(ROOT/"vendor"/"lightweight-charts.standalone.production.js",media_type="application/javascript")
