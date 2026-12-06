@@ -313,3 +313,13 @@ assert "renderBookOpenAI" not in legacy_js
 assert 'data-page="legacy-book"' not in Path(__file__).with_name("index.html").read_text(encoding="utf-8")
 assert "_autotrade_source_excluded(body.source)" in legacy_source
 print("Book + OpenAI disabled; no UI, generation or new module history writes.")
+
+# All eligible models are tested once, including siblings sharing a provider lane.
+groups=pro_pilot.probe_groups([{"id":x,"eligible":True} for x in ("groq","groq_qwen","oneaiapikey","oneai_qwen","gemini")]+[{"id":"zai","eligible":False}])
+assert [[x["id"] for x in g] for g in groups]==[["groq","groq_qwen"],["oneaiapikey","oneai_qwen"],["gemini"]]
+with patch.dict(pro_pilot.PROBE_HISTORY,{"groq":{"model":"old","status":"ONLINE"}},clear=True),patch.dict(pro_pilot.RESULTS,{},clear=True):
+    assert pro_pilot.last_test_for("groq","new") is None
+    assert pro_pilot.last_test_for("groq","old")["status"]=="ONLINE"
+assert "BATCH_MODEL_PROBE" in app_text and "claim_explabs_probe" in app_text
+assert "experiential_probes" in model_html
+print("Batch free model diagnostics: eligible-only lane grouping, model identity and display checks passed.")
