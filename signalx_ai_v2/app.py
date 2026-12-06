@@ -1427,9 +1427,12 @@ async def legacy_shared_ai(body:LegacyAIInput):
     if historical and not body.manual:
         raise HTTPException(409,"Market closed or stale; historical analysis only")
     # Parent lock serializes token reservation with the main AI engine.
-    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"] or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25:
+    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"] or (LOCK.locked() and not body.manual) or time.monotonic()-LEGACY_AI_LAST<25:
         raise HTTPException(429,"Shared AI busy or disabled")
-    async with LOCK:
+    try:await asyncio.wait_for(LOCK.acquire(),timeout=8 if body.manual else .2)
+    except asyncio.TimeoutError:raise HTTPException(429,"Shared AI busy; retry later")
+    try:
+        if time.monotonic()-LEGACY_AI_LAST<25:raise HTTPException(429,"Shared AI cooldown")
         LEGACY_AI_LAST=time.monotonic()
         async with httpx.AsyncClient(timeout=18) as client:
             await refresh_catalog(client)
@@ -1450,6 +1453,7 @@ async def legacy_shared_ai(body:LegacyAIInput):
             except HTTPException:raise
             except Exception:raise HTTPException(503,"Shared provider response unavailable")
             finally:await refresh_free_quota(client,force=True)
+    finally:LOCK.release()
 
 @app.get("/api/health")
 def health():
