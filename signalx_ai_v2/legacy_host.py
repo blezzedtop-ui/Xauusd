@@ -144,12 +144,11 @@ def page_html(html,embedded=False,selected="XAU/USD"):
         banner="""<style>.sidebar,.sx-sidebar-overlay,.topbar,#sxSidebarOverlay{display:none!important}main.main{margin-left:0!important;width:100%!important;max-width:none!important;padding:12px!important}body{min-width:0!important;overflow-x:hidden!important}.layout,.workspace{grid-template-columns:minmax(0,1fr)!important;margin-left:0!important}</style>
 <script>
 (function(){
-const allowed=new Set(["overview","signalEngineSection","signalSection","smartAnalysisSection","algotradeSection","book","aiFallbackSection","calendarSection","mt5Section","historySection","chartSection","analysisSection","classicSection","snrSection","trendLineSection","ictSection","mtfSection","aiQaSection","signalsSection","sessionsSection","activeSessionsSection"]);
+const allowed=new Set(["overview","signalEngineSection","signalSection","smartAnalysisSection","algotradeSection","aiFallbackSection","calendarSection","mt5Section","historySection","chartSection","analysisSection","classicSection","snrSection","trendLineSection","ictSection","mtfSection","aiQaSection","signalsSection","sessionsSection","activeSessionsSection"]);
 let desired=new URLSearchParams(location.search).get("section")||"overview",tries=0,timer=null;
 function select(id){if(!allowed.has(id))return;desired=id;tries=0;clearTimeout(timer);activate();}
 function activate(){if(typeof openSection!=="function"||typeof IS_ADMIN==="undefined"||!IS_ADMIN){if(++tries<60)timer=setTimeout(activate,500);return;}
- if(desired==="book"){openSection("overview");if(typeof loadMain==="function")loadMain(false).catch(()=>{});}
- else openSection(desired);
+ openSection(desired);
 }
 window.addEventListener("message",e=>{if(e.origin===location.origin&&e.source===parent&&e.data?.type==="signalx-pro-navigate")select(e.data.section)});
 select(desired);
@@ -162,6 +161,7 @@ select(desired);
 async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale=False,provider_catalog=None,experiential_configured=False,experiential_enabled=False):
     method=request.method.upper();path=path.lstrip("/")
     if selected not in SYMBOLS:return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
+    if path.lower().startswith("api/v1/book-openai-analysis"):return JSONResponse({"detail":"Book + OpenAI disabled"},status_code=410)
     if not permitted(path,method):
         return JSONResponse({"detail":"PRO: real MT5/AutoTrade va eski autentifikatsiya bloklangan; umumiy SignalX sessiyasi ishlatiladi."},status_code=403)
     if method=="POST" and (market_closed or market_stale) and path.startswith(("api/v1/signals/","api/v2/signal-history/")):
@@ -174,6 +174,8 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
     if method=="POST":
         try:body=json.loads(raw) if raw else {}
         except ValueError:return JSONResponse({"detail":"Invalid JSON"},status_code=400)
+        if isinstance(body,dict) and path=="api/v1/signals/record-module" and "book" in str(body.get("source","")).lower() and "openai" in str(body.get("source","")).lower():
+            return JSONResponse({"detail":"Book + OpenAI signals disabled"},status_code=410)
         if not isinstance(body,dict) or (body.get("symbol") and body["symbol"]!=selected) or (request.query_params.get("symbol") and request.query_params["symbol"]!=selected):
             return JSONResponse({"detail":"Instrument mismatch"},status_code=400)
     headers={"Authorization":"Bearer "+INTERNAL_AUTH,"X-SignalX-Symbol":selected}
@@ -235,7 +237,7 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
     if method=="GET" and path.startswith("api/v1/") and "application/json" in ct and r.status_code==200:
         try:
             data=r.json()
-            if isinstance(data,dict) and path.startswith(("api/v1/analysis/","api/v1/quote/","api/v1/candles/","api/v1/pivots/","api/v1/multi-timeframe/","api/v1/book-openai-analysis/","api/v1/signals/","api/v1/snr/","api/v1/ai-smart-analysis/","api/v1/ict/","api/v1/trend-lines/","api/v1/algotrade/","api/v1/ai-signals/")):
+            if isinstance(data,dict) and path.startswith(("api/v1/analysis/","api/v1/quote/","api/v1/candles/","api/v1/pivots/","api/v1/multi-timeframe/","api/v1/signals/","api/v1/snr/","api/v1/ai-smart-analysis/","api/v1/ict/","api/v1/trend-lines/","api/v1/algotrade/","api/v1/ai-signals/")):
                 data["market_closed"]=market_closed;data["stale"]=market_stale
                 data["data_source"]="Twelve Data · closed OHLC"
                 if data.get("provider")=="TradingView":data["provider"]="Twelve Data"
