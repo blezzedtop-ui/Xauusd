@@ -102,3 +102,18 @@ assert all(x["time"] in {b[0] for b in report["charts"]["M5"]["bars"]} for x in 
 assert build_views({"M30":rows[:20],"M5":base},{"M30":0,"M5":0}) is None
 json.dumps(report,allow_nan=False)
 print("Technical Views report, level order, aligned M5 and indicators passed.")
+
+# Research-only trade simulator: next-bar entry, stop first on dual hit,
+# cost deduction and no future data at signal generation.
+from research_backtest import simulate,run_research,direction_gate
+test_base=[[i*300,100.0,100.0,100.0,100.0] for i in range(1,20)]
+test_base[3]=[1200,100.0,104.0,96.0,100.0]
+m=simulate([(600,"BUY",1.0)],test_base,"XAU/USD",0,6000)
+assert m["trades"]==1 and m["net_r"]<0 and m["wins"]==0
+m=simulate([],test_base,"BTC/USD",0,6000)
+assert m["trades"]==0 and m["win_rate"] is None
+assert direction_gate("continuation",[],{"M5":{"trend":"BUY"},"H1":{"trend":"BUY"},"H4":{"trend":"SELL"}},"M5",("H1","H4"))=="BUY"
+assert direction_gate("reversal",[],{"M5":{"trend":"BUY"},"H1":{"trend":"BUY"},"H4":{"trend":"SELL"}},"M5",("H1","H4"))=="WAIT"
+# Short histories remain explicitly insufficient.
+assert run_research("BTC/USD",{"M5":test_base},{},{"M5":300},lambda f:("H1","H4"),ns["features"],ns["strategy_set"])["status"]=="insufficient"
+print("Research backtest safety and simulation tests passed.")
