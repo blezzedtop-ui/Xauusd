@@ -1533,9 +1533,9 @@ async def td_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
             response.raise_for_status()
             data = response.json()
     except httpx.HTTPError as exc:
-        raise MarketDataError(f"Twelve Data request failed: {exc}") from exc
+        raise MarketDataError(f"Twelve Data request failed: HTTP {exc.response.status_code}" if isinstance(exc,httpx.HTTPStatusError) else f"Twelve Data request failed: {type(exc).__name__}") from None
     if isinstance(data, dict) and data.get("status") == "error":
-        raise MarketDataError(data.get("message", "Twelve Data returned an error"))
+        raise MarketDataError("Twelve Data returned error code " + str(data.get("code", "unknown")))
     return data
 
 
@@ -1845,8 +1845,7 @@ async def fetch_yahoo_price(symbol: str) -> float:
     return float(rows[-1]["close"])
 
 async def get_chart_history(symbol: str, interval: str, days: int = 31) -> tuple[list[dict[str, Any]], str, str | None]:
-    data=await fetch_tradingview_candles(symbol,interval,min(CANDLE_LIMIT,TRADINGVIEW_BARS))
-    return data,"tradingview",f"TradingView {tv_symbol_for(symbol)} chart series"
+    return await market_bars(symbol, interval, min(CANDLE_LIMIT,TRADINGVIEW_BARS))
 
 
 def _tv_session(prefix: str) -> str:
@@ -2041,14 +2040,57 @@ def demo_candles() -> list[dict[str, Any]]:
     return out
 
 
+TD_FALLBACK_CACHE = {}
+TD_FALLBACK_LOCK = asyncio.Lock()
+TD_FALLBACK_REQUESTS = []
+TV_FALLBACK_UNTIL = {}
+
+async def _td_cached_bars(symbol: str, interval: str, limit: int):
+    key = (clean_symbol(symbol), validate_interval(interval))
+    async with TD_FALLBACK_LOCK:
+        now = asyncio.get_running_loop().time()
+        cached = TD_FALLBACK_CACHE.get(key)
+        ttl = max(75, min(1800, TIMEFRAME_SECONDS[key[1]] // 2))
+        if cached and now - cached[0] < ttl:
+            return cached[1][-limit:]
+        TD_FALLBACK_REQUESTS[:] = [t for t in TD_FALLBACK_REQUESTS if now-t < 60]
+        if len(TD_FALLBACK_REQUESTS) >= 7:
+            raise MarketDataError("Twelve Data local request budget reached")
+        TD_FALLBACK_REQUESTS.append(now)
+        data = await fetch_twelvedata_candles(key[0], key[1], 500)
+        TD_FALLBACK_CACHE[key] = (asyncio.get_running_loop().time(), data)
+        return data[-limit:]
+
+async def market_bars(symbol: str, interval: str, limit: int):
+    key = (clean_symbol(symbol), validate_interval(interval))
+    now = asyncio.get_running_loop().time()
+    if now >= TV_FALLBACK_UNTIL.get(key, 0) or not TWELVE_DATA_API_KEY:
+        try:
+            rows = await fetch_tradingview_candles(key[0], key[1], limit, allow_stale=False)
+            if rows:
+                return rows, "tradingview-live", f"TradingView {tv_symbol_for(symbol)} chart series"
+        except Exception:
+            pass
+        TV_FALLBACK_UNTIL[key] = now + 90
+    if TWELVE_DATA_API_KEY:
+        try:
+            rows = await _td_cached_bars(key[0], key[1], limit)
+            if rows:
+                return rows, "twelvedata-fallback", "Twelve Data OHLC; latest available candle, not a live tick"
+        except Exception as exc:
+            import logging
+            logging.getLogger("uvicorn.error").warning("Twelve Data fallback %s %s: %s", key[0], key[1], str(exc)[:160] if isinstance(exc, MarketDataError) else type(exc).__name__)
+            raise MarketDataError("Twelve Data candle unavailable: " + (str(exc)[:160] if isinstance(exc,MarketDataError) else type(exc).__name__)) from None
+    raise MarketDataError("Market candles unavailable")
+
 async def fetch_live_price_any(symbol: str, interval: str = DEFAULT_INTERVAL) -> tuple[float, str]:
     """Return the latest close from the exact TradingView chart series used by analysis."""
     key=clean_symbol(symbol); now=asyncio.get_running_loop().time()
     cached=LIVE_PRICE_CACHE.get(key)
     if cached and now-cached[0]<1.0:return cached[1],cached[2]
-    bars=await fetch_tradingview_candles(symbol,interval,2)
-    if not bars: raise MarketDataError("TradingView returned no live candle")
-    price=float(bars[-1]["close"]); source=f"TradingView {tv_symbol_for(symbol)} chart series"
+    bars, mode, source = await market_bars(symbol, interval, 2)
+    if not bars: raise MarketDataError("Market candles unavailable")
+    price=float(bars[-1]["close"])
     LIVE_PRICE_CACHE[key]=(now,price,source); return price,source
 
 def merge_live_price_into_candles(candles: list[dict[str, Any]], interval: str, price: float) -> list[dict[str, Any]]:
@@ -2085,14 +2127,12 @@ async def get_candles(symbol: str, interval: str, limit: int) -> tuple[list[dict
     """
     key = clean_symbol(symbol)
     interval = validate_interval(interval)
-    data = await fetch_tradingview_candles(key, interval, max(31, min(limit, 260)), allow_stale=False)
-    if not data:
-        raise MarketDataError(f"TradingView {tv_symbol_for(key)} returned no fresh candles")
-    return data[-limit:], "tradingview-live", f"TradingView {tv_symbol_for(key)} live chart series"
+    data, mode, source = await market_bars(key, interval, max(31, min(limit, 500)))
+    return data[-limit:], mode, source
 
 
 async def get_pivot_reference(symbol: str) -> tuple[dict[str, float], str | None]:
-    data=await fetch_tradingview_candles(symbol,"1day",5)
+    data, _, _ = await market_bars(symbol, "1day", 5)
     if not data: raise MarketDataError("TradingView daily candles unavailable for pivot")
     base=data[-2] if len(data)>=2 else data[-1]
     return {"high":float(base["high"]),"low":float(base["low"]),"close":float(base["close"])},None
@@ -3714,22 +3754,22 @@ async def candles_endpoint(symbol: str, interval: str = Query(DEFAULT_INTERVAL),
     """Canonical candle endpoint: TradingView/OANDA only."""
     interval = validate_interval(interval)
     try:
-        rows = await fetch_tradingview_candles(clean_symbol(symbol), interval, limit)
+        rows, source_mode, source = await market_bars(clean_symbol(symbol), interval, limit)
         if not rows:
             raise MarketDataError("TradingView returned no candles")
         return {
             "ok": True,
             "symbol": clean_symbol(symbol),
             "interval": interval,
-            "mode": "live",
-            "provider": "TradingView",
-            "source": tv_symbol_for(symbol),
+            "mode": "live" if source_mode == "tradingview-live" else source_mode,
+            "provider": "TradingView" if source_mode == "tradingview-live" else "Twelve Data",
+            "source": tv_symbol_for(symbol) if source_mode == "tradingview-live" else source,
             "candles": rows,
             "candle": rows[-1],
             "warning": None,
         }
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"TradingView candles unavailable: {exc}")
+        raise HTTPException(status_code=503, detail=f"Market candles unavailable: {exc}")
 
 
 @app.get("/api/v1/book-openai-analysis/{symbol:path}")
@@ -3751,16 +3791,16 @@ async def quote(symbol: str, interval: str = Query(DEFAULT_INTERVAL)) -> dict[st
     symbol = clean_symbol(symbol)
     interval = validate_interval(interval)
     try:
-        price, source = await fetch_live_price_any(symbol, interval)
-        bars = await fetch_tradingview_candles(symbol, interval, 2)
-        ts = int(bars[-1]["time"]) if bars else int(datetime.now(timezone.utc).timestamp())
+        bars, source_mode, source = await market_bars(symbol, interval, 2)
+        price = float(bars[-1]["close"])
+        ts = int(bars[-1]["time"])
         return {
-            "symbol": symbol, "price": round(float(price), 4), "mode": "live",
+            "symbol": symbol, "price": round(float(price), 4), "mode": "live" if source_mode == "tradingview-live" else source_mode,
             "provider": source, "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
-            "source": tv_symbol_for(symbol),
+            "source": tv_symbol_for(symbol) if source_mode == "tradingview-live" else "Twelve Data",
         }
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="TradingView live quote unavailable: " + str(exc))
+        raise HTTPException(status_code=503, detail="Market quote unavailable: " + str(exc))
 
 
 @app.get("/api/v1/pivots/{symbol:path}")
