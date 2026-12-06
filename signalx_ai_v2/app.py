@@ -1551,15 +1551,15 @@ def live_health_window(now,elapsed):
     for symbol,m in LIVE_METRICS.items():
         q=LIVE_QUOTES.get(symbol)
         age=round(max(0,now-q["timestamp"]),2) if q else None
-        state=LIVE_STATUS.get(symbol,"CONNECTING")
-        if symbol=="XAU/USD" and not gold_session_open(now):state="MARKET_CLOSED"
-        elif state=="STREAMING":state="LIVE" if age is not None and age<=30 else "DELAYED"
+        state=live_feed_status(symbol,q,now)
         result[symbol]={"status":state,"window_seconds":round(elapsed,1),
             "accepted_ticks":m.get("accepted",0),"fresh_ticks":m.get("fresh",0),
             "stale_ticks":m.get("stale",0),"timestamp_advances":m.get("advances",0),
             "price_changes":m.get("price_changes",0),"last_tick_age_seconds":age,
             "max_provider_gap_seconds":m.get("max_gap",0),
-            "last_tick_timestamp":q["timestamp"] if q else None}
+            "last_tick_timestamp":q["timestamp"] if q else None,
+            "arrival_age_seconds":round(max(0,now-q.get("received_at",q["timestamp"])),2) if q else None,
+            "minute_precision":bool(q and q.get("minute_precision"))}
         for key in ("accepted","fresh","stale","advances","price_changes","max_gap"):m[key]=0
     return result
 
@@ -1581,7 +1581,15 @@ def record_live_tick(event,now):
     if symbol=="XAU/USD" and not gold_session_open(t):return False
     prev=LIVE_QUOTES.get(symbol)
     if prev and t<prev["timestamp"]:return False
-    LIVE_QUOTES[symbol]={"price":p,"timestamp":t}
+    # The provider sometimes emits different prices at the same minute
+    # timestamp. Preserve that timestamp; never replace it with server time.
+    changed=not prev or t>prev["timestamp"] or p!=prev["price"]
+    minute_evidence=t%60==0 and bool(prev) and prev["timestamp"]%60==0 and (
+        (t==prev["timestamp"] and p!=prev["price"]) or
+        (prev.get("minute_precision",False) and (t==prev["timestamp"] or t-prev["timestamp"]==60)))
+    LIVE_QUOTES[symbol]={"price":p,"timestamp":t,"received_at":now,
+        "last_change_at":now if changed else prev.get("last_change_at",now),
+        "minute_precision":minute_evidence}
     LIVE_STATUS[symbol]="STREAMING"
     minute=t//60*60;bins=LIVE_MINUTES[symbol]
     if minute in bins:
@@ -1591,16 +1599,31 @@ def record_live_tick(event,now):
         if k<minute-172800:del bins[k]
     return True
 
+def live_feed_status(symbol,q,now):
+    state=LIVE_STATUS.get(symbol,"CONNECTING")
+    if symbol=="XAU/USD" and not gold_session_open(now):return "MARKET_CLOSED"
+    if state!="STREAMING" or not q:return state
+    age=max(0,now-q["timestamp"])
+    arrival_age=max(0,now-q.get("received_at",q["timestamp"]))
+    if arrival_age>10:return "DELAYED"
+    if q.get("minute_precision"):
+        # Fresh messages with changing prices and minute-granularity timestamps.
+        # This is streaming, not proof of exchange-level real-time latency.
+        if age<=65 and now-q.get("last_change_at",q["timestamp"])<=10:return "STREAMING_MINUTE"
+        return "DELAYED"
+    return "LIVE" if age<=30 else "DELAYED"
+
 def live_chart_snapshot(symbol,frame,feed,now):
     result={"symbol":symbol,"timeframe":frame,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
     if symbol=="XAU/USD" and not gold_session_open(now):
         result["status"]="MARKET_CLOSED";return result
     q=LIVE_QUOTES.get(symbol)
     if not q:return result
-    if now-q["timestamp"]>30 or result["status"]!="STREAMING":
-        result["status"]="DELAYED" if result["status"]=="STREAMING" else result["status"]
-        return result
-    result.update(status="LIVE",price=q["price"],timestamp=q["timestamp"])
+    status=live_feed_status(symbol,q,now)
+    result.update(status=status,timestamp=q["timestamp"],provider_age_seconds=round(max(0,now-q["timestamp"]),1),
+                  arrival_age_seconds=round(max(0,now-q.get("received_at",q["timestamp"])),1))
+    if status not in ("LIVE","STREAMING_MINUTE"):return result
+    result.update(price=q["price"])
     rows=feed.get("bars",[]);closed=feed.get("close")
     sec=TIMEFRAMES[frame][1]
     if not rows or not closed or sec>86400:return result

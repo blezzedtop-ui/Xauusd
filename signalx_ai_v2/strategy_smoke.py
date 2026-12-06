@@ -524,7 +524,7 @@ print("Trendline 2000-candle history: overlap merge, cap, global geometry and la
 
 # Live display is isolated from signal and execution data.
 live_ns={"math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
-live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot")]
+live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot","live_feed_status")]
 exec(compile(ast.Module(body=live_nodes,type_ignores=[]),"live_chart","exec"),live_ns)
 record=live_ns["record_live_tick"];snapshot=live_ns["live_chart_snapshot"]
 start=1800000000
@@ -547,7 +547,7 @@ print("Live chart display: real tick OHLC, countdown, stale rejection, closed ma
 
 # Real-time health telemetry distinguishes continuing updates from repeated/stale ticks.
 health_ns={"LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_QUOTES":{},"LIVE_STATUS":{"BTC/USD":"STREAMING","XAU/USD":"CONNECTING"},"gold_session_open":lambda t:False}
-health_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("observe_live_tick","live_health_window")]
+health_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("observe_live_tick","live_health_window","live_feed_status")]
 exec(compile(ast.Module(body=health_nodes,type_ignores=[]),"health","exec"),health_ns)
 observe=health_ns["observe_live_tick"];health=health_ns["live_health_window"]
 for t,p,now in [(100,1000,100),(100,1000,101),(105,1001,106),(106,1002,140)]:
@@ -597,3 +597,22 @@ assert all(c["start"]>=local_window_rows[-400][0] for c in local_window_candidat
 assert any(c["start"]<local_window_rows[-100][0] for c in local_window_candidates)
 assert_chart_geometry(local_window_rows,local_window_candidates)
 print("Local 400-candle search: older valid swings discovered; strict geometry preserved.")
+
+# Minute-stamped stream: continuously changing prices must stay visible
+# throughout the provider minute without accepting a frozen or old stream.
+live_ns["LIVE_QUOTES"].clear()
+live_ns["LIVE_MINUTES"]["BTC/USD"].clear()
+for offset,p in [(1,101),(20,103),(35,99),(50,105)]:
+    assert record({"event":"price","symbol":"BTC/USD","timestamp":start,"price":p},start+offset)
+q=snapshot("BTC/USD","M30",feed,start+51)
+assert q["status"]=="STREAMING_MINUTE" and q["forming"]==[start,101,105,99,105]
+assert q["provider_age_seconds"]==51 and q["arrival_age_seconds"]==1
+assert snapshot("BTC/USD","M30",feed,start+62)["status"]=="DELAYED"
+assert record({"event":"price","symbol":"BTC/USD","timestamp":start,"price":105},start+63)
+assert snapshot("BTC/USD","M30",feed,start+63)["status"]=="DELAYED"
+assert record({"event":"price","symbol":"BTC/USD","timestamp":start,"price":106},start+66)
+assert snapshot("BTC/USD","M30",feed,start+66)["status"]=="DELAYED"
+assert record({"event":"price","symbol":"BTC/USD","timestamp":start+60,"price":107},start+67)
+assert snapshot("BTC/USD","M30",feed,start+68)["status"]=="STREAMING_MINUTE"
+assert json.dumps(feed)==original
+print("Minute-stamped live stream: changing quotes remain visible; stale, frozen and disconnected feed stays blocked.")
