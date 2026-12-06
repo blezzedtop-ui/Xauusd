@@ -1,7 +1,7 @@
 """SignalX PRO pilot: independent legacy-inspired analysis and bounded AI validation.
 No order submission, legacy database, background AI requests or paid fallback.
 """
-import os, json, math, time
+import os, json, math, time, asyncio, datetime as dt
 
 def algo_report(tf,fs):
     """Adapt legacy H4/H1/M15/M5 ICT confirmation to the current closed-bar feed."""
@@ -64,6 +64,61 @@ RESULTS={}
 NEXT_CALL={}
 IN_FLIGHT=set()
 ONEAI_CURSOR=0
+# Published plan limits are not account-specific remaining balances.
+FREE_PLAN_LIMITS={
+ "oneaiapikey":{"tokens_day":3000000,"request_credits_day":100},
+ "seek100":{"tokens_day":100000000},
+ "groq":{"tokens_day":200000,"requests_day":1000,"tokens_minute":8000,"requests_minute":30},
+ "groq_qwen":{"tokens_day":200000,"requests_day":1000,"tokens_minute":8000,"requests_minute":30},
+ "openrouter":{"requests_day_base":50},
+ "sensenova":{"requests_5h":1500},
+ "gemini":{},"zai":{}
+}
+USAGE_RECORDER=None
+USAGE_CACHE={}
+USAGE_READY=False
+USAGE_TRACKING_SINCE=None
+
+def usage_group(pid):
+    return "oneaiapikey" if pid in ONEAI_IDS else pid
+
+def response_tokens(body):
+    if not isinstance(body,dict):return None
+    for block,key in (("usage","total_tokens"),("usageMetadata","totalTokenCount")):
+        value=body.get(block,{})
+        n=value.get(key) if isinstance(value,dict) else None
+        if type(n) is int and n>=0:return n
+    return None
+
+def usage_day():
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+def quota_rows():
+    groups={}
+    for p in providers():
+        if not p["configured"]:continue
+        gid=usage_group(p["id"])
+        row=groups.setdefault(gid,{"id":gid,"label":"One AI API Key · shared" if gid=="oneaiapikey" else p["label"],"models":[],"enabled":False,"limits":FREE_PLAN_LIMITS.get(gid,{}),"local":None})
+        row["models"].append(p["model"])
+        row["enabled"]|=p["enabled"]
+    day=usage_day()
+    for gid,row in groups.items():
+        if USAGE_READY:
+            row["local"]=USAGE_CACHE.get((day,gid),{"requests":0,"success":0,"tokens":0,"missing_tokens":0})
+    return {"day":day,"tracking_since":USAGE_TRACKING_SINCE,"available":USAGE_READY,"rows":list(groups.values())}
+
+async def record_usage(pid,day,status,tokens):
+    global USAGE_READY
+    if USAGE_RECORDER is None:return
+    try:
+        row=await asyncio.to_thread(USAGE_RECORDER,day,usage_group(pid),status,tokens)
+        if row:
+            key=(day,usage_group(pid))
+            if row["requests"]>=USAGE_CACHE.get(key,{}).get("requests",0):USAGE_CACHE[key]=row
+    except Exception:
+        # Telemetry must never turn a valid model response into a failed trade vote.
+        USAGE_READY=False
+
 
 def provider_lane(pid):
     return "oneaiapikey" if pid in ONEAI_IDS else "groq" if pid=="groq_qwen" else pid
@@ -103,6 +158,7 @@ async def external_raw(client,pid,messages,max_tokens=1500):
     if lane in IN_FLIGHT or NEXT_CALL.get(lane,0)>time.monotonic():return None
     IN_FLIGHT.add(lane)
     NEXT_CALL[lane]=time.monotonic()+15
+    attempted=False;status=0;tokens=None;day=usage_day()
     try:
         if pid in ONEAI_IDS:
             catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
@@ -111,16 +167,19 @@ async def external_raw(client,pid,messages,max_tokens=1500):
             if model not in ids or model.removesuffix(":free") in ids:
                 RESULTS[pid]={"status":"BLOCKED_FREE_POLICY","reason":"Free-only model not verified; priced twin blocked"}
                 return None
+        attempted=True
         if pid=="gemini":
             from urllib.parse import quote
             response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+quote(model,safe="")+":generateContent",headers={"x-goog-api-key":key},json={"contents":[{"parts":[{"text":"\n".join(x["content"] for x in messages)}]}],"generationConfig":{"maxOutputTokens":max_tokens}},timeout=15)
         else:
             response=await client.post(url+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":messages,"max_tokens":max_tokens},timeout=15)
+        status=response.status_code
         if response.status_code!=200:
             RESULTS[pid]={"status":"LIMITED" if response.status_code==429 else "OFFLINE","http_status":response.status_code}
             NEXT_CALL[lane]=time.monotonic()+300
             return None
         body=response.json()
+        tokens=response_tokens(body)
         answer="".join(x.get("text","") for x in body["candidates"][0]["content"]["parts"]) if pid=="gemini" else body["choices"][0]["message"]["content"]
         if not isinstance(answer,str) or not answer.strip():raise ValueError("empty response")
         RESULTS[pid]={"status":"ONLINE","model":model}
@@ -131,6 +190,7 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         return None
     finally:
         IN_FLIGHT.discard(lane)
+        if attempted:await record_usage(pid,day,status,tokens)
 
 async def first_external(client,messages,max_tokens=1500,max_attempts=2):
     global ONEAI_CURSOR
