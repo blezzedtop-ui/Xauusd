@@ -323,3 +323,38 @@ with patch.dict(pro_pilot.PROBE_HISTORY,{"groq":{"model":"old","status":"ONLINE"
 assert "BATCH_MODEL_PROBE" in app_text and "claim_explabs_probe" in app_text
 assert "experiential_probes" in model_html
 print("Batch free model diagnostics: eligible-only lane grouping, model identity and display checks passed.")
+
+# Independent chart groups: synthetic alternating major/minor structures.
+chart_ns={"math":math,"json":json}
+chart_nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in ("chart_line_candidates","parse_chart_ai")) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CHART_LINE_GROUPS" for t in n.targets))]
+exec(compile(ast.Module(body=chart_nodes,type_ignores=[]),"chart_groups","exec"),chart_ns)
+groups=chart_ns["CHART_LINE_GROUPS"]
+for symbol in ("XAU/USD","BTC/USD"):
+    for seconds in (300,900,1800,3600,14400,86400):
+        rows=[]
+        for i in range(200):
+            center=1000+(i*.7 if i<90 else 63-(i-90)*.8 if i<145 else 19+(i-145)*.4)
+            c=center+8*math.sin(i*math.pi/7)
+            rows.append([1700000000+i*seconds,c,c+1,c-1,c])
+        candidates=chart_ns["chart_line_candidates"](rows,symbol)
+        assert set(c["group"] for c in candidates)==set(groups), (symbol,seconds)
+        by_time={b[0]:b for b in rows}
+        selected={g:next(c["id"] for c in candidates if c["group"]==g) for g in groups}
+        chosen=chart_ns["parse_chart_ai"](json.dumps({"selected":selected}),candidates)
+        assert len(chosen)==4
+        for c in chosen:
+            assert c["start"]<c["anchor2"]<=c["end"]
+            field=3 if c["up"] else 2
+            assert c["price"]==by_time[c["start"]][field]
+            assert c["anchor2_price"]==by_time[c["anchor2"]][field]
+            assert (c["anchor2_price"]>c["price"])==c["up"]
+            assert c["touches"]>=2
+            assert c["status"] in ("ACTIVE","BROKEN")
+        try:
+            chart_ns["parse_chart_ai"](json.dumps({"selected":{g:None for g in groups}}),candidates)
+        except ValueError:pass
+        else:raise AssertionError("AI may not silently skip available groups")
+flat=[[1700000000+i*300,100,101,99,100] for i in range(200)]
+assert not chart_ns["chart_line_candidates"](flat,"BTC/USD")
+assert chart_ns["parse_chart_ai"](json.dumps({"selected":{g:None for g in groups}}),[])==[]
+print("Four independent AI trendline groups, real anchors, six timeframes, and selection validation passed (synthetic).")
