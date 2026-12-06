@@ -383,7 +383,11 @@ function removeLegacyTrendCharts(){
   section.querySelectorAll('.chart').forEach(el=>{ if(el!==keep) { try{el.remove()}catch(_){} } });
 }
 
+let proTrendFrame='',proTrendLabel=null,proTrendAnchor=null;
 function clearTrendOverlay(){
+  const node=$('tvTrendChart');node?._trendResizeObserver?.disconnect();
+  if(node)node._trendResizeObserver=null;
+  proTrendLabel=null;proTrendAnchor=null;
   try{ if(trendOverlayChart){ trendOverlayChart.remove(); } }catch(_){ }
   trendOverlayChart=null; trendOverlaySeries=null; trendOverlayLayers=[];
   const el=$('tvTrendChart'); if(el) el.innerHTML='';
@@ -398,11 +402,17 @@ function mountAutoTrendFibChart(tf,candles,t,fib){
   const el=$('tvTrendChart');
   if(!el || !window.LightweightCharts || !Array.isArray(candles) || candles.length<2) return;
   removeLegacyTrendCharts();
+  // Keep the user's zoom and scroll on same-timeframe refreshes.
+  const previousRange=proTrendFrame===tf?trendOverlayChart?.timeScale().getVisibleRange():null;
   clearTrendOverlay();
+  proTrendFrame=tf;
   const LC=window.LightweightCharts;
-  const width=Math.max(320,el.clientWidth||900);
-  trendOverlayChart=LC.createChart(el,{width,height:560,layout:{backgroundColor:'#080d13',textColor:'#cbd5e1'},grid:{vertLines:{color:'#17202b'},horzLines:{color:'#17202b'}},crosshair:{mode:LC.CrosshairMode.Normal},rightPriceScale:{borderColor:'#26313d'},timeScale:{borderColor:'#26313d',timeVisible:true,secondsVisible:false},handleScroll:true,handleScale:true});
-  trendOverlaySeries=trendOverlayChart.addCandlestickSeries({upColor:'#20c997',downColor:'#ff5d72',borderVisible:false,wickUpColor:'#20c997',wickDownColor:'#ff5d72'});
+  const zone={timeZone:'Asia/Tashkent'};
+  const tick=(t,type)=>{const d=new Date(t*1000);return type===0?d.toLocaleString('en-GB',{...zone,year:'numeric'}):type===1?d.toLocaleString('en-GB',{...zone,month:'short'}):type===2?d.toLocaleString('en-GB',{...zone,day:'2-digit',month:'short'}):d.toLocaleString('en-GB',{...zone,hour:'2-digit',minute:'2-digit',hour12:false})};
+  trendOverlayChart=LC.createChart(el,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},crosshair:{mode:0},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:t=>new Date(t*1000).toLocaleString('en-GB',{...zone,day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',hour12:false})},handleScroll:true,handleScale:true});
+  trendOverlaySeries=trendOverlayChart.addCandlestickSeries({upColor:'#30d59a',downColor:'#f27886',borderVisible:false,wickUpColor:'#30d59a',wickDownColor:'#f27886',priceFormat:{type:'price',precision:2,minMove:.01}});
+  const updateLabel=()=>{if(!proTrendLabel||!proTrendAnchor||!trendOverlayChart)return;const x=trendOverlayChart.timeScale().timeToCoordinate(proTrendAnchor.time),y=trendOverlaySeries.priceToCoordinate(proTrendAnchor.price);const w=trendOverlayChart.timeScale().width();if(x===null||y===null||x<0||x>w||y<0||y>el.clientHeight-25){proTrendLabel.hidden=true;return;}proTrendLabel.hidden=false;proTrendLabel.style.left=Math.max(3,Math.min(w-85,x-76))+'px';proTrendLabel.style.top=Math.max(3,y-19)+'px';};
+  const updateSoon=()=>requestAnimationFrame(updateLabel);
   const data=candles.map(c=>({time:Number(c.time),open:+c.open,high:+c.high,low:+c.low,close:+c.close})).filter((x,i,a)=>Number.isFinite(x.time)&& (i===0||x.time>a[i-1].time));
   trendOverlaySeries.setData(data);
   const timeByIndex=i=>data[Math.max(0,Math.min(data.length-1,Number(i)||0))]?.time;
@@ -417,7 +427,10 @@ function mountAutoTrendFibChart(tf,candles,t,fib){
     const endTime=data[data.length-1].time;
     const endValue=Number(t.current_line);
     if(Number.isFinite(p1Time)&&Number.isFinite(p2Time)&&Number.isFinite(endValue)){
-      addLine(trendOverlayLineData(data,p1Time,t.p1.price,endTime,endValue),{color:t.trend==='BULLISH'?'#21b6ff':'#4aa3ff',lineWidth:3,lineStyle:0,lastValueVisible:false,priceLineVisible:false});
+      const color=t.trend==='BULLISH'?'#30d59a':'#f27886';
+      addLine(trendOverlayLineData(data,p1Time,t.p1.price,endTime,endValue),{color,lineWidth:2,lineStyle:0,lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false});
+      proTrendAnchor={time:endTime,price:endValue};
+      proTrendLabel=document.createElement('span');proTrendLabel.className='pro-trend-label';proTrendLabel.textContent='TRENDLINE';proTrendLabel.style.color=color;el.appendChild(proTrendLabel);
     }
   }
 
@@ -436,8 +449,16 @@ function mountAutoTrendFibChart(tf,candles,t,fib){
       }
     }
   }
-  trendOverlayChart.timeScale().fitContent();
-  if(window.ResizeObserver){const ro=new ResizeObserver(()=>{if(trendOverlayChart&&el.clientWidth)trendOverlayChart.applyOptions({width:el.clientWidth});});ro.observe(el);el._trendResizeObserver=ro;}
+  const scale=trendOverlayChart.timeScale();
+  const latest=()=>scale.setVisibleLogicalRange({from:Math.max(0,data.length-90),to:data.length+7});
+  if(previousRange){try{scale.setVisibleRange(previousRange);}catch(_){latest();}}else latest();
+  const fit=$('proTrendFit'),last=$('proTrendLatest');
+  if(fit)fit.onclick=()=>{scale.fitContent();updateSoon();};
+  if(last)last.onclick=()=>{latest();updateSoon();};
+  scale.subscribeVisibleLogicalRangeChange(updateSoon);
+  trendOverlayChart.subscribeCrosshairMove(updateSoon);
+  if(window.ResizeObserver){const ro=new ResizeObserver(updateSoon);ro.observe(el);el._trendResizeObserver=ro;}
+  updateSoon();
 }
 async function loadTrendLines(tf=trendLineInterval){
   trendLineInterval=tf;
