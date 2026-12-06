@@ -342,8 +342,34 @@ def revoke_session(raw):
 def ai_mode():
     return AI_SETTINGS.get("ai_mode") if AI_SETTINGS.get("ai_mode") in AI_MODES else "SMART"
 
+def usage_record(day,gid,status,tokens):
+    with psycopg.connect(db_url(),connect_timeout=4) as conn:
+        conn.execute("SET LOCAL statement_timeout = '2000ms'")
+        row=conn.execute("""INSERT INTO signalx_external_usage_day
+          (day,provider,requests,success,tokens,missing_tokens) VALUES (%s,%s,1,%s,%s,%s)
+          ON CONFLICT(day,provider) DO UPDATE SET requests=signalx_external_usage_day.requests+1,
+          success=signalx_external_usage_day.success+excluded.success,
+          tokens=signalx_external_usage_day.tokens+excluded.tokens,
+          missing_tokens=signalx_external_usage_day.missing_tokens+excluded.missing_tokens
+          RETURNING requests,success,tokens,missing_tokens""",(day,gid,int(status==200),tokens or 0,int(tokens is None))).fetchone()
+        return dict(zip(("requests","success","tokens","missing_tokens"),row))
+
+def init_external_usage():
+    with psycopg.connect(db_url(),connect_timeout=5) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS signalx_external_usage_day
+          (day text NOT NULL,provider text NOT NULL,requests bigint NOT NULL,success bigint NOT NULL,
+          tokens bigint NOT NULL,missing_tokens bigint NOT NULL,PRIMARY KEY(day,provider))""")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_external_usage_meta (id integer PRIMARY KEY,started_at timestamptz NOT NULL)")
+        conn.execute("INSERT INTO signalx_external_usage_meta VALUES (1,now()) ON CONFLICT DO NOTHING")
+        started=conn.execute("SELECT started_at FROM signalx_external_usage_meta WHERE id=1").fetchone()[0]
+        rows=conn.execute("SELECT day,provider,requests,success,tokens,missing_tokens FROM signalx_external_usage_day WHERE day=%s",(pro_pilot.usage_day(),)).fetchall()
+    pro_pilot.USAGE_CACHE={(d,p):dict(zip(("requests","success","tokens","missing_tokens"),vals)) for d,p,*vals in rows}
+    pro_pilot.USAGE_TRACKING_SINCE=started.isoformat()
+    pro_pilot.USAGE_RECORDER=usage_record
+    pro_pilot.USAGE_READY=True
+
 def settings_view():
-    return {**AI_SETTINGS,"ai_mode":ai_mode(),"free_quota":dict(FREE_QUOTA),"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
+    return {**AI_SETTINGS,"ai_mode":ai_mode(),"free_quota":dict(FREE_QUOTA),"external_quota":pro_pilot.quota_rows(),"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
             "paid_key_configured":bool(PAID_KEY and PAID_KEY!=EXPLABS),
             "max_daily_usd":PAID_LIMIT if math.isfinite(PAID_LIMIT) and PAID_LIMIT>0 else 0,
             "utc_day":dt.datetime.now(dt.timezone.utc).date().isoformat()}
@@ -1256,6 +1282,9 @@ async def lifespan(app):
     except Exception:
         for state in STATES.values():
             state["note"]="Database unavailable"
+    if STORE_OK:
+        try:await asyncio.to_thread(init_external_usage)
+        except Exception:pro_pilot.USAGE_READY=False
     task=asyncio.create_task(worker())
     legacy_task=asyncio.create_task(legacy_host.supervise(db_url())) if STORE_OK else None
     try:
