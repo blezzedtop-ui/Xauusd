@@ -216,6 +216,22 @@ assert model_html.count('id="external-model-rows"')==1
 assert "catalog.external_providers" in model_html and "paintExternalModels();" in model_html
 assert "Hali sinalmagan" in model_html
 print("Main AI model catalog external provider visibility checks passed.")
+# Four One AI models consume one shared plan. Token usage is parsed, never estimated.
+with patch.dict(pro_pilot.os.environ,oneai_env,clear=True):
+    quotas=pro_pilot.quota_rows()["rows"]
+    assert len(quotas)==1 and len(quotas[0]["models"])==4
+    assert quotas[0]["limits"]["tokens_day"]==3000000 and quotas[0]["limits"]["request_credits_day"]==100
+    assert quotas[0]["local"] is None
+assert pro_pilot.response_tokens({"usage":{"total_tokens":123}})==123
+assert pro_pilot.response_tokens({"usageMetadata":{"totalTokenCount":456}})==456
+assert pro_pilot.response_tokens({"usage":{"total_tokens":True}}) is None
+assert pro_pilot.response_tokens({}) is None
+assert pro_pilot.FREE_PLAN_LIMITS["sensenova"]=={"requests_5h":1500}
+assert "external_quota" in app_text and "signalx_external_usage_day" in app_text
+assert model_html.count('id="all-quota-rows"')==1 and model_html.count('id="dash-provider-quota"')==1
+assert "Provayderdan olinmagan" in model_html
+print("Multi-provider quota panel grouping, unit separation and actual usage parser passed.")
+
 # Explicit probe can only select a known free core model; no credentials in logs.
 probe_node=next(n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name=="explabs_probe_model")
 probe_ns={"unique_free":lambda:["gpt-6-luna","vendor/gpt-6-luna:free"]}
