@@ -3,55 +3,6 @@ No order submission, legacy database, background AI requests or paid fallback.
 """
 import os, json, math, time
 
-# From legacy book_openai_engine: confirmed swing pattern rules.
-def book_patterns(rows,atr):
-    if len(rows)<40:return {"signal":"WAIT","patterns":[],"reason":"40 yopilgan sham kerak"}
-    rows=rows[-120:];p=rows[-1][4];atr=max(atr,p*.0002)
-    highs=[];lows=[];patterns=[]
-    for i in range(2,len(rows)-2):
-        if rows[i][2]>=max(x[2] for x in rows[i-2:i+3]):highs.append((i,rows[i][2]))
-        if rows[i][3]<=min(x[3] for x in rows[i-2:i+3]):lows.append((i,rows[i][3]))
-    pct=lambda a,b:abs(a-b)/max(abs(b),1e-9)
-    def add(name,side,level,reason):
-        patterns.append({"name":name,"signal":side,"level":level,"reason":reason})
-    if len(highs)>=2:
-        a,b=highs[-2:]
-        if pct(a[1],b[1])<=.02:
-            neck=min(x[3] for x in rows[a[0]:b[0]+1]);add("Double Top","SELL" if p<neck else "WAIT",neck,"Two similar highs; neckline")
-    if len(lows)>=2:
-        a,b=lows[-2:]
-        if pct(a[1],b[1])<=.02:
-            neck=max(x[2] for x in rows[a[0]:b[0]+1]);add("Double Bottom","BUY" if p>neck else "WAIT",neck,"Two similar lows; neckline")
-    if len(highs)>=3:
-        a,b,c=highs[-3:]
-        if b[1]>max(a[1],c[1]) and pct(a[1],c[1])<=.03:
-            neck=min(x[3] for x in rows[a[0]:c[0]+1]);add("Head & Shoulders","SELL" if p<neck else "WAIT",neck,"Center high exceeds shoulders")
-    if len(lows)>=3:
-        a,b,c=lows[-3:]
-        if b[1]<min(a[1],c[1]) and pct(a[1],c[1])<=.03:
-            neck=max(x[2] for x in rows[a[0]:c[0]+1]);add("Inverse Head & Shoulders","BUY" if p>neck else "WAIT",neck,"Center low below shoulders")
-    if len(highs)>=3 and len(lows)>=3:
-        h=[x[1] for x in highs[-3:]];l=[x[1] for x in lows[-3:]]
-        rise=l[-1]-l[0];fall=h[0]-h[-1]
-        if pct(max(h),min(h))<=.02 and rise>atr*.5:add("Ascending Triangle","BUY" if p>max(h) else "WAIT",max(h),"Rising lows and flat resistance")
-        if pct(max(l),min(l))<=.02 and fall>atr*.5:add("Descending Triangle","SELL" if p<min(l) else "WAIT",min(l),"Falling highs and flat support")
-        if fall>atr*.5 and rise>atr*.5:add("Symmetrical Triangle","BUY" if p>max(h) else "SELL" if p<min(l) else "WAIT",max(h) if p>=max(h) else min(l),"Converging boundaries")
-        if fall>atr and -rise>atr and fall<-rise:add("Falling Wedge","BUY" if p>h[-1] else "WAIT",h[-1],"Falling convergent boundaries")
-        if -fall>atr and rise>atr and -fall>rise:add("Rising Wedge","SELL" if p<l[-1] else "WAIT",l[-1],"Rising convergent boundaries")
-    # Correct legacy flag boundary: exclude current breakout candle.
-    pole,flag=rows[-25:-13],rows[-13:-1]
-    impulse=pole[-1][4]-pole[0][1];pull=flag[-1][4]-flag[0][1]
-    if impulse>4*atr and -impulse*.6<pull<0:
-        level=max(x[2] for x in flag);add("Bullish Flag","BUY" if p>level else "WAIT",level,"Impulse + smaller retracement")
-    if impulse<-4*atr and 0<pull<-impulse*.6:
-        level=min(x[3] for x in flag);add("Bearish Flag","SELL" if p<level else "WAIT",level,"Impulse + smaller retracement")
-    sides={x["signal"] for x in patterns if x["signal"]!="WAIT"}
-    side=next(iter(sides)) if len(sides)==1 else "WAIT"
-    levels={}
-    if side!="WAIT":
-        d=1 if side=="BUY" else -1;levels={"entry":p,"sl":p-d*1.2*atr,"tp1":p+d*2*atr,"tp2":p+d*3*atr}
-    return {"signal":side,"patterns":patterns,"levels":levels,"reason":"Pattern candidates; AI validation separate" if patterns else "No confirmed pattern"}
-
 def algo_report(tf,fs):
     """Adapt legacy H4/H1/M15/M5 ICT confirmation to the current closed-bar feed."""
     result={}
@@ -81,11 +32,7 @@ def algo_report(tf,fs):
 
 def report(tf,ends,feature_fn):
     fs={k:feature_fn(v) for k,v in tf.items() if len(v)>=24}
-    books={}
-    for frame in ("M5","M15","M30","H1","H4"):
-        if frame in fs:
-            books[frame]={**book_patterns(tf[frame],fs[frame]["atr"]),"close":ends.get(frame)}
-    return {"book":books,"algo":algo_report(tf,fs),"updated":time.time(),"base_close":ends.get("M5")}
+    return {"algo":algo_report(tf,fs),"updated":time.time(),"base_close":ends.get("M5")}
 
 # Credentials never returned or persisted. External providers are opt-in
 # because a key alone cannot prove that its account is on a free tier.
