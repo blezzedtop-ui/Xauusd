@@ -555,6 +555,10 @@ def merge_trendline_history(previous, current, limit=2000):
     by_time.update({b[0]:b for b in current})
     return [by_time[t] for t in sorted(by_time)][-limit:]
 
+def trendline_history_due(symbol,state,frame):
+    old=state.get("trendline_chart_feed",{})
+    return old.get("frame")!=frame or (old.get("source")!="native" and time.monotonic()>=TRENDLINE_HISTORY_RETRY.get((symbol,frame),0))
+
 async def refresh_trendline_history(client,symbol,state,tf,ends,configured):
     frame=configured["trendline"];short=tf.get(frame,[]);close=ends.get(frame)
     old=state.get("trendline_chart_feed",{})
@@ -919,7 +923,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","snr":"WAIT"}}. '
@@ -1161,7 +1165,7 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,closed_tf,closed_ends,cfg)
@@ -1183,7 +1187,7 @@ async def tick(symbol):
                     # Keep weekend/closed-market charts available without allowing stale execution.
                     cfg=configured_timeframes(STATE)
                     cached_feed=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,stale_tf,stale_ends,cfg)
@@ -2033,7 +2037,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
-        "history_key":feed.get("history_key"),"history_limit":2000 if strategy=="trendline" else 400,"history_source":feed.get("source"),
+        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000 if strategy=="trendline" else 400,"history_source":feed.get("source"),
         "ema":feed.get("ema",{}) if strategy=="technical" else {},
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
