@@ -149,3 +149,33 @@ def evaluate(tf,ends,symbol,news=None):
             result.update(candidate=side,reason="ICT V5 · Sweep → Displacement → MSS → FVG first retest · "+lv["entry_tf"]+" · News "+result["news"]["status"])
             return result
     return wait("Sweep / MSS / displacement / first FVG retest or liquidity target pending")
+
+
+def chart_context(rows):
+    """Visual-only context for the selected chart timeframe. Never issues orders
+    or masquerades as the multi-timeframe V5 entry signal."""
+    a=rows[-LOOKBACK:]
+    if len(a)<10:return {}
+    lv={};high=pivots(a,2);low=pivots(a,3);rng=dealing_range(a)
+    if high:lv.update(buy_liquidity=high[-1][1],buy_liquidity_time=a[high[-1][0]][0])
+    if low:lv.update(sell_liquidity=low[-1][1],sell_liquidity_time=a[low[-1][0]][0])
+    if rng:lv.update(equilibrium=rng[2],range_low=rng[0],range_high=rng[1])
+    direction=bias(a);lv["structure"]="BUY" if direction==1 else "SELL" if direction==-1 else "WAIT"
+    gaps=[]
+    for j in range(1,len(a)-1):
+        first,mid,third=a[j-1:j+2]
+        for d in (1,-1):
+            lo,hi=(first[2],third[3]) if d==1 else (third[2],first[3])
+            if hi<=lo or (mid[4]-mid[1])*d<=0:continue
+            # Fully mitigated gaps are not shown as active.
+            if any((x[3]<=lo if d==1 else x[2]>=hi) for x in a[j+2:]):continue
+            gaps.append((j,d,lo,hi))
+    for d,label in ((1,"bull"),(-1,"bear")):
+        chosen=next((g for g in reversed(gaps) if g[1]==d),None)
+        if not chosen:continue
+        j,_,lo,hi=chosen
+        lv.update({label+"_fvg_low":lo,label+"_fvg_high":hi,label+"_fvg_time":a[j+1][0]})
+        ob=next((x for x in reversed(a[max(0,j-6):j]) if (x[4]-x[1])*d<0),None)
+        if ob and not any((x[4]<ob[3] if d==1 else x[4]>ob[2]) for x in a[j:]):
+            lv.update({label+"_ob_low":ob[3],label+"_ob_high":ob[2],label+"_ob_time":ob[0]})
+    return lv
