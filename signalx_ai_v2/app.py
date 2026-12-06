@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from technical_views import build_views
 from research_backtest import run_research
+import pro_pilot
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
@@ -153,10 +154,21 @@ def save_strategy_chart_feed(state, tf, ends, configured):
     for frame in list(cache):
         if frame not in configured.values():cache.pop(frame,None)
 
+def update_pro_report(state,tf,ends):
+    try:
+        close=ends.get("M5")
+        if not close:return
+        old=state.get("pro_report",{})
+        if old.get("base_close")==close:return
+        state["pro_report"]=pro_pilot.report(tf,ends,features)
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        pass
+
 def update_technical_views(state,tf,ends):
     try:
         result=build_views(tf,ends)
         if result is not None:state["technical_views"]=result
+        update_pro_report(state,tf,ends)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # The independent report must not interrupt existing trading strategies.
         pass
@@ -1091,7 +1103,7 @@ async def tick(symbol):
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not RESEARCH_RESULTS.get(symbol):
+                    if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol):
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         update_technical_views(STATE,closed_tf,closed_ends)
@@ -1402,6 +1414,80 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
         "setup":setup,"history":history,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
+
+PRO_TEST_LAST={}
+PRO_PROVIDER_RESULTS={}
+
+@app.get("/api/pro-pilot")
+async def pro_pilot_view(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    state=STATES[symbol]
+    history=state.get("pro_test_history",[])
+    external=pro_pilot.providers()
+    providers=[{"id":"experiential","label":"Experiential Labs","configured":bool(EXPLABS),
+        "status":"READY" if EXPLABS and AI_SETTINGS["free"] else "DISABLED" if EXPLABS else "KEY_REQUIRED",
+        "model":"Free model catalog"}]+external
+    for p in providers:
+        if p["status"]=="READY" and p["id"] in PRO_PROVIDER_RESULTS:
+            p["last_test"]=PRO_PROVIDER_RESULTS[p["id"]]
+    return JSONResponse({"symbol":symbol,"report":state.get("pro_report"),"history":history[-30:],
+        "providers":providers,"quota":dict(FREE_QUOTA),"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),
+        "note":"Read-only pilot. No order execution. Provider fallback is limited to authorized free routes."},headers={"Cache-Control":"no-store"})
+
+class ProTestBody(BaseModel):
+    symbol:str
+    timeframe:str="M5"
+
+@app.post("/api/pro-pilot/test")
+async def pro_pilot_test(body:ProTestBody):
+    symbol=body.symbol;frame=body.timeframe
+    if symbol not in STATES or frame not in ("M5","M15","M30","H1","H4"):raise HTTPException(400,"Unsupported symbol or timeframe")
+    if not STORE_OK:raise HTTPException(503,"Database unavailable")
+    if LOCK.locked():raise HTTPException(409,"Asosiy tahlil ishlayapti; qayta urinib ko‘ring.")
+    async with LOCK:
+        now=time.time();state=STATES[symbol];report=state.get("pro_report") or {}
+        book=report.get("book",{}).get(frame)
+        if not book:raise HTTPException(409,"Yopilgan sham ma’lumotlari hali mavjud emas")
+        # A single user-initiated test per symbol/minute. No automated spend.
+        if now-PRO_TEST_LAST.get(symbol,0)<60:raise HTTPException(429,"Bir daqiqada faqat bitta test")
+        PRO_TEST_LAST[symbol]=now
+        algo=report.get("algo",{})
+        payload=json.dumps({"symbol":symbol,"timeframe":frame,"closed_at":book.get("close"),"book":book,"algo":algo},ensure_ascii=False,separators=(",",":"))
+        system="Validate the supplied closed-candle book-pattern candidate only; do not invent news or prices. If candidate WAIT, unclear, or conflict, choose WAIT. Output only JSON with side BUY, SELL or WAIT, and short reason. Paper research, no orders."
+        messages=[{"role":"system","content":system},{"role":"user","content":payload}]
+        attempts=[];winner=None
+        async with httpx.AsyncClient(timeout=18) as client:
+            if EXPLABS and AI_SETTINGS["free"]:
+                await refresh_catalog(client)
+                pool=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
+                pool.sort(key=lambda m:("reason" in m.lower() or "deepseek" in m.lower(),m))
+                quota=await refresh_free_quota(client,force=True)
+                if pool and quota.get("available") and quota["remaining"]>=len(payload.encode("utf-8"))+len(system.encode("utf-8"))+8192:
+                    mid=pool[0]
+                    try:
+                        resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":mid,"messages":messages,"max_tokens":1500},timeout=18)
+                        if resp.status_code==200:
+                            result={"provider":"experiential","model":mid,"status":"ONLINE",**pro_pilot.parse_answer(resp.json()["choices"][0]["message"]["content"])}
+                        else:result={"provider":"experiential","model":mid,"status":"LIMITED" if resp.status_code==429 else "OFFLINE","http_status":resp.status_code}
+                    except Exception:result={"provider":"experiential","model":mid,"status":"OFFLINE","reason":"Network or response format error"}
+                    attempts.append(result);PRO_PROVIDER_RESULTS["experiential"]=result
+                    await refresh_free_quota(client,force=True)
+                    if result["status"]=="ONLINE":winner=result
+                else:attempts.append({"provider":"experiential","status":"BLOCKED","reason":"Verified free quota or eligible chat model unavailable"})
+            # No external paid fallback. Owner must enable a confirmed free plan
+            # in Render environment, independent of existing AI and trade settings.
+            if winner is None:
+                for provider in [p for p in pro_pilot.providers() if p["status"]=="READY"][:2]:
+                    result=await pro_pilot.external_call(client,provider["id"],messages)
+                    attempts.append(result);PRO_PROVIDER_RESULTS[provider["id"]]=result
+                    if result["status"]=="ONLINE":winner=result;break
+        side=book.get("signal","WAIT")
+        final=side if winner and side in ("BUY","SELL") and winner.get("side")==side else "WAIT"
+        record={"time":utcnow().isoformat(),"symbol":symbol,"frame":frame,"candle_close":book.get("close"),"candidate":side,"signal":final,
+            "ai":winner,"attempts":attempts,"historical":symbol=="XAU/USD" and not gold_session_open(now),"mode":"RESEARCH_ONLY"}
+        state.setdefault("pro_test_history",[]).append(record);state["pro_test_history"]=state["pro_test_history"][-30:]
+        await asyncio.to_thread(persist,symbol)
+        return JSONResponse(record,headers={"Cache-Control":"no-store"})
 
 @app.get("/api/research-backtest")
 async def research_backtest(symbol:str="XAU/USD"):
