@@ -5,6 +5,7 @@ from pathlib import Path
 from technical_views import build_views
 from research_backtest import run_research
 import pro_pilot
+import pro_strategy_engine
 import legacy_host
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
@@ -84,7 +85,7 @@ SESSION_SECONDS=7*86400
 READY = bool(EXPLABS and MARKET and DB)
 CATALOG = {"models": [], "updated": None, "error": None}
 CATALOG_LOCK = asyncio.Lock()
-ENGINE_VERSION = "strategy-v3-closed-bars-v1"
+ENGINE_VERSION = pro_strategy_engine.VERSION
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 120
@@ -153,7 +154,7 @@ def save_strategy_chart_feed(state, tf, ends, configured):
         if rows:
             record={"bars":rows[-400:],"close":ends[frame],"updated":utcnow().isoformat()}
             if frame==configured["technical"]:
-                record["ema"]={str(n):chart_ema_series(rows,n) for n in (20,50,200)}
+                record["ema"]={str(n):[[b[0],pro_strategy_engine.CORE["_ema"]([x[4] for x in rows[max(0,i-window+1):i+1]],n)] for i,b in enumerate(rows) if i>=n-1][-400:] for n,window in ((20,80),(50,120))}
             cache[frame]=record
     for frame in list(cache):
         if frame not in configured.values():cache.pop(frame,None)
@@ -188,7 +189,7 @@ def remember_strategy_signal(state,key,setup):
     history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
     signal_id=f"{frame}:{opened}:{setup['signal']}"
     if any(x.get("id")==signal_id for x in history):return
-    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
     del history[:-60]
 
 def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
@@ -240,11 +241,6 @@ def init_store():
                 if not gold_session_open(time.time()):
                     state["pending"]=None
                     state["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari tayyorlanmoqda"
-            # Invalidate only the old trendline calculation, not other strategies.
-            if state.get("strategies",{}).get("trendline",{}).get("trendline_version")!=2:
-                state.get("strategies",{}).pop("trendline",None)
-                state.get("strategy_scans",{}).pop("trendline",None)
-                state["last_poll"]=0
             # New deployment may have no chart cache yet. Start the existing worker
             # immediately; strategy_scans still deduplicate AI requests by closed candle.
             if any(not state.get("strategy_chart_feed",{}).get(f,{}).get("bars") for f in configured_timeframes(state).values()):
@@ -257,8 +253,15 @@ def init_store():
                 state["votes"]=[]
                 state["strategies"]={}
                 state["signal"]="WAIT"
-                state["note"]="Yangi AI tizimi: yopilgan M15 sham va katalog tekshirilmoqda"
+                state["note"]="PRO algoritmlariga o‘tildi; yangi yopilgan sham kutilmoqda"
                 state["last_poll"]=0
+                state["strategy_scans"]={}
+                state["strategy_chart_feed"]={}
+                state["strategy_ai_history"]={}
+                state["last_ai_snapshot"]={}
+                state["pending"]=None
+                state["model_trials"]=[]
+                state["engine_version"]=ENGINE_VERSION
         STORE_OK = True
 
 def persist(symbol):
@@ -277,7 +280,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-v2-trendline" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-pro-shared-v1" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -285,7 +288,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-v2-trendline")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-shared-v1")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -412,7 +415,7 @@ STRATEGY_DEFAULTS={"ict":"M5","technical":"M15","classic":"M15","trendline":"M5"
 
 def configured_timeframes(state):
     saved=state.get("strategy_timeframes",{})
-    return {k:saved.get(k,STRATEGY_DEFAULTS[k]) if saved.get(k,STRATEGY_DEFAULTS[k]) in TIMEFRAMES else STRATEGY_DEFAULTS[k] for k in STRATEGIES}
+    return {k:"M5" if k=="ict" else saved.get(k,STRATEGY_DEFAULTS[k]) if saved.get(k,STRATEGY_DEFAULTS[k]) in TIMEFRAMES else STRATEGY_DEFAULTS[k] for k in STRATEGIES}
 
 def trend_context(frame):
     seconds=TIMEFRAMES[frame][1]
@@ -605,139 +608,26 @@ def select_active_trendline(bars, atr, trend):
     valid,score,recent,distance,side,levels=max(candidates,key=lambda x:(x[0],x[1],-x[2],-x[3]))
     return {"side":side,"valid":valid,"levels":levels}
 
-def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4"), research_trend=None):
-    """Version 3: deterministic closed-candle hypotheses, not backtested rankings."""
-    bars=tf[entry_tf]; c=bars[-1]; close=c[4]; atr=max(fs[entry_tf]["atr"],1e-9)
-    trend_a,trend_b=(fs[k]["trend"] for k in trend_frames)
-    trend=trend_a if trend_a==trend_b else "WAIT"
-    if research_trend in ("BUY","SELL","WAIT"):trend=research_trend
-    out={}; prior=bars[:-1]
-    def put(key, side, reason, stop=None, **levels):
-        # Indicative price plan, separate from the existing virtual execution.
-        if side in ("BUY","SELL") and stop is not None:
-            direction=1 if side=="BUY" else -1
-            risk=(close-stop)*direction
-            if risk<=0 or risk>4*atr or risk<.15*atr:
-                side="WAIT";reason+=" | SL masofasi mos emas"
-            else:
-                levels.update(entry=close,sl=stop,tp1=close+direction*risk*1.5,tp2=close+direction*risk*2,rr_tp1=1.5,rr_tp2=2.0)
-        out[key]={"name":STRATEGIES[key],"candidate":side,"signal":"WAIT","reason":reason,"levels":levels,"ai_confirmations":0}
-    def rejection(side,bar):
-        o,h,l,p=bar[1:];body=abs(p-o);span=h-l
-        return span>0 and (p>o and p-l>=.55*span and min(o,p)-l>=.35*body if side=="BUY" else p<o and h-p>=.55*span and h-max(o,p)>=.35*body)
-    def touches(low,high,bar):
-        return low is not None and high is not None and bar[3]<=high and bar[2]>=low
-    def gap_at(i,side):
-        if i<2:return None
-        a,b=bars[i-2],bars[i]
-        if side=="BUY" and b[3]-a[2]>=.08*atr:return (a[2],b[3])
-        if side=="SELL" and a[3]-b[2]>=.08*atr:return (b[2],a[3])
-        return None
-    def order_block(i,side):
-        # Last opposite candle preceding a directional displacement.
-        for j in range(i-1,max(-1,i-7),-1):
-            x=bars[j]
-            if (side=="BUY" and x[4]<x[1]) or (side=="SELL" and x[4]>x[1]):return (x[3],x[2])
-        return None
-    # ICT: sweep, later structure break with displacement, FVG/OB retest.
-    ict=None
-    for j in range(len(bars)-3,max(20,len(bars)-19),-1):
-        x=bars[j];before=bars[j-20:j]
-        lo=min(b[3] for b in before);hi=max(b[2] for b in before)
-        side="BUY" if x[3]<lo and x[4]>lo else "SELL" if x[2]>hi and x[4]<hi else None
-        if side!=trend:continue
-        mss=max(b[2] for b in bars[max(0,j-6):j+1]) if side=="BUY" else min(b[3] for b in bars[max(0,j-6):j+1])
-        for i in range(j+1,min(j+7,len(bars)-1)):
-            b=bars[i];direction=1 if side=="BUY" else -1
-            if (b[4]-mss)*direction<=0 or (b[4]-b[1])*direction<.65*atr:continue
-            fvg=gap_at(i,side) or (gap_at(i+1,side) if i+1<len(bars)-1 else None)
-            ob=order_block(i,side)
-            if not fvg or not ob:continue
-            if any((q[3]<x[3] if side=="BUY" else q[2]>x[2]) for q in bars[i+1:-1]):continue
-            ict=(side,x,mss,fvg,ob);break
-        if ict:break
-    if ict:
-        side,x,mss,fvg,ob=ict
-        valid=(touches(*fvg,c) or touches(*ob,c)) and rejection(side,c) and (close>x[3] if side=="BUY" else close<x[2])
-        put("ict",side if valid else "WAIT","Sweep + MSS + displacement + FVG/OB retest" if valid else "MSS va zona topildi; retest/rejection kutilmoqda",x[3]-.15*atr if side=="BUY" else x[2]+.15*atr,
-            sweep_price=x[3] if side=="BUY" else x[2],sweep_time=x[0],mss=mss,fvg_low=fvg[0],fvg_high=fvg[1],ob_low=ob[0],ob_high=ob[1])
-    else:put("ict","WAIT","Trendga mos sweep + MSS + FVG/OB hali tasdiqlanmadi")
-    # Technical: true EMA20/50/200, Wilder RSI and ADX, closed pullback.
-    e20,e50,e200,rsi,adx=momentum_indicators(bars)
-    side="WAIT"
-    if e50 is not None and e200 is not None and adx is not None and adx>=25:
-        if trend=="BUY" and close>e200 and e20>e50>e200 and c[3]<=e20 and close>e20 and 50<rsi<72 and rejection("BUY",c):side="BUY"
-        if trend=="SELL" and close<e200 and e20<e50<e200 and c[2]>=e20 and close<e20 and 28<rsi<50 and rejection("SELL",c):side="SELL"
-    sl=min(b[3] for b in bars[-6:])-.15*atr if side=="BUY" else max(b[2] for b in bars[-6:])+.15*atr
-    put("technical",side,"EMA 20/50/200 + Wilder RSI14 + ADX14 >=25 + pullback" if e200 is not None else "EMA200 uchun kamida 200 yopilgan sham kerak",sl,ema20=e20,ema50=e50,ema200=e200,rsi=rsi,adx=adx)
-    # Classic: closed range break then retest in following 1–8 candles.
-    classic=None
-    for i in range(len(bars)-2,max(20,len(bars)-10),-1):
-        window=bars[i-20:i];hi=max(b[2] for b in window);lo=min(b[3] for b in window);b=bars[i]
-        side="BUY" if b[4]>hi+.1*atr and b[4]-b[1]>=.55*atr else "SELL" if b[4]<lo-.1*atr and b[1]-b[4]>=.55*atr else None
-        if side!=trend:continue
-        level=hi if side=="BUY" else lo
-        if any((q[4]<level-.2*atr if side=="BUY" else q[4]>level+.2*atr) for q in bars[i+1:-1]):continue
-        classic=(side,level,b[0]);break
-    if classic:
-        side,level,t=classic;valid=(c[3]<=level+.2*atr and close>level if side=="BUY" else c[2]>=level-.2*atr and close<level) and rejection(side,c)
-        put("classic",side if valid else "WAIT","Breakout + retest + price action" if valid else "Breakout topildi; retest kutilmoqda",min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,breakout_level=level,breakout_time=t)
-    else:put("classic","WAIT","Yopilgan sham bilan kuchli range breakout topilmadi",resistance=max(b[2] for b in prior[-20:]),support=min(b[3] for b in prior[-20:]))
-    # Trendline v2: relevant active line, never rank a distant historical line.
-    selected=select_active_trendline(bars,atr,trend)
-    if selected:
-        side=selected["side"];lv=selected["levels"];level=lv["trendline_now"]
-        put("trendline",side if selected["valid"] else "WAIT",
-            "3+ confirmed touches + fresh breakout + retest" if selected["valid"] else "Faol trendline; breakout/retest tasdig‘i kutilmoqda",
-            min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,**lv)
-    else:put("trendline","WAIT","Faol trendline yo‘q: yaqinlik, 3 touch va sifat filtrlari")
-    out["trendline"]["trendline_version"]=2
-    # Fibonacci: most recent confirmed impulse, OTE 61.8–78.6, valid OB/FVG confluence.
-    fib=None
-    if trend in ("BUY","SELL"):
-        first=confirmed_pivots(prior,3 if trend=="BUY" else 2,80)
-        second=confirmed_pivots(prior,2 if trend=="BUY" else 3,80)
-        for j,b in reversed(second):
-            starts=[(i,a) for i,a in first if 2<=j-i<=50 and abs(b-a)>2*atr]
-            if not starts:continue
-            i,a=starts[-1];direction=1 if trend=="BUY" else -1
-            if (b-a)*direction<=0 or any((q[3]<a if direction==1 else q[2]>a) for q in bars[j+1:]):continue
-            fib=(i,a,j,b);break
-    if fib:
-        i,a,j,b=fib;span=b-a;z1,z2=sorted((b-.618*span,b-.786*span))
-        zones=[]
-        for k in range(i+2,j+1):
-            if (bars[k][4]-bars[k][1])*(1 if trend=="BUY" else -1)<.5*atr:continue
-            for zone in (gap_at(k,trend),order_block(k,trend)):
-                if zone and max(z1,zone[0])<=min(z2,zone[1]) and not any((q[4]<zone[0] if trend=="BUY" else q[4]>zone[1]) for q in bars[k+1:]):zones.append(zone)
-        confluence=next((z for z in reversed(zones) if touches(*z,c)),None)
-        valid=touches(z1,z2,c) and confluence is not None and rejection(trend,c)
-        levels={"swing_start":a,"swing_start_time":bars[i][0],"swing_end":b,"swing_end_time":bars[j][0],"ote_low":z1,"ote_high":z2}
-        for ratio in (0,.236,.382,.5,.618,.705,.786,1,1.272,1.618):
-            levels["fib_"+str(ratio)]=b-ratio*span if ratio<=1 else a+ratio*span
-        if confluence:levels.update(confluence_low=confluence[0],confluence_high=confluence[1])
-        put("fibonacci",trend if valid else "WAIT","OTE 61.8–78.6% + OB/FVG + rejection" if valid else "OTE zona topildi; OB/FVG retest va rejection kutilmoqda",min(c[3],z1)-.2*atr if trend=="BUY" else max(c[2],z2)+.2*atr,**levels)
-    else:put("fibonacci","WAIT","Trendga mos tasdiqlangan impuls kutilmoqda")
-    # SNR: cluster separate confirmed pivots on higher timeframes.
-    def zones_for(field):
-        points=[]
-        for frame in set(trend_frames):
-            for i,p in confirmed_pivots(tf[frame],field,80):
-                points.append((frame,tf[frame][i][0],p))
-        zones=[]
-        for _,_,p in points:
-            group=[(f,t,q) for f,t,q in points if abs(q-p)<=.45*atr]
-            unique={t:q for f,t,q in group}
-            if len(unique)>=2:
-                vals=list(unique.values());zones.append((sum(vals)/len(vals),len(unique)))
-        return zones
-    lows=[z for z in zones_for(3) if z[0]<=close+.25*atr];highs=[z for z in zones_for(2) if z[0]>=close-.25*atr]
-    support,nt=max(lows,key=lambda z:z[0]) if lows else (None,0)
-    resistance,nh=min(highs,key=lambda z:z[0]) if highs else (None,0)
-    buy=support is not None and abs(c[3]-support)<=.45*atr and close>support and rejection("BUY",c) and trend=="BUY"
-    sell=resistance is not None and abs(c[2]-resistance)<=.45*atr and close<resistance and rejection("SELL",c) and trend=="SELL"
-    put("snr","BUY" if buy else "SELL" if sell else "WAIT","Higher timeframe S/R clusters + rejection + trend filter",min(c[3],support)-.2*atr if buy else max(c[2],resistance)+.2*atr if sell else None,support=support,resistance=resistance,support_touches=nt,resistance_touches=nh)
-    return out
+def strategy_set(tf, fs, entry_tf="M15", trend_frames=(), research_trend=None):
+    return pro_strategy_engine.strategy_set(tf,fs,entry_tf,trend_frames,research_trend)
+
+def strategy_snapshot(key,frame,tf,ends):
+    result=pro_strategy_engine.evaluate(key,tf,frame)
+    rows=tf.get(frame,[])
+    result.update(timeframe=frame,trend_frames=["M30","M5"] if key=="ict" else [],
+                  candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,
+                  atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0)
+    return result
+
+def historical_strategies(tf,ends,configured):
+    setups={}
+    for key,frame in configured.items():
+        result=strategy_snapshot(key,frame,tf,ends)
+        result["candidate"]="WAIT";result["signal"]="WAIT";result["historical"]=True
+        result["reason"]="Tarixiy PRO tahlili · "+result["reason"]
+        for k in ("entry","sl","tp1","tp2","rr_tp1","rr_tp2"):result["levels"].pop(k,None)
+        setups[key]=result
+    return setups
 
 def text_model(row):
     arch=row.get("architecture") if isinstance(row.get("architecture"),dict) else {}
@@ -1140,6 +1030,7 @@ async def tick(symbol):
                     if STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
+                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg)
                         update_technical_views(STATE,closed_tf,closed_ends)
                         schedule_research(symbol,closed_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1160,6 +1051,7 @@ async def tick(symbol):
                     if STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
+                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg)
                         update_technical_views(STATE,stale_tf,stale_ends)
                         schedule_research(symbol,stale_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1180,7 +1072,7 @@ async def tick(symbol):
                     return
                 configured=configured_timeframes(STATE)
                 frames=set(configured.values())
-                for frame in list(frames):frames.update(trend_context(frame))
+                # PRO uses its own selected timeframe; ICT alone uses M30 and M5.
                 tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1"})
                 save_strategy_chart_feed(STATE,tf,ends,configured)
                 update_technical_views(STATE,tf,ends)
@@ -1194,19 +1086,16 @@ async def tick(symbol):
                 now=time.time()
                 changed=STATE.get("engine_version")!=ENGINE_VERSION
                 for key,frame in configured.items():
-                    context=trend_context(frame)
-                    empty={"name":STRATEGIES[key],"candidate":"WAIT","signal":"WAIT","reason":"Timeframe ma’lumoti kutilmoqda","levels":{},"ai_confirmations":0,"timeframe":frame,"trend_frames":list(context)}
-                    if frame not in fs or any(k not in fs for k in context):
-                        strategies[key]=empty;continue
-                    setup=strategy_set(tf,fs,frame,context)[key]
+                    setup=strategy_snapshot(key,frame,tf,ends)
+                    if frame not in fs or frame not in ends:
+                        strategies[key]=setup;continue
                     close_ts=ends[frame]
-                    setup.update(timeframe=frame,trend_frames=list(context),candle_close=close_ts,candle_open=tf[frame][-1][0],atr=fs[frame]["atr"])
                     # M1 is sampled on the shared five-minute worker; longer frames
                     # have a conservative freshness window. No unclosed candles.
                     age=now-close_ts
                     fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
                     old=previous.get(key,{})
-                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or (key=="trendline" and old.get("trendline_version")!=2)
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=ENGINE_VERSION
                     if fresh and (is_new or changed):
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts}
@@ -1566,9 +1455,9 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     frame=configured_timeframes(s)[strategy]
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     setup=s.get("strategies",{}).get(strategy,{})
-    if setup.get("timeframe")!=frame or (strategy=="trendline" and setup.get("trendline_version")!=2):setup={}
+    if setup.get("timeframe")!=frame or setup.get("engine")!=ENGINE_VERSION:setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
-    if market_closed:setup={}
+    if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
     if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:
         history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
@@ -1658,6 +1547,7 @@ class TimeframeControl(BaseModel):
 async def change_timeframe(body:TimeframeControl):
     if body.symbol not in STATES or body.strategy not in STRATEGIES or body.timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument, strategiya yoki timeframe noto‘g‘ri")
+    if body.strategy=="ict" and body.timeframe!="M5":raise HTTPException(400,"PRO ICT M30 → M5: grafik M5")
     async with LOCK:
         state=STATES[body.symbol]
         if configured_timeframes(state)[body.strategy]!=body.timeframe:

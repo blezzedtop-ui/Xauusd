@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 tree=ast.parse(Path("app.py").read_text())
 names={"ema","features","confirmed_pivots","select_active_trendline","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
-ns={"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
+import pro_strategy_engine
+ns={"pro_strategy_engine":pro_strategy_engine,"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
     "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
@@ -22,11 +23,11 @@ def candles(n,seed,drift,scale):
         rows.append([1700000000+i*300,o,max(o,c)+rng.random()*scale,min(o,c)-rng.random()*scale,c])
     return rows
 assert ns["configured_timeframes"]({})["ict"]=="M5"
-assert ns["configured_timeframes"]({"strategy_timeframes":{"ict":"M1"}})["ict"]=="M1"
+assert ns["configured_timeframes"]({"strategy_timeframes":{"ict":"M1"}})["ict"]=="M5"
 for length in (24,50,199,200,250,400):
     for seed in range(12):
         for drift in (-.3,0,.3):
-            tf={k:candles(length,seed+i,drift,1.0) for i,k in enumerate(("M5","M15","H1","H4"))}
+            tf={k:candles(length,seed+i,drift,1.0) for i,k in enumerate(("M5","M15","M30","H1","H4"))}
             fs={k:ns["features"](rows) for k,rows in tf.items()}
             for entry in ("M5","M15","H1"):
                 output=ns["strategy_set"](tf,fs,entry,("H1","H4"))
@@ -39,15 +40,16 @@ for length in (24,50,199,200,250,400):
                     if item["candidate"]=="BUY":assert lv["sl"]<lv["entry"]<lv["tp1"]<lv["tp2"]
                     if item["candidate"]=="SELL":assert lv["sl"]>lv["entry"]>lv["tp1"]>lv["tp2"]
                     if item["candidate"]=="WAIT":assert "entry" not in lv
-                if length<200:
-                    assert output["technical"]["levels"]["ema200"] is None
-                    assert output["technical"]["candidate"]=="WAIT"
+                if length<40:assert output["technical"]["candidate"]=="WAIT"
+                for k,item in output.items():
+                    assert item["engine"]==pro_strategy_engine.VERSION
+                    assert item["pro_signal"]==item["pro_result"].get("signal","WAIT")
 for price in (0.1,100,4000):
     flat=[[1700000000+i*300,price,price,price,price] for i in range(250)]
     tf={"M5":flat,"H1":flat,"H4":flat};fs={k:ns["features"](v) for k,v in tf.items()}
     result=ns["strategy_set"](tf,fs,"M5",("H1","H4"))
     assert all(x["candidate"]=="WAIT" for x in result.values())
-print("Strategy V3 smoke checks passed (synthetic data only; no profitability claims).")
+print("Shared PRO strategy and safety smoke checks passed (synthetic data only; no profitability claims).")
 
 # The chart is a display-only consumer and must exactly reuse the source series.
 rows=candles(500,17,.1,1)
@@ -55,8 +57,8 @@ feed={}
 ns["save_strategy_chart_feed"](feed,{"M15":rows},{"M15":rows[-1][0]+900},{"technical":"M15"})
 cached=feed["strategy_chart_feed"]["M15"]
 assert cached["bars"]==rows[-400:]
-for n in (20,50,200):
-    assert cached["ema"][str(n)][-1][1]==ns["ema"]([b[4] for b in rows],n)
+for n,w in ((20,80),(50,120)):
+    assert cached["ema"][str(n)][-1][1]==pro_strategy_engine.CORE["_ema"]([b[4] for b in rows[-w:]],n)
     assert len(cached["ema"][str(n)])<=400
 test={"timeframe":"M15","candle_open":rows[-1][0],"candle_close":rows[-1][0]+900,"signal":"BUY","levels":{"entry":100,"sl":99,"tp1":101.5,"tp2":102},"atr":1}
 ns["remember_strategy_signal"](feed,"technical",test)
@@ -118,30 +120,25 @@ assert direction_gate("reversal",[],{"M5":{"trend":"BUY"},"H1":{"trend":"BUY"},"
 assert run_research("BTC/USD",{"M5":test_base},{},{"M5":300},lambda f:("H1","H4"),ns["features"],ns["strategy_set"])["status"]=="insufficient"
 print("Research backtest safety and simulation tests passed.")
 
-# Active trendline regression: three real pivots near market, then stale line.
-def trend_fixture(length=40,break_at=None,retest=False,far=False):
-    data=[]
-    for i in range(length):
-        p=100+i*.12
-        o,h,l,c=p+.65,p+1.1,p+.45,p+.70
-        if i in (5,15,25):l=p
-        if far and i>=28:o+=10;h+=10;l+=10;c+=10
-        if break_at is not None and i>=break_at:
-            o,h,l,c=p-.65,p-.3,p-.95,p-.7
-            if i==break_at:o,h,l,c=p+.65,p+.8,p-.9,p-.6
-            if retest and i==length-1:o,h,l,c=p-.2,p+.1,p-.75,p-.55
-        data.append([1700000000+i*300,o,h,l,c])
-    return data
-select=ns["select_active_trendline"]
-near=select(trend_fixture(),1.0,"SELL")
-assert near and near["levels"]["touches"]>=3 and near["levels"]["distance_atr"]<=2.5 and not near["valid"]
-assert select(trend_fixture(far=True),1.0,"SELL") is None
-assert select(trend_fixture(length=66),1.0,"SELL") is None
-fresh=select(trend_fixture(break_at=32,retest=True),1.0,"SELL")
-assert fresh and fresh["valid"] and fresh["levels"]["breakout_time"]==1700000000+32*300
-assert not select(trend_fixture(break_at=39),1.0,"SELL")["valid"]
-assert select(trend_fixture(length=50,break_at=32),1.0,"SELL") is None
-print("Active trendline proximity, expiry, three touches and closed break/retest tests passed.")
+# Direct parity on exactly the same PRO windows and data; no old V3 heuristics.
+rows=candles(400,21,.12,1.2)
+tf={k:rows for k in ("M5","M30","M15")}
+core=pro_strategy_engine.CORE
+d=pro_strategy_engine.candles(rows,220)
+ref=d[-2]
+pv=core["calculate_pivot_levels"](ref["high"],ref["low"],ref["close"],d[-1]["close"])
+assert pro_strategy_engine.evaluate("classic",tf,"M15")["pro_result"]==core["_classic_trade"](d,pv)
+assert pro_strategy_engine.evaluate("snr",tf,"M15")["pro_result"]==core["_snr_zone_analysis"](d)
+p=core["build_key_level_signal"](d,pv,news_blocked=False)
+p["technical"]=core["technical_analysis"](d,pv,p)
+assert pro_strategy_engine.evaluate("technical",tf,"M15")["pro_result"]==p
+for key,fn in (("trendline","_trendline_analysis"),("fibonacci","_fibonacci_analysis")):
+    assert pro_strategy_engine.evaluate(key,tf,"M15")["pro_result"]==core[fn](pro_strategy_engine.candles(rows,320))
+ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
+expected=core["build_ict_m30_m5"](pro_strategy_engine.candles(rows,260),pro_strategy_engine.candles(rows,260))
+ict.pop("evaluated_at",None);expected.pop("evaluated_at",None)
+assert ict==expected
+print("All six strategy adapters match the direct PRO formulas.")
 
 # PRO pilot stays read-only; legacy book and MTF reports serialize safely.
 import pro_pilot

@@ -83,65 +83,39 @@ def simulate(signals,base,symbol,start,end):
     return {**score(trades),"open":open_count,"gap_skips":gaps,"signals":len(signals)}
 
 def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn):
+    """Replay PRO candidate engine only; paper ATR execution model is unchanged."""
+    from pro_strategy_engine import evaluate, VERSION
     base=tf.get("M5",[])
     if len(base)<300:return {"status":"insufficient","reason":"M5 history < 300","symbol":symbol}
-    # All sources consist solely of already-closed bars. For daily/weekly
-    # contexts add one extra hour conservatively for timezone/DST uncertainty.
-    # Monthly is omitted, since fixed seconds cannot represent months.
     ordered={k:sorted({b[0]:b for b in rows}.values(),key=lambda b:b[0]) for k,rows in tf.items() if k in periods and k!="MN1" and rows}
     ends={k:[b[0]+periods[k]+(3600 if periods[k]>=86400 else 0) for b in rows] for k,rows in ordered.items()}
     start=base[0][0]+300;finish=base[-1][0]+300;split=int(start+(finish-start)*.6)
-    groups=defaultdict(list)
-    for key,frame in configured.items():groups[frame].append(key)
     output=[]
-    for frame,keys in groups.items():
-        context=tuple(context_fn(frame));needed=set((frame,*context))
-        if not needed.issubset(ordered):
-            output.extend({"strategy":k,"timeframe":frame,"status":"insufficient","reason":"Timeframe / higher-timeframe history missing"} for k in keys);continue
-        rows=ordered[frame]
-        minimum=200 if "technical" in keys else 24
-        # Use the last 900 eligible signal evaluations. Train/test splits are
-        # chronological and common across variants for each tested timeframe.
+    for key,frame in configured.items():
+        needed={"M5","M30"} if key=="ict" else {frame}
+        minimum={"ict":80,"technical":40,"classic":60,"trendline":40,"fibonacci":40,"snr":35}[key]
+        if not needed.issubset(ordered) or frame not in ordered:
+            output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Required PRO timeframe history missing"});continue
         indices=[i for i,t in enumerate(ends[frame]) if i>=minimum-1 and start<=t<finish][-MAX_EVALUATIONS:]
         if not indices:
-            output.extend({"strategy":k,"timeframe":frame,"status":"insufficient","reason":"Warmup history missing"} for k in keys);continue
-        eval_start=ends[frame][indices[0]]
-        boundary=max(split,int(eval_start+(finish-eval_start)*.6))
-        signals={k:{m:[] for m in MODES} for k in keys};count=0
+            output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Warmup history missing"});continue
+        eval_start=ends[frame][indices[0]];boundary=max(split,int(eval_start+(finish-eval_start)*.6))
+        signals=[];count=0
         for i in indices:
             t=ends[frame][i];local={}
             for f in needed:
                 n=bisect_right(ends[f],t)
-                if n<24:break
+                if n<(60 if key=="ict" and f=="M30" else minimum):break
                 local[f]=ordered[f][max(0,n-400):n]
             if len(local)!=len(needed):continue
-            fs={k:feature_fn(v) for k,v in local.items()};count+=1
-            gates={m:direction_gate(m,local[frame],fs,frame,context) for m in MODES}
-            cache={}
-            for m,gate in gates.items():
-                if gate=="WAIT":continue
-                actual=gate if gate is not None else fs[context[0]]["trend"] if fs[context[0]]["trend"]==fs[context[1]]["trend"] else "WAIT"
-                if actual=="WAIT":continue
-                if actual not in cache:cache[actual]=strategy_fn(local,fs,frame,context,research_trend=actual)
-                result=cache[actual]
-                for k in keys:
-                    v=result[k]
-                    if v["candidate"] in ("BUY","SELL"):
-                        signals[k][m].append((t,v["candidate"],fs[frame]["atr"]))
-        for key in keys:
-            if count<30:
-                output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Fewer than 30 eligible closed bars","evaluations":count});continue
-            modes={}
-            for m in MODES:
-                seq=signals[key][m]
-                modes[m]={"train":simulate([x for x in seq if x[0]<boundary],base,symbol,eval_start,boundary),
-                          "test":simulate([x for x in seq if x[0]>=boundary],base,symbol,boundary,finish+1)}
-            baseline=modes["strict"]["test"];qualified=[]
-            for m in ("continuation","reversal"):
-                q=modes[m]["test"];tr=modes[m]["train"]
-                if q["trades"]>=MIN_TEST_TRADES and tr["trades"]>=MIN_TEST_TRADES and q["net_r"]>0 and tr["net_r"]>0 and (q["profit_factor"] or 0)>=1.2 and q["max_dd_r"]<=5 and baseline["expectancy"] is not None and q["expectancy"]>baseline["expectancy"]:
-                    qualified.append(m)
-            output.append({"strategy":key,"timeframe":frame,"status":"tested","evaluations":count,"from":eval_start,"split":boundary,"to":finish,
-                           "modes":modes,"qualified":qualified,"decision":"research_only"})
-    return {"status":"complete","symbol":symbol,"from":start,"to":finish,"base_bars":len(base),"rows":output,
-            "method":"Technical candidates only; no historical AI votes. Next M5 close, ATR stop, 1.5R target, actual paper fee assumptions; 60/40 chronological split; no automatic promotion."}
+            v=evaluate(key,local,frame);count+=1
+            if v["candidate"] in ("BUY","SELL"):
+                signals.append((t,v["candidate"],feature_fn(local[frame])["atr"]))
+        if count<30:
+            output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Fewer than 30 eligible closed bars","evaluations":count});continue
+        modes={"pro":{"train":simulate([x for x in signals if x[0]<boundary],base,symbol,eval_start,boundary),
+                      "test":simulate([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
+        output.append({"strategy":key,"timeframe":frame,"status":"tested","evaluations":count,"from":eval_start,"split":boundary,"to":finish,
+                       "modes":modes,"qualified":[],"decision":"research_only"})
+    return {"status":"complete","symbol":symbol,"from":start,"to":finish,"base_bars":len(base),"rows":output,"engine":VERSION,
+            "method":"PRO shared candidate formulas only; no historical AI votes. Next M5 close, ATR paper stop, 1.5R target, paper fee assumptions; chronological split; no automatic promotion."}
