@@ -54,10 +54,10 @@ function stopLive(){clearTimeout(liveTimer);liveTimer=null;liveRequest?.abort();
 function startLive(p,fetcher,g){
  if(p.strategy!=='trendline'||liveTimer||liveRequest)return;
  const loop=async()=>{liveTimer=null;if(g!==generation||lastPayload?.strategy!=='trendline')return;
-   const controller=new AbortController();liveRequest=controller;const timeout=setTimeout(()=>controller.abort(),6000);
+   const started=performance.now();const controller=new AbortController();liveRequest=controller;const timeout=setTimeout(()=>controller.abort(),6000);
    try{const res=await fetcher('/api/strategy-chart/live?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{signal:controller.signal});if(!res.ok)throw Error('Live feed unavailable');const v=await res.json();if(g===generation&&v.symbol===p.symbol&&v.timeframe===p.timeframe)liveSnapshot={...v,receivedAt:Date.now()};}
    catch(e){if(g===generation)liveSnapshot=null;}
-   finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(g===generation&&lastPayload){applyLive(lastPayload);liveTimer=setTimeout(loop,3000);}}
+   finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(g===generation&&lastPayload){applyLive(lastPayload);liveTimer=setTimeout(loop,Math.max(0,1000-(performance.now()-started)));}}
  };loop();
 }
 function refreshAITrend(p,L,fetcher,g){
