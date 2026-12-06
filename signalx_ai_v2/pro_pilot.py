@@ -50,13 +50,23 @@ PROVIDERS=[
 PROVIDERS += [
  ("zai","Z.AI GLM Flash","ZAI_API_KEY","ZAI_FREE_MODEL","glm-4.7-flash","https://api.z.ai/api/paas/v4"),
  ("seek100","100milionseek","SEEK100_API_KEY","SEEK100_FREE_MODEL","deepseek-v4.1-flash-free","https://100milionseek.top/v1"),
- ("oneaiapikey","One AI API Key","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_FREE_MODEL","","https://api.oneaiapikey.com/v1"),
+ ("oneaiapikey","One AI · MiniMax","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_FREE_MODEL","","https://api.oneaiapikey.com/v1"),
+ ("oneai_deepseek","One AI · NVIDIA DeepSeek","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_DEEPSEEK_MODEL","","https://api.oneaiapikey.com/v1"),
+ ("oneai_qwen","One AI · Qwen","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_QWEN_MODEL","","https://api.oneaiapikey.com/v1"),
+ ("oneai_glm","One AI · GLM","ONEAIAPIKEY_API_KEY","ONEAIAPIKEY_GLM_MODEL","","https://api.oneaiapikey.com/v1"),
  ("sensenova","SenseNova Free Beta","SENSENOVA_API_KEY","SENSENOVA_FREE_MODEL","sensenova-6.8-flash-lite","https://token.sensenova.cn/v1"),
 ]
-SUPPORTED={"groq","gemini","openrouter","groq_qwen","mistral","cerebras","zai","seek100","oneaiapikey","sensenova"}
+ONEAI_IDS={"oneaiapikey","oneai_deepseek","oneai_qwen","oneai_glm"}
+ONEAI_MODELS={"oneaiapikey":"minimaxai-minimax-m3-1-flash:free","oneai_deepseek":"nvidia-deepseek-v4-1-flash:free","oneai_qwen":"qwen-qwen3.8-27b:free","oneai_glm":"z-ai-glm-5.3-flash:free"}
+SUPPORTED=ONEAI_IDS|{"groq","gemini","openrouter","groq_qwen","mistral","cerebras","zai","seek100","oneaiapikey","sensenova"}
 ENABLED={}
 RESULTS={}
 NEXT_CALL={}
+IN_FLIGHT=set()
+ONEAI_CURSOR=0
+
+def provider_lane(pid):
+    return "oneaiapikey" if pid in ONEAI_IDS else "groq" if pid=="groq_qwen" else pid
 def providers():
     approved={s.strip().lower() for s in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
     out=[]
@@ -66,7 +76,7 @@ def providers():
         if pid=="openrouter":permitted=permitted and (model=="openrouter/free" or model.endswith(":free"))
         if pid=="zai":permitted=permitted and model in ("glm-4.7-flash","glm-4.5-flash")
         if pid=="seek100":permitted=permitted and model=="deepseek-v4.1-flash-free"
-        if pid=="oneaiapikey":permitted=permitted and model.endswith(":free")
+        if pid in ONEAI_IDS:permitted=permitted and model==ONEAI_MODELS[pid]
         if pid=="sensenova":permitted=permitted and model=="sensenova-6.8-flash-lite" and os.getenv("SENSENOVA_FREE_BETA_CONFIRMED","").lower()=="true"
         allowed=bool(key and permitted)
         enabled=allowed and ENABLED.get(pid,True)
@@ -89,11 +99,12 @@ async def external_raw(client,pid,messages,max_tokens=1500):
     if not st or st["status"]!="READY":return None
     _,_,keyvar,_,_,url=next(p for p in PROVIDERS if p[0]==pid)
     key=os.getenv(keyvar,"").strip();model=st["model"]
-    lane="groq" if pid=="groq_qwen" else pid
-    if NEXT_CALL.get(lane,0)>time.monotonic():return None
+    lane=provider_lane(pid)
+    if lane in IN_FLIGHT or NEXT_CALL.get(lane,0)>time.monotonic():return None
+    IN_FLIGHT.add(lane)
     NEXT_CALL[lane]=time.monotonic()+15
     try:
-        if pid=="oneaiapikey":
+        if pid in ONEAI_IDS:
             catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
             catalog.raise_for_status()
             ids={m.get("id") for m in catalog.json().get("data",[]) if isinstance(m,dict)}
@@ -118,12 +129,23 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         RESULTS[pid]={"status":"OFFLINE","reason":"Network or response format error"}
         NEXT_CALL[lane]=time.monotonic()+120
         return None
+    finally:
+        IN_FLIGHT.discard(lane)
 
 async def first_external(client,messages,max_tokens=1500,max_attempts=2):
+    global ONEAI_CURSOR
     attempts=0
-    for p in providers():
-        lane="groq" if p["id"]=="groq_qwen" else p["id"]
-        if p["status"]!="READY" or NEXT_CALL.get(lane,0)>time.monotonic():continue
+    rows=providers()
+    oneai=[p for p in rows if p["id"] in ONEAI_IDS and p["status"]=="READY"]
+    if oneai:
+        offset=ONEAI_CURSOR%len(oneai)
+        oneai=oneai[offset:]+oneai[:offset]
+    # Preserve other provider priority; rotate within the shared One AI lane.
+    rows=[p for p in rows if p["id"] not in ONEAI_IDS]+oneai
+    for p in rows:
+        lane=provider_lane(p["id"])
+        if p["status"]!="READY" or lane in IN_FLIGHT or NEXT_CALL.get(lane,0)>time.monotonic():continue
+        if p["id"] in ONEAI_IDS:ONEAI_CURSOR+=1
         attempts+=1
         raw=await external_raw(client,p["id"],messages,max_tokens)
         if raw:return raw
