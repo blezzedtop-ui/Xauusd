@@ -224,6 +224,11 @@ def init_store():
                 if not gold_session_open(time.time()):
                     state["pending"]=None
                     state["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari tayyorlanmoqda"
+            # Invalidate only the old trendline calculation, not other strategies.
+            if state.get("strategies",{}).get("trendline",{}).get("trendline_version")!=2:
+                state.get("strategies",{}).pop("trendline",None)
+                state.get("strategy_scans",{}).pop("trendline",None)
+                state["last_poll"]=0
             # New deployment may have no chart cache yet. Start the existing worker
             # immediately; strategy_scans still deduplicate AI requests by closed candle.
             if any(not state.get("strategy_chart_feed",{}).get(f,{}).get("bars") for f in configured_timeframes(state).values()):
@@ -256,7 +261,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-v2-trendline" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -264,7 +269,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-v1")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-v2-trendline")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -530,6 +535,58 @@ def momentum_indicators(bars):
         for d in dx[period:]:adx=(adx*(period-1)+d)/period
     return ema(closes,20),ema(closes,50) if len(closes)>=50 else None,ema(closes,200) if len(closes)>=200 else None,rsi,adx
 
+def select_active_trendline(bars, atr, trend):
+    """Confirmed pivots only. Distance, recency and validity are mandatory."""
+    if len(bars)<24 or not math.isfinite(atr) or atr<=0:return None
+    n=len(bars);last=n-1;c=bars[last];close=c[4];candidates=[]
+    for field,side in ((3,"SELL"),(2,"BUY")):
+        # Rising support breaks SELL; falling resistance breaks BUY.
+        d=1 if side=="BUY" else -1
+        pivots=confirmed_pivots(bars[:-1],field,119)[-24:]
+        for ai,(i,a) in enumerate(pivots[:-2]):
+            for j,b in pivots[ai+1:-1]:
+                if j-i<4 or (b-a)*(1 if field==3 else -1)<.35*atr:continue
+                slope=(b-a)/(j-i)
+                line=lambda k:a+slope*(k-i)
+                now=line(last)
+                if now<=0 or close<=0:continue
+                distance=abs(close-now)/atr
+                if distance>2.5 or abs(close-now)/close>.10:continue
+                # First material close through the line is the only eligible break.
+                breach=next((k for k in range(i+1,n) if (bars[k][4]-line(k))*d>.15*atr),None)
+                if breach is not None:
+                    if breach<=j+2 or last-breach>8:continue
+                    br=bars[breach]
+                    if (br[4]-br[1])*d<.4*atr:continue
+                    if any((bars[k][4]-line(k))*d<-.25*atr for k in range(breach+1,n)):continue
+                limit=breach-3 if breach is not None else last-3
+                hits=[]
+                for k,p in pivots:
+                    if i<=k<=limit and abs(p-line(k))<=.25*atr and (not hits or k-hits[-1]>=3):
+                        hits.append(k)
+                if len(hits)<3 or j not in hits or hits[-1]<=j:continue
+                recent=last-hits[-1]
+                if recent>28:continue
+                # Discard an unbroken line abandoned by a strong move away.
+                if breach is None and any(abs(bars[k][4]-line(k))>4*atr and abs(bars[k][4]-bars[k][1])>=1.2*atr for k in range(hits[-1]+1,n)):continue
+                stop_at=breach if breach is not None else n
+                body_crosses=sum(1 for k in range(i+1,stop_at) if (bars[k][1]-line(k))*d>.2*atr or (bars[k][4]-line(k))*d>.1*atr)
+                cleanliness=1-body_crosses/max(1,stop_at-i-1)
+                if cleanliness<.90:continue
+                o,h,l,p=c[1:];body=abs(p-o);span=h-l
+                reject=span>0 and (p>o and p-l>=.55*span and min(o,p)-l>=.35*body if side=="BUY" else p<o and h-p>=.55*span and h-max(o,p)>=.35*body)
+                retest=(abs(l-now)<=.25*atr and close>now if side=="BUY" else abs(h-now)<=.25*atr and close<now)
+                valid=breach is not None and breach<last and side==trend and retest and reject
+                score=35*(1-distance/2.5)+30*(1-recent/28)+15*cleanliness+15*min(len(hits),6)/6+5*(1-(last-breach)/8 if breach is not None else 0)
+                levels={"anchor1_time":bars[i][0],"anchor1_price":a,"anchor2_time":bars[j][0],"anchor2_price":b,
+                        "trendline_now":now,"touches":len(hits),"last_touch_time":bars[hits[-1]][0],
+                        "distance_atr":round(distance,3),"quality_score":round(score,2),
+                        "breakout_time":bars[breach][0] if breach is not None else None}
+                candidates.append((valid,score,recent,distance,side,levels))
+    if not candidates:return None
+    valid,score,recent,distance,side,levels=max(candidates,key=lambda x:(x[0],x[1],-x[2],-x[3]))
+    return {"side":side,"valid":valid,"levels":levels}
+
 def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4"), research_trend=None):
     """Version 3: deterministic closed-candle hypotheses, not backtested rankings."""
     bars=tf[entry_tf]; c=bars[-1]; close=c[4]; atr=max(fs[entry_tf]["atr"],1e-9)
@@ -608,37 +665,15 @@ def strategy_set(tf, fs, entry_tf="M15", trend_frames=("H1","H4"), research_tren
         side,level,t=classic;valid=(c[3]<=level+.2*atr and close>level if side=="BUY" else c[2]>=level-.2*atr and close<level) and rejection(side,c)
         put("classic",side if valid else "WAIT","Breakout + retest + price action" if valid else "Breakout topildi; retest kutilmoqda",min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,breakout_level=level,breakout_time=t)
     else:put("classic","WAIT","Yopilgan sham bilan kuchli range breakout topilmadi",resistance=max(b[2] for b in prior[-20:]),support=min(b[3] for b in prior[-20:]))
-    # Trendline: three distinct confirmed pivots, no close through line before break.
-    lines=[];n=len(bars)
-    for field,side in ((3,"SELL"),(2,"BUY")):
-        ps=confirmed_pivots(prior,field)[-14:]
-        for ai,(i,a) in enumerate(ps[:-2]):
-            for j,b in ps[ai+1:-1]:
-                if j-i<4 or (b-a)*(1 if field==3 else -1)<=0:continue
-                slope=(b-a)/(j-i)
-                line=lambda k:a+slope*(k-i)
-                hits=[k for k,p in ps if k>=i and abs(p-line(k))<=.25*atr]
-                distinct=[]
-                for k in hits:
-                    if not distinct or k-distinct[-1]>=3:distinct.append(k)
-                if len(distinct)<3:continue
-                last_touch=distinct[-1]
-                for k in range(last_touch+1,n-1):
-                    if (bars[k][4]-line(k))*(1 if side=="BUY" else -1)>.15*atr and abs(bars[k][4]-bars[k][1])>=.4*atr:
-                        if any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)>.2*atr for q in range(i+1,k)):break
-                        if n-1-k<=8 and not any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)<-.25*atr for q in range(k+1,n-1)):
-                            now_line=line(n-1)
-                            valid=side==trend and (c[3]<=now_line+.25*atr and close>now_line if side=="BUY" else c[2]>=now_line-.25*atr and close<now_line) and rejection(side,c)
-                            lines.append((valid,len(distinct),k,side,i,a,j,b,now_line))
-                        break
-                else:
-                    if not any((bars[q][4]-line(q))*(1 if side=="BUY" else -1)>.2*atr for q in range(i+1,n-1)):
-                        lines.append((False,len(distinct),0,side,i,a,j,b,line(n-1)))
-    if lines:
-        valid,hits,k,side,i,a,j,b,level=max(lines,key=lambda z:(z[0],z[2]>0,z[1],z[2],z[6]))
-        put("trendline",side if valid else "WAIT","3 touch + close breakout + retest" if valid else "Kuchli trendline topildi; breakout/retest kutilmoqda",min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,
-            anchor1_time=bars[i][0],anchor1_price=a,anchor2_time=bars[j][0],anchor2_price=b,trendline_now=level,touches=hits,breakout_time=bars[k][0] if k else None)
-    else:put("trendline","WAIT","3 ta tasdiqlangan swing touch kutilmoqda")
+    # Trendline v2: relevant active line, never rank a distant historical line.
+    selected=select_active_trendline(bars,atr,trend)
+    if selected:
+        side=selected["side"];lv=selected["levels"];level=lv["trendline_now"]
+        put("trendline",side if selected["valid"] else "WAIT",
+            "3+ confirmed touches + fresh breakout + retest" if selected["valid"] else "Faol trendline; breakout/retest tasdig‘i kutilmoqda",
+            min(c[3],level)-.2*atr if side=="BUY" else max(c[2],level)+.2*atr,**lv)
+    else:put("trendline","WAIT","Faol trendline yo‘q: yaqinlik, 3 touch va sifat filtrlari")
+    out["trendline"]["trendline_version"]=2
     # Fibonacci: most recent confirmed impulse, OTE 61.8–78.6, valid OB/FVG confluence.
     fib=None
     if trend in ("BUY","SELL"):
@@ -1125,7 +1160,7 @@ async def tick(symbol):
                     age=now-close_ts
                     fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
                     old=previous.get(key,{})
-                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or (key=="trendline" and old.get("trendline_version")!=2)
                     if fresh and (is_new or changed):
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts}
@@ -1355,7 +1390,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     frame=configured_timeframes(s)[strategy]
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     setup=s.get("strategies",{}).get(strategy,{})
-    if setup.get("timeframe")!=frame:setup={}
+    if setup.get("timeframe")!=frame or (strategy=="trendline" and setup.get("trendline_version")!=2):setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed:setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
