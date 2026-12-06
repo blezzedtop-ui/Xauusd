@@ -10,7 +10,21 @@ const stamp=t=>t?new Date(typeof t==='number'?t*1000:t).toLocaleString('uz-UZ',{
 const clock=t=>new Date(t*1000).toLocaleString('en-GB',{timeZone:'Asia/Tashkent',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const tick=(t,type)=>{const d=new Date(t*1000),z={timeZone:'Asia/Tashkent'};return type===0?d.toLocaleString('en-GB',{...z,year:'numeric'}):type===1?d.toLocaleString('en-GB',{...z,month:'short'}):type===2?d.toLocaleString('en-GB',{...z,day:'2-digit',month:'short'}):d.toLocaleString('en-GB',{...z,hour:'2-digit',minute:'2-digit',hour12:false});};
 let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,busy=false,lastRequest=0,lastPayload=null,lastBarsKey='',lastDrawKey='',picked='current',requestFrame='',hadBars=false;
-let retryTimer=null,activeRequest=null;
+let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
+function refreshAITrend(p,L,fetcher,g){
+ if(p.strategy!=='trendline'||!p.bars?.length||!p.candle_close)return;
+ if(aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
+ if(aiRequest||Date.now()-aiRequestedAt<20000)return;
+ aiRequestedAt=Date.now();const controller=new AbortController();aiRequest=controller;
+ const timeout=setTimeout(()=>controller.abort(),65000);
+ (async()=>{try{
+   const res=await fetcher('/api/strategy-chart/ai-trendlines?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{method:'POST',signal:controller.signal});
+   if(!res.ok)throw Error('AI request failed');const result=await res.json();
+   if(g!==generation||lastPayload?.candle_close!==p.candle_close)return;
+   aiTrend=result.candle_close===p.candle_close?result:{status:'AI_WAIT',candle_close:p.candle_close,lines:[]};
+ }catch(e){if(g===generation&&lastPayload?.candle_close===p.candle_close)aiTrend={status:'AI_UNAVAILABLE',candle_close:p.candle_close,lines:[]};}
+ finally{clearTimeout(timeout);if(aiRequest===controller)aiRequest=null;if(g===generation&&lastPayload)draw(lastPayload,L);}})();
+}
 const chartColors={gold:'#e7c270',green:'#30d59a',red:'#f27886',blue:'#72a5ff',purple:'#b79aff',muted:'#95a4b5'};
 function libraryLoad(){
  if(window.LightweightCharts)return Promise.resolve(window.LightweightCharts);
@@ -70,7 +84,7 @@ function clean(){
  if(chart){chart.remove();chart=null;}
  candle=null;primitive=null;markerApi=null;emaSeries=[];lastPayload=null;lastBarsKey='';lastDrawKey='';requestFrame='';picked='current';hadBars=false;
 }
-function leave(){generation++;scope='';busy=false;lastRequest=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
+function leave(){generation++;scope='';busy=false;lastRequest=0;aiRequest?.abort();aiRequest=null;aiTrend=null;aiRequestedAt=0;clearTimeout(retryTimer);retryTimer=null;activeRequest?.abort();activeRequest=null;clean();}
 function create(L){
  const node=$('lw-chart');node.replaceChildren();
  chart=L.createChart(node,{autoSize:true,layout:{background:{type:'solid',color:'#0b1622'},textColor:'#b9c9da',fontSize:11,attributionLogo:true},grid:{vertLines:{color:'#25364666'},horzLines:{color:'#25364666'}},rightPriceScale:{borderColor:'#506276',scaleMargins:{top:.14,bottom:.14}},timeScale:{borderColor:'#506276',timeVisible:true,secondsVisible:false,rightOffset:7,barSpacing:8,tickMarkFormatter:tick},localization:{timeFormatter:clock},crosshair:{mode:0},handleScroll:true,handleScale:true});
@@ -84,51 +98,6 @@ function create(L){
 function barsOf(p){
  let prev=-Infinity;const result=[];
  for(const b of p.bars||[]){if(!Array.isArray(b)||b.length!==5||!b.every(finite)||b[0]<=prev||b[3]>Math.min(b[1],b[4])||b[2]<Math.max(b[1],b[4]))continue;prev=b[0];result.push({time:b[0],open:b[1],high:b[2],low:b[3],close:b[4]});}
- return result;
-}
-// Visual-only structure from the selected timeframe's confirmed, closed bars.
-function structuralTrendlines(bars,symbol){
- const n=bars.length,btc=/BTC/i.test(symbol||''),w=btc?7:5;
- if(n<2*w+8)return [];
- let atr=0;for(let i=n-14;i<n;i++){const b=bars[i],prev=bars[i-1];atr+=Math.max(b.high-b.low,Math.abs(b.high-prev.close),Math.abs(b.low-prev.close));}atr/=14;
- if(!finite(atr)||atr<=0)return [];
- const tol=atr*(btc ? .20 : .15),bodyTol=atr*.12,result=[];
- for(const up of [true,false]){
-   const key=up?'low':'high',pivots=[];
-   for(let i=w;i<n-w;i++){
-     const v=bars[i][key];let ok=true;
-     for(let j=i-w;j<=i+w;j++){
-       if(j===i)continue;
-       if(up?bars[j][key]<v:bars[j][key]>v){ok=false;break;}
-       if(j<i&&bars[j][key]===v){ok=false;break;}
-     }
-     if(ok)pivots.push(i);
-   }
-   const ps=pivots.slice(-60);let best=null;
-   for(let a=0;a<ps.length;a++)for(let b=a+1;b<ps.length;b++){
-     const i=ps[a],j=ps[b],span=j-i;
-     if(span<2*w)continue;
-     const v=bars[i][key],delta=bars[j][key]-v,slope=delta/span;
-     if(up?delta<atr*.2:delta> -atr*.2)continue;
-     const at=k=>v+slope*(k-i);
-     let valid=true;
-     for(let k=i;k<n;k++){
-       const bar=bars[k],edge=up?Math.min(bar.open,bar.close):Math.max(bar.open,bar.close);
-       const breach=up?at(k)-edge:edge-at(k);
-       const wick=up?at(k)-bar.low:bar.high-at(k);
-       if(breach>bodyTol||wick>tol*2){valid=false;break;}
-     }
-     if(!valid)continue;
-     let touches=0,lastTouch=-Infinity;
-     for(const k of ps){if(k<i||k-lastTouch<w)continue;if(Math.abs(bars[k][key]-at(k))<=tol){touches++;lastTouch=k;}}
-     if(touches<2)continue;
-     const endPrice=at(n-1),dist=Math.abs(bars[n-1].close-endPrice)/atr;
-     if(!finite(endPrice)||endPrice<=0)continue;
-     const score=Math.min(touches,6)*10+Math.min(span,120)/12+Math.max(0,20-(n-1-lastTouch)/4)-Math.min(dist,20);
-     if(!best||score>best.score)best={up,start:bars[i].time,end:bars[n-1].time,price:v,price2:endPrice,touches,dist,score};
-   }
-   if(best)result.push(best);
- }
  return result;
 }
 function draw(p,L){
@@ -167,7 +136,7 @@ function draw(p,L){
    line(levels.support,'SUPPORT',chartColors.green);line(levels.resistance,'RESISTANCE',chartColors.red);
  }
  let activeTrendDrawn=false,activeTrendUp=null,structure=[];
- if(p.strategy==='trendline'&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
+ if(p.strategy==='trendline'&&historical&&(historical||st.engine==='active-trendline-v2')&&(historical||finite(levels.distance_atr)&&levels.distance_atr<=2&&finite(levels.distance_pct)&&levels.distance_pct<=3)){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
@@ -178,10 +147,10 @@ function draw(p,L){
  }
  // Structural overlays are not signals and remain available in WAIT.
  if(p.strategy==='trendline'&&!historical){
-   structure=structuralTrendlines(bars,p.symbol).filter(t=>!activeTrendDrawn||t.up!==activeTrendUp);
+   structure=aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
    for(const t of structure){
      const color=t.dist>2?(t.up?'#30d59a88':'#f2788688'):(t.up?chartColors.green:chartColors.red);
-     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.touches>=3?2:1.5,dash:t.touches<3,label:(p.timeframe||'')+' '+(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch'});
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.touches>=3?2:1.5,dash:t.touches<3,label:'AI '+(p.timeframe||'')+' '+(t.up?'SUPPORT':'RESISTANCE')+' · '+t.touches+' touch'});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -229,9 +198,10 @@ function draw(p,L){
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud 400 sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
  if(p.strategy==='trendline'&&!historical){
-   const activeText=activeTrendDrawn?'Faol trendline V2 · '+levels.touches+' touch · '+fmt(levels.distance_atr)+' ATR · sifat '+levels.quality_score+' / 100 · '+(confirmed?'AI tasdiqlangan reja':st.reason||'WAIT'):'Faol savdo trendline yo‘q · WAIT.';
-   const visualText=structure.length?' · Strukturaviy grafik: '+structure.map(t=>(t.up?'support':'resistance')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', ')+'. Signal emas.':activeTrendDrawn?'':' · Yaroqli strukturaviy liniya topilmadi.';
-   $('lw-legend').textContent=activeText+visualText;
+   const result=aiTrend?.candle_close===p.candle_close?aiTrend:null;
+   const tradeText=confirmed?'AI tasdiqlangan savdo rejasi':'Savdo signali WAIT';
+   const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.up?'support':'resistance')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
+   $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
@@ -250,7 +220,7 @@ async function render(symbol,strategy,timeframe,fetcher){
    if(!res.ok)throw Error('Grafik ma’lumoti mavjud emas');
    const p=await res.json();if(g!==generation)return;
    if(p.symbol!==symbol||p.strategy!==strategy||p.timeframe!==timeframe){$('lw-status').textContent='Tanlangan timeframe uchun yangi ma’lumot kutilmoqda.';return;}
-   lastPayload=p;draw(p,L);delay=barsOf(p).length?15000:5000;
+   lastPayload=p;draw(p,L);refreshAITrend(p,L,fetcher,g);delay=barsOf(p).length?15000:5000;
  }catch(e){if(g===generation){$('lw-status').textContent='Ma’lumot olinmadi; avtomatik qayta tekshirilmoqda.';if(!hadBars){$('lw-empty').hidden=false;$('lw-empty-text').textContent='Server ma’lumoti kutilmoqda…';}}}
  finally{if(g===generation){busy=false;retryTimer=setTimeout(()=>render(symbol,strategy,timeframe,fetcher),delay+100);}}
 }
