@@ -4,6 +4,8 @@ import time
 import asyncio
 import logging
 import re
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 import httpx
 
 KEY = os.getenv("EXPLABS_API_KEY", "").strip() or os.getenv("EXPERIENTIAL_API_KEY", "").strip()
@@ -15,6 +17,8 @@ _cache = []
 _cache_at = 0.0
 _lock = asyncio.Lock()
 _status = {}
+_request_guard = asyncio.Lock()
+_next_request_at = 0.0
 log = logging.getLogger("uvicorn.error")
 
 def safe_error(exc):
@@ -25,7 +29,16 @@ def safe_error(exc):
         except Exception:
             code = ""
         code = code if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", code) else "unknown"
-        return f"HTTP {status} ({code})"
+        subtype = ""
+        try:
+            err = exc.response.json().get("error") or {}
+            msg = str(err.get("message") or "")
+            hit = re.search(r"\b(?:org_token_rate_limit(?:_hour|_day)?|org_rate_limit|per_location_rate_limit|key_rate_limit|identity_rate_limit)\b", msg)
+            if hit:
+                subtype = " · " + hit.group(0)
+        except Exception:
+            pass
+        return f"HTTP {status} ({code})" + subtype
     if isinstance(exc, httpx.RequestError):
         return type(exc).__name__
     if isinstance(exc, RuntimeError):
@@ -134,7 +147,36 @@ async def control(group, value=None, model=None):
         enabled[group] = bool(value)
     return {"ok": True, "enabled": dict(enabled), "selected": dict(selected)}
 
-async def complete(group, prompt):
+def retry_seconds(response):
+    value = response.headers.get("Retry-After", "")
+    try:
+        return max(12.0, float(value))
+    except (ValueError, TypeError):
+        try:
+            return max(12.0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+        except Exception:
+            return 60.0
+
+async def _chat_request(model, prompt, max_tokens):
+    global _next_request_at
+    async with _request_guard:
+        now = time.monotonic()
+        if now < _next_request_at:
+            raise RuntimeError("Experiential locally throttled")
+        # At most five starts per rolling minute across all SignalX modules.
+        _next_request_at = now + 12.5
+        async with httpx.AsyncClient(timeout=45) as client:
+            response = await client.post(BASE + "/v1/chat/completions",
+                headers={"Authorization": "Bearer " + KEY},
+                json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens})
+            if response.status_code == 429:
+                delay = retry_seconds(response)
+                _next_request_at = max(_next_request_at, time.monotonic() + delay)
+                log.warning("Experiential cooldown seconds=%.0f model=%s", delay, model)
+            response.raise_for_status()
+            return response.json()
+
+async def complete(group, prompt, max_tokens=2048):
     model = ""
     try:
         if not KEY or not enabled.get(group):
@@ -174,22 +216,17 @@ async def complete(group, prompt):
                     last = exc
                     continue
             try:
-                async with httpx.AsyncClient(timeout=45) as client:
-                    response = await client.post(BASE + "/v1/chat/completions",
-                        headers={"Authorization": "Bearer " + KEY},
-                        json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 2048})
-                    response.raise_for_status()
-                    data = response.json()
-                    answer = (data["choices"][0]["message"].get("content") or "").strip()
-                    if not answer:
-                        raise RuntimeError("Empty model response")
+                data = await _chat_request(model, prompt, max_tokens)
+                answer = (data["choices"][0]["message"].get("content") or "").strip()
+                if not answer:
+                    raise RuntimeError("Empty model response")
                 _status[group] = {"model": model, "status": "ONLINE", "error": ""}
                 log.info("Experiential completion ONLINE group=%s model=%s", group, model)
                 return answer, "experiential_" + group
             except Exception as exc:
                 last = exc
                 log.warning("Experiential completion failed group=%s model=%s error=%s", group, model, safe_error(exc))
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403, 429}:
                     break
         if last is not None:
             raise last
@@ -198,3 +235,13 @@ async def complete(group, prompt):
         _status[group] = {"model": model, "status": "ERROR", "error": safe_error(exc)}
         log.warning("Experiential routing failed group=%s error=%s", group, safe_error(exc))
         raise
+
+async def startup_probe():
+    # One small free-only check, no market context or trading action.
+    if not KEY or not enabled["free"]:
+        return
+    try:
+        await complete("free", "Reply with just OK.", max_tokens=64)
+        log.info("Experiential free startup probe passed")
+    except Exception as exc:
+        log.warning("Experiential free startup probe failed: %s", safe_error(exc))
