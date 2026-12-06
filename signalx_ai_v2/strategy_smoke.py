@@ -142,3 +142,15 @@ assert fresh and fresh["valid"] and fresh["levels"]["breakout_time"]==1700000000
 assert not select(trend_fixture(break_at=39),1.0,"SELL")["valid"]
 assert select(trend_fixture(length=50,break_at=32),1.0,"SELL") is None
 print("Active trendline proximity, expiry, three touches and closed break/retest tests passed.")
+
+# PRO pilot stays read-only; legacy book and MTF reports serialize safely.
+import pro_pilot
+pro_rows=candles(180,23,.15,1)
+pro=pro_pilot.report({"M5":pro_rows,"M15":pro_rows,"M30":pro_rows,"H1":pro_rows,"H4":pro_rows},{"M5":pro_rows[-1][0]+300,"M15":pro_rows[-1][0]+900,"M30":pro_rows[-1][0]+1800,"H1":pro_rows[-1][0]+3600,"H4":pro_rows[-1][0]+14400},ns["features"])
+assert set(pro["book"])=={"M5","M15","M30","H1","H4"}
+assert pro["algo"]["signal"] in ("BUY","SELL","WAIT")
+assert pro_pilot.book_patterns([],1)["signal"]=="WAIT"
+assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
+assert all("key" not in row for row in pro_pilot.providers())
+json.dumps(pro,allow_nan=False)
+print("PRO pilot legacy report and provider safety checks passed.")
