@@ -124,20 +124,20 @@ async def bridge(prompt):
     if historical and not manual:raise RuntimeError("Market closed or stale; historical analysis only")
     if historical:prompt="Market data is historical. For market questions label it historical and do not issue a fresh trading signal. Answer greetings normally.\n"+prompt
     if MANUAL_PENDING and not manual:raise RuntimeError("Manual AI request has priority")
-    if core.AI_PROVIDER_ENABLED.get("experiential",True):
-        try:
-            async with httpx.AsyncClient(timeout=48) as client:
-                r=await client.post(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-ai",
-                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol,"manual":manual})
-                if r.status_code==200:
-                    d=r.json();answer=d.get("text")
-                    if isinstance(answer,str) and answer.strip():
-                        core.AI_PROVIDER_STATUS["experiential"]={"status":"ONLINE","checked_at":datetime.now(timezone.utc).isoformat()}
-                        return answer,"experiential"
-        except Exception:pass
-        core.AI_PROVIDER_STATUS["experiential"]={"status":"LIMITED","checked_at":datetime.now(timezone.utc).isoformat(),"error":"Shared free quota, busy worker or provider unavailable"}
-    # The launcher passes only keys explicitly approved as free, never paid keys.
-    return await original(prompt)
+    experiential=core.AI_PROVIDER_ENABLED.get("experiential",True)
+    try:
+        async with httpx.AsyncClient(timeout=48) as client:
+            r=await client.post(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-ai",
+                headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol,"manual":manual,"experiential":experiential})
+            if r.status_code==200:
+                d=r.json();answer=d.get("text")
+                if isinstance(answer,str) and answer.strip():
+                    pid=d.get("provider","experiential")
+                    core.AI_PROVIDER_STATUS[pid]={"status":"ONLINE","checked_at":datetime.now(timezone.utc).isoformat()}
+                    return answer,pid
+    except Exception:pass
+    if experiential:core.AI_PROVIDER_STATUS["experiential"]={"status":"LIMITED","checked_at":datetime.now(timezone.utc).isoformat(),"error":"Shared free quota, busy worker or provider unavailable"}
+    raise RuntimeError("No approved shared free AI provider responded")
 core.ai_json_completion=bridge
 @core.app.middleware("http")
 async def bridge_provider_status(request:Request,call_next):

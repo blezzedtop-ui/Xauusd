@@ -790,11 +790,18 @@ def choose_models(state,strategies):
     return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
 
 def model_identity(mid):
-    return mid.removesuffix(":free").split("/")[-1]
+    slug=mid.removesuffix(":free").split("/")[-1]
+    return "deepseek-v4.1-flash" if slug=="deepseek-v4.1-flash-free" else slug
+
+def external_vote_models():
+    # A generic free router or an ambiguous relay alias is not an independent
+    # model vote. Those routes remain available for Q&A and manual analysis.
+    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova"}] if AI_SETTINGS["free"] else []
 
 def enabled_model_ids():
     ids=unique_free() if AI_SETTINGS["free"] else []
     found={model_identity(m):m for m in ids}
+    for p in external_vote_models():found.setdefault(model_identity(p["model"]),p["model"])
     if paid_approved():
         for m in AI_SETTINGS.get("paid_ids",[]):
             if isinstance(m,str) and m and not m.endswith(":free"):
@@ -1011,6 +1018,27 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             stop_reason="API limitiga yetildi; qolgan modellar navbatda"
             break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
+    # Extra verified free models share the same strategy parser and existing
+    # consensus threshold; no duplicate alias or automatic paid fallback.
+    already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
+    external_attempts=0
+    for route in external_vote_models():
+        mid=route["model"]
+        if model_identity(mid) in already_external:continue
+        if external_attempts>=3 or time.monotonic()+25>=deadline:break
+        external_attempts+=1
+        raw=await pro_pilot.external_raw(client,route["id"],messages,max_tokens=1500)
+        if not raw:continue
+        try:
+            response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
+            result=parse(response,mid,"FREE")
+        except Exception:continue
+        result["provider"]=route["id"]
+        result["label"]=route["label"]+" · "+mid
+        votes.append(result)
+        already_external.add(model_identity(mid))
+    state["model_coverage"]["external_attempted"]=external_attempts
+    state["model_coverage"]["external_answered"]=sum(bool(v.get("provider")) for v in votes)
     # Explicit owner-approved paid mode supplements free votes, or works alone.
     if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
         global PAID_MODELS, PAID_DISCOVERED
@@ -1360,6 +1388,14 @@ async def legacy_redirect():
 
 @app.api_route("/pro/{legacy_path:path}",methods=["GET","HEAD","POST"])
 async def legacy_proxy(legacy_path:str,request:Request):
+    if legacy_path=="api/v1/ai/providers/control" and request.method=="POST":
+        body=await request.json()
+        if not isinstance(body,dict):raise HTTPException(400,"Invalid control")
+        pid=body.get("provider")
+        if pid and pid!="experiential":
+            if not isinstance(body.get("enabled"),bool) or not pro_pilot.control(pid,body["enabled"]):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
+            return {"ok":True,"provider":pid,"enabled":body["enabled"]}
+        if isinstance(body.get("all_enabled"),bool):pro_pilot.set_all(body["all_enabled"])
     selected=legacy_host.request_symbol(request,legacy_path)
     if selected not in STATES:raise HTTPException(400,"Unsupported PRO symbol")
     base=BASE_CACHE.get(selected)
@@ -1418,6 +1454,7 @@ class LegacyAIInput(BaseModel):
     prompt:str=Field(min_length=1,max_length=32000)
     symbol:str="XAU/USD"
     manual:bool=False
+    experiential:bool=True
 
 @app.post("/api/internal/legacy-ai")
 async def legacy_shared_ai(body:LegacyAIInput):
@@ -1428,7 +1465,7 @@ async def legacy_shared_ai(body:LegacyAIInput):
     if historical and not body.manual:
         raise HTTPException(409,"Market closed or stale; historical analysis only")
     # Parent lock serializes token reservation with the main AI engine.
-    if not STORE_OK or not EXPLABS or not AI_SETTINGS["free"]:
+    if not STORE_OK or not ((body.experiential and EXPLABS and AI_SETTINGS["free"]) or any(p["enabled"] for p in pro_pilot.providers())):
         raise HTTPException(429,"Shared free AI disabled")
     if not body.manual and (LEGACY_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25):
         raise HTTPException(429,"Automatic AI deferred")
@@ -1447,24 +1484,26 @@ async def legacy_shared_ai(body:LegacyAIInput):
             if delay:await asyncio.sleep(delay)
         LEGACY_AI_LAST=time.monotonic()
         async with httpx.AsyncClient(timeout=18) as client:
-            await refresh_catalog(client)
-            pool=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
-            pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),m))
-            q=await refresh_free_quota(client,force=True)
-            if not pool or not q.get("available") or q["remaining"]<len(body.prompt.encode("utf-8"))+8192:
-                raise HTTPException(429,"Verified shared free quota unavailable")
-            model=pool[0]
-            try:
-                resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}],"max_tokens":1800},timeout=18)
-                if resp.status_code!=200:
-                    COOLDOWN[model]=time.time()+300
-                    raise HTTPException(503,"Shared provider unavailable")
-                answer=resp.json()["choices"][0]["message"]["content"]
-                if not isinstance(answer,str) or not answer.strip():raise ValueError("empty answer")
-                return {"text":answer,"model":model,"historical":historical}
-            except HTTPException:raise
-            except Exception:raise HTTPException(503,"Shared provider response unavailable")
-            finally:await refresh_free_quota(client,force=True)
+            messages=[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}]
+            if body.experiential and EXPLABS and AI_SETTINGS["free"]:
+                try:
+                    await refresh_catalog(client)
+                    pool=[m for m in unique_free() if COOLDOWN.get(m,0)<=time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
+                    pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),m))
+                    q=await refresh_free_quota(client,force=True)
+                    if pool and q.get("available") and q["remaining"]>=len(body.prompt.encode("utf-8"))+8192:
+                        model=pool[0]
+                        try:
+                            resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=12)
+                            if resp.status_code==200:
+                                answer=resp.json()["choices"][0]["message"]["content"]
+                                if isinstance(answer,str) and answer.strip():return {"text":answer,"model":model,"provider":"experiential","historical":historical}
+                            COOLDOWN[model]=time.time()+300
+                        except Exception:COOLDOWN[model]=time.time()+300
+                except Exception:pass
+            raw=await pro_pilot.first_external(client,messages,max_tokens=1800,max_attempts=1)
+            if raw:return {**raw,"historical":historical}
+            raise HTTPException(503,"No approved free AI provider responded")
     finally:LOCK.release()
 
 @app.get("/api/health")
@@ -1559,6 +1598,15 @@ async def pro_pilot_view(symbol:str="XAU/USD"):
     return JSONResponse({"symbol":symbol,"report":report or None,
         "providers":providers,"quota":dict(FREE_QUOTA),"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),
         "note":"Read-only pilot. No order execution. Provider fallback is limited to authorized free routes."},headers={"Cache-Control":"no-store"})
+
+class FreeProviderControl(BaseModel):
+    provider:str
+    enabled:StrictBool
+
+@app.post("/api/pro-pilot/provider-control")
+async def free_provider_control(body:FreeProviderControl):
+    if not pro_pilot.control(body.provider,body.enabled):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
+    return {"ok":True,"providers":pro_pilot.providers()}
 
 class ProTestBody(BaseModel):
     symbol:str
