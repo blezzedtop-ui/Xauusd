@@ -111,11 +111,31 @@ def permitted(path,method):
         return path in ("api/v1/ai/chat","api/v1/ai/providers/control","api/v1/signals/save","api/v1/signals/save-advanced","api/v1/signals/record-module","api/v2/signal-history/refresh")
     return False
 
-def page_html(html,embedded=False):
+SYMBOLS={"XAU/USD","BTC/USD"}
+def request_symbol(request,path):
+    # Market endpoints carry their instrument in the path; the selected
+    # workspace header covers history, chat, and provider requests.
+    for symbol in SYMBOLS:
+        if path.upper().endswith("/"+symbol):return symbol
+    return request.headers.get("X-SignalX-Symbol") or request.query_params.get("symbol") or "XAU/USD"
+
+def page_html(html,embedded=False,selected="XAU/USD"):
     # API base is scoped, and the browser never receives the internal bearer.
     banner='<div style="position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#0b1420;color:#f0c979;border:1px solid #d4ae60;padding:10px 14px;border-radius:9px;font:13px system-ui"><a href="/" style="color:#f0c979;text-decoration:none">← SignalX AI</a> · PRO · MT5 OFF</div>'
     script='<script>window.API_BASE_URL=location.origin+"/pro";localStorage.setItem("trading_token","session-only");</script>'
+    script=script.replace('window.API_BASE_URL=', 'window.SIGNALX_PRO_SYMBOL='+json.dumps(selected)+';window.API_BASE_URL=')
     html=html.replace("<head>","<head>"+script,1)
+    if selected=="BTC/USD":
+        # Exact instrument labels; do not alter the MT5 transport boundary.
+        html=html.replace("OANDA:XAUUSD · real-time market chart","COINBASE:BTCUSD · real-time market chart")
+        html=html.replace("XAUUSDm — Auto Trend Line + Fibonacci","BTCUSD — Auto Trend Line + Fibonacci").replace("Exness MT5 · XAUUSDm · tanlangan timeframe","Twelve Data · BTC/USD · yopilgan shamlar")
+        html=html.replace("XAUUSD Market Overview","BTCUSD Market Overview").replace("XAUUSD TRADING","BTCUSD TRADING").replace("XAUUSD — Trading Terminal","BTCUSD — Trading Terminal")
+        html=html.replace('class="symbol">XAU/USD','class="symbol">BTC/USD').replace("XAUUSD real market history","BTCUSD real market history").replace("XAUUSD · H4","BTCUSD · H4").replace("XAUUSD · M30","BTCUSD · M30").replace('id="ictSymbol">XAU/USD','id="ictSymbol">BTC/USD')
+        html=html.replace("Bugun XAUUSD","Bugun BTCUSD").replace("Kecha XAUUSD","Kecha BTCUSD").replace("XAUUSD uchun bullish","BTCUSD uchun bullish")
+    else:html=html.replace("Exness MT5 · XAUUSDm · tanlangan timeframe","Twelve Data · XAU/USD · yopilgan shamlar")
+    html=html.replace('<option value="EUR/USD">EURUSD</option>','<option value="BTC/USD">BTCUSD</option>')
+    if not embedded:
+        banner=banner.replace(' · PRO · MT5 OFF',' · PRO · MT5 OFF · <a style="color:#f0c979" href="/pro/?symbol=XAU%2FUSD">XAU/USD</a> · <a style="color:#f0c979" href="/pro/?symbol=BTC%2FUSD">BTC/USD</a>')
     # Gateway HTML uses an absolute API path; scope it as well.
     html=html.replace("fetch('/api/","fetch('/pro/api/").replace('fetch("/api/','fetch("/pro/api/')
     if embedded:
@@ -138,8 +158,9 @@ select(desired);
     else:html+=banner
     return html
 
-async def proxy(request,path,market_closed=False,market_stale=False):
+async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale=False):
     method=request.method.upper();path=path.lstrip("/")
+    if selected not in SYMBOLS:return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
     if not permitted(path,method):
         return JSONResponse({"detail":"PRO: real MT5/AutoTrade va eski autentifikatsiya bloklangan; umumiy SignalX sessiyasi ishlatiladi."},status_code=403)
     if method=="POST" and (market_closed or market_stale) and path.startswith(("api/v1/signals/","api/v2/signal-history/")):
@@ -149,7 +170,12 @@ async def proxy(request,path,market_closed=False,market_stale=False):
         return JSONResponse({"detail":"PRO backend unavailable","status":STATUS},status_code=503)
     raw=await request.body() if method=="POST" else b""
     if len(raw)>128*1024:return JSONResponse({"detail":"Request too large"},status_code=413)
-    headers={"Authorization":"Bearer "+INTERNAL_AUTH}
+    if method=="POST":
+        try:body=json.loads(raw) if raw else {}
+        except ValueError:return JSONResponse({"detail":"Invalid JSON"},status_code=400)
+        if not isinstance(body,dict) or (body.get("symbol") and body["symbol"]!=selected):
+            return JSONResponse({"detail":"Instrument mismatch"},status_code=400)
+    headers={"Authorization":"Bearer "+INTERNAL_AUTH,"X-SignalX-Symbol":selected}
     if method=="POST":headers["Content-Type"]="application/json"
     async with SEM:
         try:
@@ -158,9 +184,14 @@ async def proxy(request,path,market_closed=False,market_stale=False):
         except httpx.HTTPError:return JSONResponse({"detail":"PRO backend timeout or unavailable"},status_code=503)
     ct=r.headers.get("content-type","application/octet-stream")
     if r.is_redirect:return JSONResponse({"detail":"Legacy redirect disabled"},status_code=403)
-    if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text,embedded=path=="" and request.query_params.get("embedded")=="1"))
+    if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text,embedded=path=="" and request.query_params.get("embedded")=="1",selected=selected))
     if method=="GET" and path=="app.js" and r.status_code==200:
         js=r.text
+        js=js.replace("const symbol='XAU/USD';const TV_SYMBOL='OANDA:XAUUSD';","const symbol=window.SIGNALX_PRO_SYMBOL==='BTC/USD'?'BTC/USD':'XAU/USD';const TV_SYMBOL=symbol==='BTC/USD'?'COINBASE:BTCUSD':'OANDA:XAUUSD';")
+        js=js.replace("const headers={'Content-Type':'application/json',...(opt.headers||{})}","const headers={'Content-Type':'application/json','X-SignalX-Symbol':symbol,...(opt.headers||{})}")
+        js=js.replace("sym=document.getElementById('historyV2Symbol')?.value||''","sym=document.getElementById('historyV2Symbol')?.value||symbol")
+        js=js.replace("setText('dedAiSymbol','XAUUSD')","setText('dedAiSymbol',symbol.replace('/',''))")
+        js=js.replace("FAQAT Exness MT5 XAUUSDm candlelari","Twelve Data · yopilgan shamlar")
         js=js.replace("if(c.mode!=='live') throw Error", "if(!['live','closed-candle','market-closed','historical-stale'].includes(c.mode)) throw Error")
         js=js.replace("if(q?.mode==='live' && q.price!=null)", "if(['live','closed-candle','market-closed','historical-stale'].includes(q?.mode) && q.price!=null)")
         js=js.replace("$('mode').textContent=marketWS&&marketWS.readyState===WebSocket.OPEN?'LIVE STREAM':'LIVE REST'; $('mode').style.color='var(--green)'; $('chartStatus').textContent='LIVE';", "$('mode').textContent=q.market_closed?'MARKET CLOSED':q.stale?'HISTORICAL':'CLOSED OHLC'; $('mode').style.color=q.market_closed||q.stale?'#e7bd69':'var(--green)'; $('chartStatus').textContent='CLOSED OHLC';")
@@ -173,7 +204,7 @@ async def proxy(request,path,market_closed=False,market_stale=False):
     if method=="GET" and path.startswith("api/v1/") and "application/json" in ct and r.status_code==200:
         try:
             data=r.json()
-            if isinstance(data,dict) and path.startswith(("api/v1/analysis/","api/v1/quote/","api/v1/candles/","api/v1/pivots/","api/v1/multi-timeframe/","api/v1/book-openai-analysis/","api/v1/signals/","api/v1/snr/","api/v1/ai-smart-analysis/","api/v1/ict/")):
+            if isinstance(data,dict) and path.startswith(("api/v1/analysis/","api/v1/quote/","api/v1/candles/","api/v1/pivots/","api/v1/multi-timeframe/","api/v1/book-openai-analysis/","api/v1/signals/","api/v1/snr/","api/v1/ai-smart-analysis/","api/v1/ict/","api/v1/trend-lines/","api/v1/algotrade/","api/v1/ai-signals/")):
                 data["market_closed"]=market_closed;data["stale"]=market_stale
                 data["data_source"]="Twelve Data · closed OHLC"
                 if data.get("provider")=="TradingView":data["provider"]="Twelve Data"
