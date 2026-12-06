@@ -20,7 +20,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-import experiential_gateway as experiential
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +34,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 load_dotenv()
+import experiential_gateway as experiential
 
 APP_TITLE = os.getenv("APP_TITLE", "Trading SaaS Analytics Platform")
 MARKET_PROVIDER = os.getenv("MARKET_PROVIDER", "auto").lower()
