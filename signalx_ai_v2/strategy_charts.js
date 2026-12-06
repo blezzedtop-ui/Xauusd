@@ -149,8 +149,8 @@ function draw(p,L){
  if(p.strategy==='trendline'&&!historical){
    structure=aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
    for(const t of structure){
-     const color=t.scope==='GLOBAL'?(t.up?'#32e7a7':'#ff6377'):(t.dist>2?(t.up?'#30d59a88':'#f2788688'):(t.up?chartColors.green:chartColors.red));
-     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.scope==='GLOBAL'?3:(t.touches>=3?2:1.5),dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
+     const color=t.up?'#32e7a7':'#ff6377';
+     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')});
    }
  }
  if(p.strategy==='fibonacci'){
@@ -209,7 +209,7 @@ function draw(p,L){
        const t=structure.find(x=>x.group===group),el=document.createElement('div');el.className='tile';
        const title=document.createElement('strong');title.style.color=t?(t.up?chartColors.green:chartColors.red):'#95a4b5';
        title.textContent=group.replace('_',' ')+' · '+(t?(t.status==='BROKEN'?'BROKEN':t.touches<3?'2 TOUCH':'FOUND'):(result?.groups?.[group]==='NOT_FOUND'?'NOT FOUND':result?.status==='AI_UNAVAILABLE'?'AI UNAVAILABLE':'AI WAIT'));
-       const details=document.createElement('p');details.className='muted';details.textContent=t?(t.span_bars||0)+' sham · '+t.touches+' touch · A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Oxiri: '+fmt(t.price2):(result?.groups?.[group]==='NOT_FOUND'?'Haqiqiy mos swing juftligi topilmadi.':'AI tasdig‘i kutilmoqda.');
+       const details=document.createElement('p');details.className='muted';details.textContent=t?(t.span_bars||0)+' sham · '+t.touches+' touch · A: '+fmt(t.price)+' · B: '+fmt(t.anchor2_price)+' · Oxiri: '+fmt(t.price2)+' · Body cross: '+(t.body_crosses??'—')+(t.break_reason?' · '+t.break_reason+' invalidation':''):(result?.groups?.[group]==='NOT_FOUND'?'Haqiqiy mos swing juftligi topilmadi.':'AI tasdig‘i kutilmoqda.');
        el.append(title,details);cards.append(el);
      }
    }
