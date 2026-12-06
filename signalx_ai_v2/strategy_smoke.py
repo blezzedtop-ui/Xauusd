@@ -42,7 +42,7 @@ for length in (24,50,199,200,250,400):
                     if item["candidate"]=="WAIT":assert "entry" not in lv
                 if length<40:assert output["technical"]["candidate"]=="WAIT"
                 for k,item in output.items():
-                    assert item["engine"]==pro_strategy_engine.VERSION
+                    assert item["engine"]==pro_strategy_engine.engine_for(k)
                     assert item["pro_signal"]==item["pro_result"].get("signal","WAIT")
 for price in (0.1,100,4000):
     flat=[[1700000000+i*300,price,price,price,price] for i in range(250)]
@@ -132,13 +132,47 @@ assert pro_strategy_engine.evaluate("snr",tf,"M15")["pro_result"]==core["_snr_zo
 p=core["build_key_level_signal"](d,pv,news_blocked=False)
 p["technical"]=core["technical_analysis"](d,pv,p)
 assert pro_strategy_engine.evaluate("technical",tf,"M15")["pro_result"]==p
-for key,fn in (("trendline","_trendline_analysis"),("fibonacci","_fibonacci_analysis")):
+for key,fn in (("fibonacci","_fibonacci_analysis"),):
     assert pro_strategy_engine.evaluate(key,tf,"M15")["pro_result"]==core[fn](pro_strategy_engine.candles(rows,320))
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
 expected=core["build_ict_m30_m5"](pro_strategy_engine.candles(rows,260),pro_strategy_engine.candles(rows,260))
 ict.pop("evaluated_at",None);expected.pop("evaluated_at",None)
 assert ict==expected
-print("All six strategy adapters match the direct PRO formulas.")
+print("Five unchanged strategy adapters match direct PRO formulas.")
+# Regression of distant BTC H4 line, old support/resistance and false breaks.
+def active_fixture(d=1,far=False,old=False,body_cross=False,break_at=None,retest=False):
+    n=70 if old else 40
+    rows=[]
+    for i in range(n):
+        p=100+i*.12
+        o,h,l,c=p+.65,p+1.1,p+.45,p+.70
+        if i in (5,15,25):l=p
+        if body_cross and i==12:o,c,l=p-.6,p-.5,p-.8
+        if far and i>=28:o+=10;h+=10;l+=10;c+=10
+        if break_at is not None and i>=break_at:
+            o,h,l,c=p-.65,p-.3,p-.95,p-.7
+            if i==break_at:o,h,l,c=p+.65,p+.8,p-.9,p-.6
+            if retest and i==n-1:o,h,l,c=p-.2,p+.1,p-.75,p-.55
+        if d==-1:o,h,l,c=200-o,200-l,200-h,200-c
+        rows.append([1700000000+i*14400,o,h,l,c])
+    return pro_strategy_engine.candles(rows,320)
+active=pro_strategy_engine.active_trendline
+for direction in (1,-1):
+    near=active(active_fixture(direction))
+    assert near["available"] and near["touches"]>=3 and near["distance_atr"]<=2 and near["distance_pct"]<=3,near
+    assert not active(active_fixture(direction,far=True))["available"]
+    assert not active(active_fixture(direction,old=True))["available"]
+    assert not active(active_fixture(direction,body_cross=True))["available"]
+    fresh=active(active_fixture(direction,break_at=35,retest=True))
+    assert fresh["available"] and fresh["signal"]==("SELL" if direction==1 else "BUY"),fresh
+    assert active(active_fixture(direction,break_at=39))["signal"]=="WAIT"
+    assert not active(active_fixture(direction,break_at=31))["available"]
+# Realistic BTC-price scale with 18% move away from the old line.
+btc=[{**b,**{k:b[k]*520 for k in ("open","high","low","close")}} for b in active_fixture(-1)]
+for b in btc[28:]:
+    for k in ("open","high","low","close"):b[k]-9000
+assert not active(btc)["available"]
+print("Active trendline V2: near support/resistance, stale, far BTC, body crossing, closed breakout and retest passed.")
 
 # PRO pilot stays read-only; legacy book and MTF reports serialize safely.
 import pro_pilot
