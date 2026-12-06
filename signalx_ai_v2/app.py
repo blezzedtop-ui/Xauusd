@@ -790,11 +790,18 @@ def choose_models(state,strategies):
     return sorted(available,key=lambda m:(attempts.get(m,{}).get("time",0),m))
 
 def model_identity(mid):
-    return mid.removesuffix(":free").split("/")[-1]
+    slug=mid.removesuffix(":free").split("/")[-1]
+    return "deepseek-v4.1-flash" if slug=="deepseek-v4.1-flash-free" else slug
+
+def external_vote_models():
+    # A generic free router or an ambiguous relay alias is not an independent
+    # model vote. Those routes remain available for Q&A and manual analysis.
+    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova"}] if AI_SETTINGS["free"] else []
 
 def enabled_model_ids():
     ids=unique_free() if AI_SETTINGS["free"] else []
     found={model_identity(m):m for m in ids}
+    for p in external_vote_models():found.setdefault(model_identity(p["model"]),p["model"])
     if paid_approved():
         for m in AI_SETTINGS.get("paid_ids",[]):
             if isinstance(m,str) and m and not m.endswith(":free"):
@@ -1011,6 +1018,27 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             stop_reason="API limitiga yetildi; qolgan modellar navbatda"
             break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
+    # Extra verified free models share the same strategy parser and existing
+    # consensus threshold; no duplicate alias or automatic paid fallback.
+    already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
+    external_attempts=0
+    for route in external_vote_models():
+        mid=route["model"]
+        if model_identity(mid) in already_external:continue
+        if external_attempts>=3 or time.monotonic()+25>=deadline:break
+        external_attempts+=1
+        raw=await pro_pilot.external_raw(client,route["id"],messages,max_tokens=1500)
+        if not raw:continue
+        try:
+            response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
+            result=parse(response,mid,"FREE")
+        except Exception:continue
+        result["provider"]=route["id"]
+        result["label"]=route["label"]+" · "+mid
+        votes.append(result)
+        already_external.add(model_identity(mid))
+    state["model_coverage"]["external_attempted"]=external_attempts
+    state["model_coverage"]["external_answered"]=sum(bool(v.get("provider")) for v in votes)
     # Explicit owner-approved paid mode supplements free votes, or works alone.
     if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
         global PAID_MODELS, PAID_DISCOVERED
