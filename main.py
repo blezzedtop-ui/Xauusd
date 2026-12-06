@@ -5251,6 +5251,7 @@ async def _start_autotrade_worker() -> None:
     # itself checks MT5_AUTO_TRADING on every cycle, so OFF means idle and
     # ON immediately resumes signal generation without a redeploy.
     asyncio.create_task(_autotrade_worker())
+    asyncio.create_task(experiential.startup_probe())
 
 
 MT5_CANDLE_MAX_AGE = int(os.getenv("MT5_CANDLE_MAX_AGE", "20"))
