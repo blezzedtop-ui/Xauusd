@@ -2104,7 +2104,7 @@ def chart_display_candidates(rows,symbol):
     """Keep full history available, but prefer major lines in current structure.
     Do not alter the worker's existing trade-candidate or risk logic."""
     full=chart_line_candidates(rows,symbol)
-    recent=chart_line_candidates(rows[-320:],symbol) if len(rows)>320 else full
+    recent=chart_line_candidates(rows[-400:],symbol) if len(rows)>400 else full
     idx={b[0]:i for i,b in enumerate(rows)}
     n=len(rows);out=[]
     for group in CHART_LINE_GROUPS:
@@ -2128,7 +2128,7 @@ def chart_display_candidates(rows,symbol):
                 latest=idx.get(c["touch_times"][-1],-1)
                 end=idx.get(c["end"],-1)
                 return (latest>=n-100 or (c["status"]=="BROKEN" and end>=n-100),
-                        c["status"]=="ACTIVE",latest>=n-320,
+                        c["status"]=="ACTIVE",latest>=n-400,
                         min(c["touches"],6),latest,c["score"])
             chosen=sorted(distinct.values(),key=rank,reverse=True)[:5] or broad
             # If relevant current candidates exist, exclude obsolete structures
@@ -2137,7 +2137,7 @@ def chart_display_candidates(rows,symbol):
             if relevant:chosen=relevant
         for i,c in enumerate(chosen,1):
             c=dict(c);c["id"]=group+str(i)
-            c["historical_only"]=idx.get(c["touch_times"][-1],-1)<n-320 and not (c["status"]=="BROKEN" and idx.get(c["end"],-1)>=n-100)
+            c["historical_only"]=idx.get(c["touch_times"][-1],-1)<n-400 and not (c["status"]=="BROKEN" and idx.get(c["end"],-1)>=n-100)
             out.append(c)
     return out
 
