@@ -148,7 +148,9 @@ def active_fixture(d=1,far=False,old=False,body_cross=False,break_at=None,retest
         o,h,l,c=p+.65,p+1.1,p+.45,p+.70
         if i in (5,15,25):l=p
         if body_cross and i==12:o,c,l=p-.6,p-.5,p-.8
-        if far and i>=28:o+=10;h+=10;l+=10;c+=10
+        if far and i>=28:
+            gap=10 if far is True else float(far)
+            o+=gap;h+=gap;l+=gap;c+=gap
         if break_at is not None and i>=break_at:
             o,h,l,c=p-.65,p-.3,p-.95,p-.7
             if i==break_at:o,h,l,c=p+.65,p+.8,p-.9,p-.6
@@ -167,21 +169,16 @@ for direction in (1,-1):
     assert fresh["available"] and fresh["signal"]==("SELL" if direction==1 else "BUY"),fresh
     assert active(active_fixture(direction,break_at=39))["signal"]=="WAIT"
     assert not active(active_fixture(direction,break_at=31))["available"]
-# Realistic BTC-price scale with 18% move away from the old line.
-btc=[{**b,**{k:b[k]*520 for k in ("open","high","low","close")}} for b in active_fixture(-1)]
-before=active(btc)
-assert before["available"],before
-for b in btc[28:]:
-    for k in ("open","high","low","close"):b[k]-9000
-# The regression is the *old* line, not the appearance of a genuinely new
-# near-price line after the move. Any replacement must satisfy the hard cap.
-after=active(btc)
-if after["available"]:
-    assert abs(after["current_line"]-btc[-1]["close"])<=min(2*core["atr"](btc),btc[-1]["close"]*.03),after
-    assert (after["p1"]["index"],after["p2"]["index"])!=(before["p1"]["index"],before["p2"]["index"]),after
-# Also check scale invariance on an isolated fixture without new pivots.
-scaled=[{**b,**{k:b[k]*520 for k in ("open","high","low","close")}} for b in active_fixture(-1,far=True)]
-assert not active(scaled)["available"],active(scaled)
+# BTC-scale fixture: apply displacement while generating each candle, before
+# passing it to the engine. Assert the actual input displacement as well.
+def btc_fixture(gap=0):
+    return [{"time":b["time"],"open":b["open"]*520,"high":b["high"]*520,
+             "low":b["low"]*520,"close":b["close"]*520} for b in active_fixture(-1,far=gap)]
+btc_near=btc_fixture()
+btc_far=btc_fixture(9000/520)
+assert abs((btc_near[-1]["close"]-btc_far[-1]["close"])-9000)<1e-6
+assert active(btc_near)["available"]
+assert not active(btc_far)["available"],active(btc_far)
 print("Active trendline V2: near support/resistance, stale, far BTC, body crossing, closed breakout and retest passed.")
 
 # PRO pilot stays read-only; legacy book and MTF reports serialize safely.
