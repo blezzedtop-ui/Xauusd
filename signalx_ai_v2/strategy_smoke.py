@@ -519,7 +519,7 @@ assert_chart_geometry(long_wave,long_candidates)
 for c in long_candidates:
     if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-400][0]
 assert 'native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)' in app_text
-assert '"history_limit":2000 if strategy=="trendline" else 400' in app_text
+assert '"history_limit":2000,"history_source"' in app_text
 print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-400 local scope passed.")
 
 # Live display is isolated from signal and execution data.
@@ -616,3 +616,19 @@ assert record({"event":"price","symbol":"BTC/USD","timestamp":start+60,"price":1
 assert snapshot("BTC/USD","M30",feed,start+68)["status"]=="STREAMING_MINUTE"
 assert json.dumps(feed)==original
 print("Minute-stamped live stream: changing quotes remain visible; stale, frozen and disconnected feed stays blocked.")
+
+# Display-only cache shares histories by symbol and timeframe without
+# touching the analysis feed or inventing candles.
+display_source_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="display_source")
+shared_rows=[[1700000000+i*300,100,101,99,100] for i in range(2100)]
+short={"bars":shared_rows[-400:],"close":shared_rows[-1][0]+300}
+shared_ns={"STATES":{"BTC/USD":{"strategy_chart_feed":{"M5":short}},"XAU/USD":{}},"LEGACY_MARKET_CACHE":{},"BASE_CACHE":{"BTC/USD":(1,shared_rows)},"TF_CACHE":{},"DISPLAY_HISTORY":{},"merge_trendline_history":merge_history}
+exec(compile(ast.Module(body=[display_source_node],type_ignores=[]),"shared_display","exec"),shared_ns)
+shared=shared_ns["display_source"]("BTC/USD","M5")
+assert len(shared["bars"])==2000 and shared["bars"]==shared_rows[-2000:]
+assert len(short["bars"])==400
+assert shared_ns["display_source"]("XAU/USD","M5")=={}
+assert shared_ns["display_source"]("BTC/USD","H1")=={}
+assert shared["close"]==short["close"]
+assert 'strategy not in ("chart","views")' in app_text
+print("Unified display chart: shared symbol/timeframe history, 2000 cap, instrument isolation and unchanged analysis feed passed.")

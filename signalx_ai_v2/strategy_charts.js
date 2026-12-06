@@ -33,7 +33,7 @@ function fitTrendlines(group=null){
 }
 function liveLabel(text,color){const el=$('lw-live');if(el){el.hidden=false;el.textContent=text;el.style.color=color;}}
 function applyLive(p){
- if(!p||p.strategy!=='trendline'||!candle)return;
+ if(!p||!candle)return;
  const bars=barsOf(p),last=bars.at(-1),v=liveSnapshot;
  const current=picked==='current'&&!p.market_closed;
  const fresh=['LIVE','STREAMING_MINUTE'].includes(v?.status)&&finite(v.receivedAt)&&Date.now()-v.receivedAt<10000;
@@ -52,10 +52,10 @@ function applyLive(p){
 }
 function stopLive(){clearTimeout(liveTimer);liveTimer=null;liveRequest?.abort();liveRequest=null;liveSnapshot=null;liveBarTime=null;const el=$('lw-live');if(el)el.hidden=true;}
 function startLive(p,fetcher,g){
- if(p.strategy!=='trendline'||liveTimer||liveRequest)return;
- const loop=async()=>{liveTimer=null;if(g!==generation||lastPayload?.strategy!=='trendline')return;
+ if(liveTimer||liveRequest)return;
+ const loop=async()=>{liveTimer=null;if(g!==generation||lastPayload?.strategy!==p.strategy)return;
    const started=performance.now();const controller=new AbortController();liveRequest=controller;const timeout=setTimeout(()=>controller.abort(),6000);
-   try{const res=await fetcher('/api/strategy-chart/live?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe),{signal:controller.signal});if(!res.ok)throw Error('Live feed unavailable');const v=await res.json();if(g===generation&&v.symbol===p.symbol&&v.timeframe===p.timeframe)liveSnapshot={...v,receivedAt:Date.now()};}
+   try{const res=await fetcher('/api/strategy-chart/live?symbol='+encodeURIComponent(p.symbol)+'&timeframe='+encodeURIComponent(p.timeframe)+'&strategy='+encodeURIComponent(p.strategy),{signal:controller.signal});if(!res.ok)throw Error('Live feed unavailable');const v=await res.json();if(g===generation&&v.symbol===p.symbol&&v.timeframe===p.timeframe)liveSnapshot={...v,receivedAt:Date.now()};}
    catch(e){if(g===generation)liveSnapshot=null;}
    finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(g===generation&&lastPayload){applyLive(lastPayload);liveTimer=setTimeout(loop,Math.max(0,1000-(performance.now()-started)));}}
  };loop();
@@ -168,7 +168,7 @@ function draw(p,L){
  const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
-   const priorRange=!initial&&p.strategy==='trendline'?chart.timeScale().getVisibleRange():null;
+   const priorRange=!initial?chart.timeScale().getVisibleRange():null;
    candle.setData(bars);primitive.setBars(bars);liveBarTime=null;
    if(priorRange&&finite(priorRange.from)&&finite(priorRange.to)&&priorRange.from<priorRange.to&&first&&last){const from=Math.max(first.time,priorRange.from),to=Math.min(last.time,priorRange.to);if(from<to)chart.timeScale().setVisibleRange({from,to});}
    for(const [n,series] of emaSeries){
@@ -176,9 +176,9 @@ function draw(p,L){
      series.applyOptions({visible:pts.length>0});series.setData(pts);
    }
    lastBarsKey=barKey;
-   if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-(p.strategy==='trendline'?180:90)),to:bars.length+6});hadBars=true;}
+   if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
- const select=$('lw-history');const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
+ const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
  for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+(p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4'?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
@@ -259,6 +259,10 @@ function draw(p,L){
  if(p.strategy==='classic'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
+ // Map real paper exit events to their enclosing displayed candle; never infer old exit times from journal wall time.
+ for(const e of p.outcomes||[]){if(!finite(e.time)||!['TP HIT','SL HIT'].includes(e.kind))continue;let a=0,b=bars.length-1,ix=-1;while(a<=b){const m=(a+b)>>1;if(bars[m].time<=e.time){ix=m;a=m+1;}else b=m-1;}
+   if(ix<0||e.time>=bars[ix].time+frameSeconds(p.timeframe))continue;
+   marks.push({time:bars[ix].time,position:e.side==='BUY'?'aboveBar':'belowBar',color:e.kind==='TP HIT'?chartColors.green:chartColors.red,shape:'circle',text:e.kind+' · virtual'});}
  marks.sort((a,b)=>a.time-b.time);
  const dk=JSON.stringify([items,marks]);if(dk!==lastDrawKey){primitive.setItems(items);markerApi.setMarkers(marks);lastDrawKey=dk;}
  trendStructure=structure;
@@ -269,7 +273,7 @@ function draw(p,L){
  $('lw-signal').className='lw-signal '+(confirmed?side:'WAIT');
  const age=finite(p.candle_close)?(Date.now()/1000-p.candle_close):Infinity;
  const timing=p.market_closed?'BOZOR YOPIQ · oxirgi sessiya':p.halted?'Ijro to‘xtatilgan':age>Math.max(600,frameSeconds(p.timeframe)*2)?'Eski / oxirgi yopilgan sham':'Yopilgan sham';
- $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham'+(p.strategy==='trendline'?' / '+(p.history_limit||2000)+' · '+(p.history_source==='native'?'bevosita tarix':p.history_source==='fallback'?'qisqa zaxira tarix':'tarix yuklanmoqda'):''):'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
+ $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham'+(' / '+(p.history_limit||2000)+' · '+(p.history_source==='native'?'bevosita tarix':p.history_source==='fallback'?'zaxira tarix':'tarix yuklanmoqda')):'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud '+bars.length+' sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
  if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
@@ -294,8 +298,9 @@ function draw(p,L){
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='technical')$('lw-legend').textContent+=' PRO EMA20: oltin · EMA50: ko‘k.';
+ if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;
- if(p.strategy==='trendline')applyLive(p);
+ applyLive(p);
 }
 function frameSeconds(tf){return ({M1:60,M5:300,M15:900,M30:1800,M45:2700,H1:3600,H2:7200,H4:14400,H8:28800,D1:86400,W1:604800,MN1:2678400})[tf]||300;}
 async function render(symbol,strategy,timeframe,fetcher){
@@ -305,7 +310,7 @@ async function render(symbol,strategy,timeframe,fetcher){
  clearTimeout(retryTimer);retryTimer=null;busy=true;lastRequest=Date.now();const g=generation;let delay=5000;
  try{
    const L=await libraryLoad();if(g!==generation)return;
-   const controller=new AbortController();activeRequest=controller;const timeout=setTimeout(()=>controller.abort(),12000);let res;try{res=await fetcher('/api/strategy-chart?symbol='+encodeURIComponent(symbol)+'&strategy='+encodeURIComponent(strategy),{signal:controller.signal});}finally{clearTimeout(timeout);if(activeRequest===controller)activeRequest=null;}
+   const controller=new AbortController();activeRequest=controller;const timeout=setTimeout(()=>controller.abort(),12000);let res;try{res=await fetcher('/api/strategy-chart?symbol='+encodeURIComponent(symbol)+'&strategy='+encodeURIComponent(strategy)+'&timeframe='+encodeURIComponent(timeframe),{signal:controller.signal});}finally{clearTimeout(timeout);if(activeRequest===controller)activeRequest=null;}
    if(g!==generation)return;
    if(!res.ok)throw Error('Grafik ma’lumoti mavjud emas');
    const p=await res.json();if(g!==generation)return;
@@ -318,7 +323,7 @@ function init(){
  $('lw-history').onchange=()=>{picked=$('lw-history').value;if(lastPayload&&window.LightweightCharts)draw(lastPayload,window.LightweightCharts);};
  $('lw-fit').onclick=()=>{trendAutoFit=false;if(chart){chart.priceScale('right').applyOptions({autoScale:true});chart.timeScale().fitContent();}};
  $('lw-all-trends').onclick=()=>{trendAutoFit=false;fitTrendlines();};
- $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.LightweightCharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-(lastPayload.strategy==='trendline'?180:90)),to:n+6});};
+ $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.LightweightCharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 window.SignalXStrategyChart={render,leave};
