@@ -108,7 +108,7 @@ def permitted(path,method):
             return path in ("api/v1/mt5/status","api/v1/mt5/gateway/accounts","api/v1/mt5/gateway/ui","api/v1/mt5/gateway/health")
         return path.startswith(("api/v1/","api/v2/")) and not path.startswith(("api/v1/ws/","api/v1/mt5/"))
     if method=="POST":
-        return path in ("api/v1/ai/chat","api/v1/ai/providers/control","api/v1/signals/save","api/v1/signals/save-advanced","api/v1/signals/record-module","api/v2/signal-history/refresh")
+        return path in ("api/v1/ai-smart-analysis/manual","api/v1/ai/chat","api/v1/ai/providers/control","api/v1/signals/save","api/v1/signals/save-advanced","api/v1/signals/record-module","api/v2/signal-history/refresh")
     return False
 
 SYMBOLS={"XAU/USD","BTC/USD"}
@@ -125,6 +125,7 @@ def page_html(html,embedded=False,selected="XAU/USD"):
     script='<script>window.API_BASE_URL=location.origin+"/pro";localStorage.setItem("trading_token","session-only");</script>'
     script=script.replace('window.API_BASE_URL=', 'window.SIGNALX_PRO_SYMBOL='+json.dumps(selected)+';window.API_BASE_URL=')
     html=html.replace("<head>","<head>"+script,1)
+    html=html.replace("AI tasdiqlash faqat Auto Trading signalida ishlaydi · oddiy refresh AI request yubormaydi","Qo‘lda Yangilash: AI tahlil · avtomatik sahifa yangilanishi token sarflamaydi")
     if selected=="BTC/USD":
         # Exact instrument labels; do not alter the MT5 transport boundary.
         html=html.replace("OANDA:XAUUSD · real-time market chart","COINBASE:BTCUSD · real-time market chart")
@@ -158,7 +159,7 @@ select(desired);
     else:html+=banner
     return html
 
-async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale=False):
+async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale=False,provider_catalog=None,experiential_configured=False,experiential_enabled=False):
     method=request.method.upper();path=path.lstrip("/")
     if selected not in SYMBOLS:return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
     if not permitted(path,method):
@@ -185,8 +186,30 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
     ct=r.headers.get("content-type","application/octet-stream")
     if r.is_redirect:return JSONResponse({"detail":"Legacy redirect disabled"},status_code=403)
     if method=="GET" and "text/html" in ct and r.status_code==200:return HTMLResponse(page_html(r.text,embedded=path=="" and request.query_params.get("embedded")=="1",selected=selected))
+    if method=="GET" and path=="api/v1/ai/providers" and r.status_code==200:
+        try:
+            data=r.json();rows=data.get("providers",[])
+            existing={x["id"]:x for x in rows}
+            if "experiential" in existing:
+                x=existing["experiential"]
+                if not experiential_configured:x.update(configured=False,enabled=False,status="KEY_REQUIRED",reason="Experiential API key required")
+                elif not experiential_enabled:x.update(enabled=False,status="OFF",reason="Main SignalX free AI is disabled")
+            for entry in provider_catalog or []:
+                pid=entry["id"]
+                if pid in existing:continue
+                status=entry["status"]
+                rows.append({"id":pid,"model":entry.get("model",""),"configured":entry["configured"],"enabled":False,"status":status if status!="READY" else "OFF","reason":"API key kerak" if status=="KEY_REQUIRED" else "Bepul tarif tasdig‘i yoki qo‘llab-quvvatlanadigan ulanish kerak" if status!="READY" else "PRO routerda faol emas"})
+            data["providers"]=rows
+            return JSONResponse(data,headers={"Cache-Control":"no-store"})
+        except (ValueError,TypeError,KeyError):pass
     if method=="GET" and path=="app.js" and r.status_code==200:
         js=r.text
+        js=js.replace("async function loadSmartAnalysis(){","async function loadSmartAnalysis(manual=false){")
+        js=js.replace("const d=await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);","const d=manual?await api('/api/v1/ai-smart-analysis/manual',{method:'POST',body:JSON.stringify({symbol,interval})}):await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);")
+        js=js.replace("run('refreshSmartAnalysis',()=>loadSmartAnalysis())","run('refreshSmartAnalysis',()=>loadSmartAnalysis(true))")
+        js=js.replace("await recordModuleSignal('AI Smart Analysis',d,", "if(!d.manual&&!d.market_closed&&!d.stale)await recordModuleSignal('AI Smart Analysis',d,")
+        js=js.replace("const names={groq:","const names={experiential:'Experiential Labs',groq:")
+        js=js.replace('data-ai-toggle="${safe(x.id)}"','${x.configured===false||[\'KEY_REQUIRED\',\'BLOCKED_FREE_POLICY\',\'NOT_PORTED\'].includes(st)?\'disabled\':\'\'} data-ai-toggle="${safe(x.id)}"')
         js=js.replace("const symbol='XAU/USD';const TV_SYMBOL='OANDA:XAUUSD';","const symbol=window.SIGNALX_PRO_SYMBOL==='BTC/USD'?'BTC/USD':'XAU/USD';const TV_SYMBOL=symbol==='BTC/USD'?'COINBASE:BTCUSD':'OANDA:XAUUSD';")
         js=js.replace("const headers={'Content-Type':'application/json',...(opt.headers||{})}","const headers={'Content-Type':'application/json','X-SignalX-Symbol':symbol,...(opt.headers||{})}")
         js=js.replace("sym=document.getElementById('historyV2Symbol')?.value||''","sym=document.getElementById('historyV2Symbol')?.value||symbol")
