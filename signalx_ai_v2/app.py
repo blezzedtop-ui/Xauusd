@@ -159,6 +159,11 @@ def chart_ema_series(rows, period, limit=400):
 def save_strategy_chart_feed(state, tf, ends, configured):
     # Reuse the analysis feed: viewing charts never consumes additional market API calls.
     cache=state.setdefault("strategy_chart_feed",{})
+    # Persist actual M5 history through deployments; do not alter analysis inputs.
+    if tf.get("M5"):
+        old=state.get("ict_m5_history",{})
+        rows=merge_trendline_history(old.get("bars",[]),tf["M5"],2000)
+        state["ict_m5_history"]={"bars":rows,"close":ends["M5"],"source":"native","updated":utcnow().isoformat()}
     for frame in set(configured.values()):
         rows=tf.get(frame)
         if rows:
@@ -462,6 +467,7 @@ async def candles(client, symbol):
         "symbol": symbol, "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
     d = r.json()
     if r.status_code != 200 or not isinstance(d.get("values"), list):
+        print("MARKET_HISTORY "+symbol+" M5 HTTP="+str(r.status_code)+" code="+str(d.get("code","unknown"))[:12],flush=True)
         raise ValueError("Market feed unavailable")
     now = time.time()
     rows = {}
@@ -515,6 +521,7 @@ async def native_bars(client,symbol,frame,limit=400):
     resp=await client.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":interval,"outputsize":limit,"timezone":"UTC","apikey":MARKET},timeout=15)
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
+        print("MARKET_HISTORY "+symbol+" "+frame+" HTTP="+str(resp.status_code)+" code="+str(data.get("code","unknown"))[:12],flush=True)
         raise ValueError("Selected timeframe feed unavailable")
     meta=data.get("meta") or {}
     zone=dt.timezone.utc
@@ -1199,7 +1206,10 @@ async def tick(symbol):
                 cached=BASE_CACHE.get(symbol)
                 if cached and cached[0]==base_bucket:rows=cached[1]
                 else:
-                    rows=await candles(client,symbol)
+                    # Reuse the display history request if it has a genuinely recent official M5 close.
+                    shared=TF_CACHE.get((symbol,"M5",2400 if symbol=="XAU/USD" else 2000))
+                    if shared and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
+                    else:rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
                 if symbol=="XAU/USD" and not gold_session_open(time.time()):
                     # Closed market is normal: never score weekend placeholder candles,
@@ -1255,7 +1265,6 @@ async def tick(symbol):
                 frames=set(configured.values())
                 # PRO uses its own selected timeframe; ICT alone uses M30 and M5.
                 tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1","M1"})
-                await ict_news_refresh(client)
                 save_strategy_chart_feed(STATE,tf,ends,configured)
                 trend_feed=await refresh_trendline_history(client,symbol,STATE,tf,ends,configured)
                 update_technical_views(STATE,tf,ends)
@@ -1362,6 +1371,7 @@ async def tick(symbol):
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
         except Exception as exc:
+            print("MARKET_WORKER "+symbol+" "+type(exc).__name__,flush=True)
             STATE["signal"]="WAIT"
             STATE["note"]="Tahlil vaqtincha to‘xtadi: "+type(exc).__name__+" (bozor, AI yoki baza ulanishini tekshiring)"
             STATE["votes"]=[]
@@ -1563,6 +1573,8 @@ async def worker():
             async with httpx.AsyncClient(timeout=15) as client:
                 await refresh_catalog(client)
         if READY and STORE_OK:
+            if time.time()-ICT_NEWS_CACHE["attempt"]>=900:
+                async with httpx.AsyncClient(timeout=7) as client:await ict_news_refresh(client)
             for symbol in SYMBOLS:
                 await tick(symbol)
         if EXPLABS:
@@ -1678,7 +1690,7 @@ def live_chart_snapshot(symbol,frame,feed,now):
     bins=LIVE_MINUTES[symbol]
     obs=[bins[k] for k in sorted(bins) if start<=k<start+sec]
     if not obs:return result
-    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True)
+    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True,missing_bars=max(0,(start-closed)//sec) if symbol=="BTC/USD" else 0)
     return result
 
 async def live_quote_worker():
@@ -2273,10 +2285,18 @@ def display_source(symbol,frame):
     trend=state.get("trendline_chart_feed",{})
     if trend.get("frame")==frame:choices.append(trend)
     if frame=="M5":
+        choices.append(state.get("ict_m5_history",{}))
         base=BASE_CACHE.get(symbol)
         if base and base[1]:choices.append({"bars":base[1],"close":base[1][-1][0]+300,"source":"native"})
-    native=TF_CACHE.get((symbol,frame,2400 if symbol=="XAU/USD" else 2000))
-    if native and native[1]:choices.append({"bars":native[1],"close":native[2],"source":"native"})
+    base=BASE_CACHE.get(symbol)
+    sec=TIMEFRAMES[frame][1]
+    aggregate_source=base[1] if base and base[1] else state.get("ict_m5_history",{}).get("bars",[])
+    if aggregate_source and 300<sec<=28800 and sec%300==0:
+        rows=aggregate(aggregate_source,sec)
+        if rows:choices.append({"bars":rows,"close":rows[-1][0]+sec,"source":"aggregate"})
+    for key in ((symbol,frame,2400 if symbol=="XAU/USD" else 2000),(symbol,frame)):
+        native=TF_CACHE.get(key)
+        if native and native[1]:choices.append({"bars":native[1],"close":native[2],"source":"native"})
     choices.append(DISPLAY_HISTORY.get((symbol,frame),{}))
     valid=[x for x in choices if x.get("bars") and x.get("close")]
     if not valid:return {}
@@ -2319,7 +2339,7 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
     if symbol not in STATES or timeframe not in TIMEFRAMES or (strategy not in STRATEGIES and strategy not in ("chart","views")):
         raise HTTPException(400,"Instrument yoki timeframe noto‘g‘ri")
     state=STATES[symbol]
-    if strategy in STRATEGIES and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
+    if strategy in STRATEGIES and strategy!="ict" and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
     if strategy=="views" and timeframe not in ("M5","M30"):raise HTTPException(400,"Timeframe mismatch")
     if strategy=="trendline":
         feed=state.get("trendline_chart_feed",{})
@@ -2328,12 +2348,13 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
     return JSONResponse(live_chart_snapshot(symbol,timeframe,feed,time.time()),headers={"Cache-Control":"no-store"})
 
 @app.get("/api/strategy-chart")
-async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str="M15"):
+async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|None=None):
+    timeframe=timeframe or ("M5" if strategy=="ict" else "M15")
     if symbol not in STATES or (strategy not in STRATEGIES and strategy!="chart") or timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
     # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
     s=STATES[symbol]
-    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES else timeframe
+    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES and strategy!="ict" else timeframe
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     extended=s.get("trendline_chart_feed",{})
     if strategy=="trendline":
@@ -2341,6 +2362,9 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str="
     else:feed=await display_history(symbol,frame) or feed
     setup=s.get("strategies",{}).get(strategy,{})
     if strategy=="chart" or setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
+    ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1]) if strategy=="ict" else {}
+    if strategy=="ict" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V5 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V5 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
@@ -2351,7 +2375,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str="
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
         "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
         "ema":({str(n):[[b[0],pro_strategy_engine.technical_ema([x[4] for x in feed["bars"][max(0,i-399):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n in (20,50,200)} if strategy=="technical" else {}),
-        "setup":setup,"history":history,"outcomes":outcomes,
+        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"analysis_timeframe":"M5" if strategy=="ict" else frame,
         "halted":s.get("halted",False),"source":"Twelve Data closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 

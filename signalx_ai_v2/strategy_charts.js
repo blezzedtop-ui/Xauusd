@@ -40,13 +40,13 @@ function applyLive(p){
  const a=current&&fresh?v.forming:null;
  const valid=Array.isArray(a)&&a.length===5&&a.every(finite)&&last&&a[0]>last.time&&a[3]<=Math.min(a[1],a[4])&&a[2]>=Math.max(a[1],a[4]);
  if(liveBarTime!==null&&(!valid||liveBarTime!==a[0])){candle.setData(bars);liveBarTime=null;}
- if(valid){candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});liveBarTime=a[0];}
+ if(valid){if(liveBarTime===null&&p.symbol==='BTC/USD'&&v.missing_bars>0&&v.missing_bars<=300){const sec=frameSeconds(p.timeframe);for(let t=last.time+sec;t<a[0];t+=sec)candle.update({time:t});}candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});liveBarTime=a[0];}
  $('lw-price').textContent=fmt(current&&fresh&&finite(v.price)?v.price:last?.close);
  if(p.market_closed){liveLabel('MARKET CLOSED',chartColors.muted);return;}
  if(!current){liveLabel('TARIXIY REJA',chartColors.muted);return;}
  if(fresh){const left=finite(v.ends_at)?Math.max(0,v.ends_at-v.server_time-Math.floor((Date.now()-v.receivedAt)/1000)):null;
    const countdown=left===null?'':' · '+String(Math.floor(left/3600)).padStart(2,'0')+':'+String(Math.floor(left/60)%60).padStart(2,'0')+':'+String(left%60).padStart(2,'0');
-   liveLabel((v.status==='STREAMING_MINUTE'?'STREAM · 1 min vaqt belgisi':'LIVE')+' · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown,v.status==='STREAMING_MINUTE'?chartColors.gold:chartColors.green);return;}
+   liveLabel((v.status==='STREAMING_MINUTE'?'STREAM · 1 min vaqt belgisi':'LIVE')+' · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown+(v.missing_bars>0?' · '+v.missing_bars+' yopilgan sham yetishmaydi':''),v.status==='STREAMING_MINUTE'?chartColors.gold:chartColors.green);return;}
  const label=v?.status==='UNAVAILABLE'?'WS RUXSAT YO‘Q':v?.status==='DELAYED'?'DELAYED':v?.status==='RECONNECTING'?'QAYTA ULANISH':v?.status==='MARKET_CLOSED'?'MARKET CLOSED':'TICK KUTILMOQDA';
  liveLabel(label+' · yopilgan sham narxi',chartColors.gold);
 }
@@ -189,6 +189,16 @@ function draw(p,L){
  const latest=last?.time||null;
  const scopeStart=anchor(historical?.time||st.candle_open)||latest;
  if(p.strategy==='ict'){
+   const c=p.ict_context||{};
+   if(!historical){
+     line(c.buy_liquidity,'BSL · '+p.timeframe,chartColors.red,anchor(c.buy_liquidity_time));
+     line(c.sell_liquidity,'SSL · '+p.timeframe,chartColors.green,anchor(c.sell_liquidity_time));
+     if(!finite(levels.equilibrium))line(c.equilibrium,'EQ 50% · '+p.timeframe,chartColors.gold);
+     for(const [k,color,fill] of [['bull',chartColors.green,'#30d59a21'],['bear',chartColors.red,'#ed6a7021']]){
+       if(!finite(levels.fvg_low))zone(c[k+'_fvg_low'],c[k+'_fvg_high'],k.toUpperCase()+' FVG · context',color,fill,anchor(c[k+'_fvg_time']));
+       if(!finite(levels.ob_low))zone(c[k+'_ob_low'],c[k+'_ob_high'],k.toUpperCase()+' OB · context',color,fill,anchor(c[k+'_ob_time']));
+     }
+   }
    const start=anchor(levels.sweep_time);
    zone(levels.ob_low,levels.ob_high,'ORDER BLOCK',chartColors.green,'#30d59a21',anchor(levels.ob_time)||start);
    zone(levels.fvg_low,levels.fvg_high,'FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||start);
@@ -300,6 +310,7 @@ function draw(p,L){
    }
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
+ if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V5 · '+p.timeframe+' grafik konteksti (BSL/SSL, FVG, OB) · signal M5 da alohida tekshiriladi. '+(st.reason||'')+' · AutoTrade: RESEARCH LOCK'+(p.market_closed?' · Bozor yopiq':'');
  if(p.strategy==='technical')$('lw-legend').textContent+=' Technical V3 M5 EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;
