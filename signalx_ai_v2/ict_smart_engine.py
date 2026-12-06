@@ -151,7 +151,7 @@ def evaluate(tf,ends,symbol,news=None):
     return wait("Sweep / MSS / displacement / first FVG retest or liquidity target pending")
 
 
-def chart_context(rows):
+def chart_context(rows,seconds=None):
     """Visual-only context for the selected chart timeframe. Never issues orders
     or masquerades as the multi-timeframe V5 entry signal."""
     a=rows[-LOOKBACK:]
@@ -164,6 +164,7 @@ def chart_context(rows):
     gaps=[]
     for j in range(1,len(a)-1):
         first,mid,third=a[j-1:j+2]
+        if seconds and seconds<86400 and (mid[0]-first[0]!=seconds or third[0]-mid[0]!=seconds):continue
         for d in (1,-1):
             lo,hi=(first[2],third[3]) if d==1 else (third[2],first[3])
             if hi<=lo or (mid[4]-mid[1])*d<=0:continue
