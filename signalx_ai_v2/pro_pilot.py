@@ -61,6 +61,7 @@ ONEAI_MODELS={"oneaiapikey":"minimaxai-minimax-m3-1-flash:free","oneai_deepseek"
 SUPPORTED=ONEAI_IDS|{"groq","gemini","openrouter","groq_qwen","mistral","cerebras","zai","seek100","oneaiapikey","sensenova"}
 ENABLED={}
 RESULTS={}
+PROBE_HISTORY={}
 NEXT_CALL={}
 IN_FLIGHT=set()
 ONEAI_CURSOR=0
@@ -171,6 +172,20 @@ def route_priority(pid,now=None):
 def available_routes(rows):
     return sorted((p for p in rows if p["enabled"] and not route_block(p["id"])),key=lambda p:route_priority(p["id"]))
 
+def probe_groups(rows):
+    groups={}
+    for p in rows:
+        if p["eligible"]:
+            groups.setdefault(provider_lane(p["id"]),[]).append(p)
+    return list(groups.values())
+
+def last_test_for(pid,model):
+    current=RESULTS.get(pid)
+    if current:
+        return current
+    old=PROBE_HISTORY.get(pid)
+    return old if old and old.get("model")==model else None
+
 def providers():
     approved={s.strip().lower() for s in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
     out=[]
@@ -185,7 +200,7 @@ def providers():
         allowed=bool(key and permitted)
         enabled=allowed and ENABLED.get(pid,True)
         status="KEY_REQUIRED" if not key else "READY" if enabled else "OFF" if allowed else "BLOCKED_FREE_POLICY" if pid in SUPPORTED else "NOT_PORTED"
-        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":RESULTS.get(pid),"fallback_state":route_block(pid) if enabled else status,"retry_seconds":max(0,math.ceil(max(NEXT_CALL.get(provider_lane(pid),0),ROUTE_RETRY.get(pid,0))-time.monotonic()))})
+        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":last_test_for(pid,model),"fallback_state":route_block(pid) if enabled else status,"retry_seconds":max(0,math.ceil(max(NEXT_CALL.get(provider_lane(pid),0),ROUTE_RETRY.get(pid,0))-time.monotonic()))})
     return out
 
 def control(pid,enabled):
