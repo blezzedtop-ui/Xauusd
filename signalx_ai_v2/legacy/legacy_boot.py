@@ -15,7 +15,56 @@ import httpx
 from fastapi.responses import JSONResponse
 from fastapi import Request
 from datetime import datetime,timezone
+from zoneinfo import ZoneInfo
+import asyncio, time, math
 core.app.router.on_startup.clear()
+# All original analysis functions share the parent worker's validated OHLC feed.
+# Keep original formulas; do not use a separate TradingView websocket or vendor key.
+SHARED_CACHE={}
+SHARED_LOCKS={}
+def market_closed(symbol="XAU/USD"):
+    if symbol!="XAU/USD":return False
+    local=datetime.now(ZoneInfo("America/New_York"));d,h=local.weekday(),local.hour
+    return d==5 or (d==4 and h>=17) or (d==6 and h<18) or (d<4 and h==17)
+
+async def shared_feed(symbol,interval,limit=260):
+    symbol=core.clean_symbol(symbol);interval=core.validate_interval(interval)
+    key=(symbol,interval)
+    async with SHARED_LOCKS.setdefault(key,asyncio.Lock()):
+        now=time.monotonic();cached=SHARED_CACHE.get(key)
+        if cached and now-cached[0]<10:return cached[1]
+        try:
+            async with httpx.AsyncClient(timeout=8) as client:
+                r=await client.get(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-market",
+                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},
+                    params={"symbol":symbol,"interval":interval,"limit":500})
+                r.raise_for_status();data=r.json()
+            if data.get("symbol")!=symbol or data.get("interval")!=interval or not data.get("candles"):
+                raise ValueError("Invalid shared candle data")
+            SHARED_CACHE[key]=(now,data);return data
+        except Exception:
+            raise core.MarketDataError("Shared Twelve Data candle feed unavailable for "+interval)
+async def shared_candles(symbol,interval,limit=260,allow_stale=True):
+    data=await shared_feed(symbol,interval,limit)
+    return [dict(b) for b in data["candles"][-limit:]]
+async def shared_get_candles(symbol,interval,limit):
+    data=await shared_feed(symbol,interval,limit)
+    mode="market-closed" if data["market_closed"] else "historical-stale" if data["stale"] else "closed-candle"
+    return [dict(b) for b in data["candles"][-limit:]],mode,"Twelve Data · "+mode
+async def shared_price(symbol,interval=core.DEFAULT_INTERVAL):
+    data=await shared_feed(symbol,interval,2)
+    return float(data["candles"][-1]["close"]),"Twelve Data · closed OHLC"
+core.fetch_tradingview_candles=shared_candles
+core.get_candles=shared_get_candles
+core.fetch_live_price_any=shared_price
+core.tv_symbol_for=lambda symbol:"Twelve Data "+core.clean_symbol(symbol)
+original_advisory=core.ai_validate_module_signal
+async def closed_advisory(source,symbol,interval,candle_time,deterministic):
+    data=await shared_feed(symbol,interval)
+    if data["market_closed"] or data["stale"]:
+        return {"mode":"historical","signal":"WAIT","confidence":0,"agreement":0,"risk_flags":["Market closed or stale"],"reasoning":"Historical technical analysis; no fresh AI confirmation"}
+    return await original_advisory(source,symbol,interval,candle_time,deterministic)
+core.ai_validate_module_signal=closed_advisory
 original=core.ai_json_completion
 # Trigger original conditional AI branches without exposing a provider credential.
 # _provider_call for OpenAI is permanently blocked; the sentinel never leaves this process.
@@ -29,6 +78,7 @@ core.AI_PROVIDER_ENABLED["openai"]=False
 core.AI_PROVIDER_ENABLED["experiential"]=True
 core.AI_FALLBACK_ORDER=[p for p in core.AI_FALLBACK_ORDER if p!="openai"]
 async def bridge(prompt):
+    if market_closed():raise RuntimeError("XAU/USD market closed; historical analysis only")
     if core.AI_PROVIDER_ENABLED.get("experiential",True):
         try:
             async with httpx.AsyncClient(timeout=30) as client:
