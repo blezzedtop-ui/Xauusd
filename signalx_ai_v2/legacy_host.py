@@ -43,19 +43,8 @@ def child_env(db):
         ALLOW_DEMO="false",ENABLE_API_DOCS="false",LEGACY_BRIDGE_TOKEN=BRIDGE_TOKEN,
         LEGACY_PARENT_URL="http://127.0.0.1:"+str(int(os.getenv("PORT","8000"))),
         AI_PROVIDER="auto",AI_ROUTER_MODE="score",TV_CANDLE_CACHE_TTL="15",RATE_LIMIT_MAX_REQUESTS="300")
-    approved={x.strip().lower() for x in os.getenv("SIGNALX_PRO_FREE_PROVIDERS","").split(",")}
-    selected=[]
-    for p,keys in PROVIDER_ENV.items():
-        if p not in approved:continue
-        if p=="openrouter":
-            model=os.getenv("OPENROUTER_MODEL","openrouter/free")
-            if model!="openrouter/free" and not model.endswith(":free"):continue
-        if not os.getenv(keys[0]):continue
-        for k in keys:
-            if os.getenv(k):env[k]=os.environ[k]
-        selected.append(p)
-    # Groq and Qwen share a key; only approved routes appear in fallback order.
-    env["AI_FALLBACK_ORDER"]=",".join(selected)
+    # Provider secrets and controls stay exclusively in the parent router.
+    env["AI_FALLBACK_ORDER"]=""
     # No secrets from the new terminal other than the isolated DB connection.
     return env
 
@@ -196,9 +185,12 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
                 elif not experiential_enabled:x.update(enabled=False,status="OFF",reason="Main SignalX free AI is disabled")
             for entry in provider_catalog or []:
                 pid=entry["id"]
-                if pid in existing:continue
                 status=entry["status"]
-                rows.append({"id":pid,"model":entry.get("model",""),"configured":entry["configured"],"enabled":False,"status":status if status!="READY" else "OFF","reason":"API key kerak" if status=="KEY_REQUIRED" else "Bepul tarif tasdig‘i yoki qo‘llab-quvvatlanadigan ulanish kerak" if status!="READY" else "PRO routerda faol emas"})
+                last=entry.get("last_test") or {}
+                display=last.get("status",status) if status=="READY" else status
+                row={"id":pid,"model":entry.get("model",""),"configured":entry["configured"],"enabled":entry["enabled"],"status":display,"http_status":last.get("http_status"),"reason":"API key kerak" if status=="KEY_REQUIRED" else "Bepul tarif tasdig‘i kerak" if status=="BLOCKED_FREE_POLICY" else "Qo‘llab-quvvatlanmaydi" if status=="NOT_PORTED" else "Parent free router · "+display}
+                if pid in existing:existing[pid].update(row)
+                else:rows.append(row)
             data["providers"]=rows
             return JSONResponse(data,headers={"Cache-Control":"no-store"})
         except (ValueError,TypeError,KeyError):pass
@@ -210,7 +202,7 @@ async def proxy(request,path,selected="XAU/USD",market_closed=False,market_stale
         js=js.replace("const d=await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);","const d=manual?await api('/api/v1/ai-smart-analysis/manual',{method:'POST',body:JSON.stringify({symbol,interval})}):await api(`/api/v1/ai-smart-analysis/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}`);")
         js=js.replace("run('refreshSmartAnalysis',()=>loadSmartAnalysis())","run('refreshSmartAnalysis',()=>loadSmartAnalysis(true))")
         js=js.replace("await recordModuleSignal('AI Smart Analysis',d,", "if(!d.manual&&!d.market_closed&&!d.stale)await recordModuleSignal('AI Smart Analysis',d,")
-        js=js.replace("const names={groq:","const names={experiential:'Experiential Labs',groq:")
+        js=js.replace("const names={groq:","const names={experiential:'Experiential Labs',zai:'Z.AI GLM Flash',seek100:'100milionseek',oneaiapikey:'One AI API Key',sensenova:'SenseNova Free Beta',groq:")
         js=js.replace('data-ai-toggle="${safe(x.id)}"','${x.configured===false||[\'KEY_REQUIRED\',\'BLOCKED_FREE_POLICY\',\'NOT_PORTED\'].includes(st)?\'disabled\':\'\'} data-ai-toggle="${safe(x.id)}"')
         js=js.replace("const symbol='XAU/USD';const TV_SYMBOL='OANDA:XAUUSD';","const symbol=window.SIGNALX_PRO_SYMBOL==='BTC/USD'?'BTC/USD':'XAU/USD';const TV_SYMBOL=symbol==='BTC/USD'?'COINBASE:BTCUSD':'OANDA:XAUUSD';")
         js=js.replace("const headers={'Content-Type':'application/json',...(opt.headers||{})}","const headers={'Content-Type':'application/json','X-SignalX-Symbol':symbol,...(opt.headers||{})}")
