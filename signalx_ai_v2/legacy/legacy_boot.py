@@ -28,6 +28,10 @@ from zoneinfo import ZoneInfo
 import asyncio, time, math
 from contextvars import ContextVar
 REQUEST_SYMBOL=ContextVar("pro_request_symbol",default="XAU/USD")
+MANUAL_AI=ContextVar("pro_manual_ai",default=False)
+SMART_CACHE={}
+SMART_LOCKS={}
+SMART_LAST={}
 core.app.router.on_startup.clear()
 # All original analysis functions share the parent worker's validated OHLC feed.
 # Keep original formulas; do not use a separate TradingView websocket or vendor key.
@@ -91,12 +95,15 @@ core.AI_FALLBACK_ORDER=[p for p in core.AI_FALLBACK_ORDER if p!="openai"]
 async def bridge(prompt):
     symbol=REQUEST_SYMBOL.get()
     feed=await shared_feed(symbol,"5min")
-    if feed["market_closed"] or feed["stale"]:raise RuntimeError("Market closed or stale; historical analysis only")
+    manual=MANUAL_AI.get()
+    historical=feed["market_closed"] or feed["stale"]
+    if historical and not manual:raise RuntimeError("Market closed or stale; historical analysis only")
+    if historical:prompt="HISTORICAL DATA ONLY. Market closed or stale. Explicitly label the answer historical; do not issue a fresh trading signal.\n"+prompt
     if core.AI_PROVIDER_ENABLED.get("experiential",True):
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 r=await client.post(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-ai",
-                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol})
+                    headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol,"manual":manual})
                 if r.status_code==200:
                     d=r.json();answer=d.get("text")
                     if isinstance(answer,str) and answer.strip():
@@ -114,8 +121,11 @@ async def bridge_provider_status(request:Request,call_next):
     symbol=request.headers.get("X-SignalX-Symbol","XAU/USD")
     if symbol not in ("XAU/USD","BTC/USD"):return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
     token=REQUEST_SYMBOL.set(symbol)
+    manual_token=MANUAL_AI.set(request.method=="POST" and request.url.path in ("/api/v1/ai/chat","/api/v1/ai-smart-analysis/manual"))
     try:response=await call_next(request)
-    finally:REQUEST_SYMBOL.reset(token)
+    finally:
+        MANUAL_AI.reset(manual_token)
+        REQUEST_SYMBOL.reset(token)
     if request.url.path=="/api/v1/ai/providers" and response.status_code==200:
         import json
         body=b"".join([chunk async for chunk in response.body_iterator])
@@ -127,4 +137,55 @@ async def bridge_provider_status(request:Request,call_next):
         data["providers"]=rows;data["order"]=[row["id"] for row in rows]
         return JSONResponse(data)
     return response
+@core.app.post("/api/v1/ai-smart-analysis/manual")
+async def manual_smart(request:Request):
+    if not secrets.compare_digest(request.headers.get("Authorization",""),"Bearer "+os.environ["AUTOTRADE_INTERNAL_TOKEN"]):
+        return JSONResponse({"detail":"Unauthorized"},status_code=401)
+    body=await request.json()
+    symbol=REQUEST_SYMBOL.get()
+    if body.get("symbol")!=symbol:return JSONResponse({"detail":"Instrument mismatch"},status_code=400)
+    interval=core.validate_interval(body.get("interval","5min"))
+    key=(symbol,interval)
+    async with SMART_LOCKS.setdefault(key,asyncio.Lock()):
+        feed=await shared_feed(symbol,interval)
+        stamp=feed["candle_close"]
+        previous=SMART_CACHE.get(key)
+        if previous and previous["candle_close"]==stamp:return previous
+        now=time.monotonic()
+        if now-SMART_LAST.get(symbol,-1000)<25:return JSONResponse({"detail":"AI test cooldown: 25 seconds"},status_code=429)
+        SMART_LAST[symbol]=now
+        bars=feed["candles"][-160:]
+        if len(bars)<35:return JSONResponse({"detail":"Not enough closed candles"},status_code=503)
+        levels,_=await core.calculate_pivot_for_interval(symbol,interval)
+        setup=core.build_key_level_signal(bars,levels,news_blocked=False)
+        tech=core.technical_analysis(bars,levels,setup)
+        historical=feed["market_closed"] or feed["stale"]
+        import json
+        context={"symbol":symbol,"interval":interval,"closed_at":stamp,"historical":historical,"price":bars[-1]["close"],"technical":tech,"levels":levels,"setup":setup}
+        prompt="Analyze the supplied closed-candle context in Uzbek. No invented data. Return only JSON with summary, bias, confidence (0-100), advice. Historical context is not a fresh signal. "+json.dumps(context,ensure_ascii=False,default=str)
+        try:
+            raw,provider=await bridge(prompt)
+            answer=json.loads(raw)
+            if not isinstance(answer,dict) or not str(answer.get("summary","")).strip():raise ValueError("Invalid AI answer")
+            ai={"mode":provider,"summary":str(answer["summary"])[:4000],"bias":str(answer.get("bias","NEUTRAL"))[:50],"confidence":max(0,min(100,int(answer.get("confidence",0)))),"advice":str(answer.get("advice",""))[:2000]}
+            if historical:ai["summary"]="Tarixiy tahlil · "+ai["summary"]
+            result={"ok":True,"symbol":symbol,"interval":interval,"direction":"WAIT","technical":tech,"levels":levels,"ai":ai,"market_closed":feed["market_closed"],"stale":feed["stale"],"candle_close":stamp,"manual":True}
+            SMART_CACHE[key]=result
+            return result
+        except Exception:
+            return JSONResponse({"detail":"AI javobi olinmadi: provider band, limit yoki javob formati. Texnik tahlil saqlangan."},status_code=503)
+
+@core.app.middleware("http")
+async def smart_cached(request:Request,call_next):
+    if request.method=="GET" and request.url.path.startswith("/api/v1/ai-smart-analysis/"):
+        symbol=core.clean_symbol(request.url.path.split("/api/v1/ai-smart-analysis/",1)[1])
+        if symbol in ("XAU/USD","BTC/USD"):
+            interval=core.validate_interval(request.query_params.get("interval","5min"))
+            cached=SMART_CACHE.get((symbol,interval))
+            if cached and secrets.compare_digest(request.headers.get("Authorization",""),"Bearer "+os.environ["AUTOTRADE_INTERNAL_TOKEN"]):
+                result=dict(cached)
+                result["ai"]={**cached["ai"],"summary":"Oxirgi qo‘lda olingan AI javobi · "+cached["ai"]["summary"]}
+                return JSONResponse(result)
+    return await call_next(request)
+
 app=core.app
