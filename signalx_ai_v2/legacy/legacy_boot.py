@@ -18,6 +18,8 @@ s=s.replace("Based ONLY on the supplied XAU/USD technical context","Based ONLY o
 s=s.replace("quantitative XAU/USD trading system","quantitative trading system for the supplied instrument")
 s=s.replace("second-opinion validator for XAU/USD","second-opinion validator for the supplied instrument")
 s=s.replace("for XAU/USD and EUR/USD","for XAU/USD and BTC/USD")
+s=s.replace("Return strict JSON with keys: answer, bias, confidence, risk_note.","Return strict JSON with keys: answer (plain readable Uzbek text with paragraphs), bias (string), confidence (NUMBER 0-100, never words), risk_note (string). For simple greetings answer normally without irrelevant market commentary.")
+s=s.replace('answer, bias, confidence, risk_note = _ai_qa_local_fallback(context, question)','answer, bias, confidence, risk_note = _ai_qa_local_fallback(context, question)\n        answer = "AI javobi olinmadi. Quyida faqat avtomatik texnik ma’lumot: "+answer')
 source.write_text(s,encoding="utf-8")
 import main as core
 import httpx
@@ -32,7 +34,27 @@ MANUAL_AI=ContextVar("pro_manual_ai",default=False)
 SMART_CACHE={}
 SMART_LOCKS={}
 SMART_LAST={}
+MANUAL_PENDING=0
 core.app.router.on_startup.clear()
+def extract_qa_answer(raw):
+    import json,re
+    text=(raw or "").strip()
+    if not text:raise ValueError("Empty AI response")
+    for i,c in enumerate(text):
+        if c!="{":continue
+        try:data,_=json.JSONDecoder().raw_decode(text[i:])
+        except ValueError:continue
+        if not isinstance(data,dict):continue
+        answer=data.get("answer") or data.get("response")
+        if not isinstance(answer,str) or not answer.strip():continue
+        # Qualitative confidence must not invalidate an otherwise valid answer.
+        try:confidence=float(str(data.get("confidence",0)).strip().rstrip("%"))
+        except (ValueError,TypeError):confidence=0.0
+        if not math.isfinite(confidence):confidence=0.0
+        return {"answer":answer.strip(),"bias":str(data.get("bias") or "NEUTRAL").upper(),"confidence":max(0,min(100,confidence)),"risk_note":str(data.get("risk_note") or "").strip()}
+    if text.startswith(("{","[")) or text.lower().startswith("```json"):raise ValueError("Malformed AI JSON")
+    return {"answer":text,"bias":"NEUTRAL","confidence":0.0,"risk_note":""}
+core._ai_qa_extract_answer=extract_qa_answer
 # All original analysis functions share the parent worker's validated OHLC feed.
 # Keep original formulas; do not use a separate TradingView websocket or vendor key.
 SHARED_CACHE={}
@@ -76,6 +98,8 @@ core.tv_symbol_for=lambda symbol:"Twelve Data "+core.clean_symbol(symbol)
 original_advisory=core.ai_validate_module_signal
 async def closed_advisory(source,symbol,interval,candle_time,deterministic):
     data=await shared_feed(symbol,interval)
+    if MANUAL_PENDING or str(deterministic.get("signal","WAIT")).upper() not in ("BUY","SELL"):
+        return {"mode":"rule_based","signal":"WAIT","confidence":0,"agreement":0,"risk_flags":[],"reasoning":"No actionable candidate or manual AI request pending; automatic token use skipped"}
     if data["market_closed"] or data["stale"]:
         return {"mode":"historical","signal":"WAIT","confidence":0,"agreement":0,"risk_flags":["Market closed or stale"],"reasoning":"Historical technical analysis; no fresh AI confirmation"}
     return await original_advisory(source,symbol,interval,candle_time,deterministic)
@@ -98,10 +122,11 @@ async def bridge(prompt):
     manual=MANUAL_AI.get()
     historical=feed["market_closed"] or feed["stale"]
     if historical and not manual:raise RuntimeError("Market closed or stale; historical analysis only")
-    if historical:prompt="HISTORICAL DATA ONLY. Market closed or stale. Explicitly label the answer historical; do not issue a fresh trading signal.\n"+prompt
+    if historical:prompt="Market data is historical. For market questions label it historical and do not issue a fresh trading signal. Answer greetings normally.\n"+prompt
+    if MANUAL_PENDING and not manual:raise RuntimeError("Manual AI request has priority")
     if core.AI_PROVIDER_ENABLED.get("experiential",True):
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(timeout=48) as client:
                 r=await client.post(os.environ["LEGACY_PARENT_URL"]+"/api/internal/legacy-ai",
                     headers={"X-Legacy-Bridge":os.environ["LEGACY_BRIDGE_TOKEN"]},json={"prompt":prompt,"symbol":symbol,"manual":manual})
                 if r.status_code==200:
@@ -118,12 +143,16 @@ core.ai_json_completion=bridge
 async def bridge_provider_status(request:Request,call_next):
     # Only loopback proxy is permitted to invoke legacy. Keep all existing
     # FastAPI auth checks; this middleware only augments provider status.
+    global MANUAL_PENDING
     symbol=request.headers.get("X-SignalX-Symbol","XAU/USD")
     if symbol not in ("XAU/USD","BTC/USD"):return JSONResponse({"detail":"Unsupported symbol"},status_code=400)
     token=REQUEST_SYMBOL.set(symbol)
-    manual_token=MANUAL_AI.set(request.method=="POST" and request.url.path in ("/api/v1/ai/chat","/api/v1/ai-smart-analysis/manual"))
+    manual=request.method=="POST" and request.url.path in ("/api/v1/ai/chat","/api/v1/ai-smart-analysis/manual")
+    manual_token=MANUAL_AI.set(manual)
+    if manual:MANUAL_PENDING+=1
     try:response=await call_next(request)
     finally:
+        if manual:MANUAL_PENDING-=1
         MANUAL_AI.reset(manual_token)
         REQUEST_SYMBOL.reset(token)
     if request.url.path=="/api/v1/ai/providers" and response.status_code==200:
