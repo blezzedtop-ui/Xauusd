@@ -262,6 +262,15 @@ def init_store():
                 state["pending"]=None
                 state["model_trials"]=[]
                 state["engine_version"]=ENGINE_VERSION
+            if state.get("trendline_engine")!=pro_strategy_engine.TRENDLINE_VERSION:
+                state.get("strategies",{}).pop("trendline",None)
+                state.get("strategy_scans",{}).pop("trendline",None)
+                state.get("strategy_ai_history",{}).pop("trendline",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="trendline"]
+                if state.get("pending") and "trendline" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state.pop("chart_stale_base",None)
+                state["trendline_engine"]=pro_strategy_engine.TRENDLINE_VERSION
         STORE_OK = True
 
 def persist(symbol):
@@ -280,7 +289,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-pro-shared-v1" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-pro-active-trendline-v2" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -288,7 +297,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-shared-v1")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-pro-active-trendline-v2")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -1095,7 +1104,7 @@ async def tick(symbol):
                     age=now-close_ts
                     fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
                     old=previous.get(key,{})
-                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=ENGINE_VERSION
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=pro_strategy_engine.engine_for(key)
                     if fresh and (is_new or changed):
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts}
@@ -1455,7 +1464,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict"):
     frame=configured_timeframes(s)[strategy]
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     setup=s.get("strategies",{}).get(strategy,{})
-    if setup.get("timeframe")!=frame or setup.get("engine")!=ENGINE_VERSION:setup={}
+    if setup.get("timeframe")!=frame or setup.get("engine")!=pro_strategy_engine.engine_for(strategy):setup={}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
