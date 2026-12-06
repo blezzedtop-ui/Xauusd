@@ -376,7 +376,7 @@ function paintExternalModels(){
  $('external-model-summary').textContent=visible.filter(x=>x.configured).length+' ta sozlangan model yo‘nalishi · '+visible.filter(x=>x.enabled).length+' ta yoqilgan · '+visible.filter(x=>x.last_test?.status==='ONLINE').length+' ta tasdiqlangan API javobi';
  for(const x of visible){
   const tr=document.createElement('tr');
-  for(const value of [x.label+' · '+(x.model||'Model tanlanmagan'),x.configured?'Mavjud':'Kerak',x.enabled&&x.fallback_state?x.fallback_state+(x.retry_seconds?' · '+x.retry_seconds+'s':''):x.status,x.last_test?x.last_test.status+(x.last_test.http_status?' · HTTP '+x.last_test.http_status:''):'Hali sinalmagan']){
+  for(const value of [x.label+' · '+(x.model||'Model tanlanmagan'),x.configured?'Mavjud':'Kerak',x.enabled?(x.fallback_state?x.fallback_state+(x.retry_seconds?' · '+x.retry_seconds+'s':''):x.last_test?.status==='ONLINE'?'ONLINE · ACTIVE':'READY'):x.status,x.last_test?x.last_test.status+(x.last_test.http_status?' · HTTP '+x.last_test.http_status:'')+(x.last_test.reason?' · '+x.last_test.reason:'')+(x.last_test.checked_at?' · '+new Date(x.last_test.checked_at).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent'}):''):'Hali sinalmagan']){
    const td=document.createElement('td');td.textContent=value;tr.append(td);
   }
   const td=document.createElement('td');
@@ -404,7 +404,7 @@ function paintCatalog(){
  for(const m of list.slice(catalogPage*40,catalogPage*40+40)){
   const st=stats[m.id]||{};let w=0,l=0;for(const x of Object.values(st)){w+=x.wins||0;l+=x.losses||0;}
   const tr=document.createElement('tr');
-  for(const value of [m.id,m.free?(m.text?'FREE':'Matnli emas'):'Ruxsat kerak',catalog.attempts?.[m.id]?.status||(m.free&&m.text?'Navbatda / alias':'—'),w+l,(w+l)?(100*w/(w+l)).toFixed(1)+'%':'—',Object.entries(st).map(([k,x])=>{const n=x.wins+x.losses;return (strategyNames[k]||k)+': '+(n?(100*x.wins/n).toFixed(1)+'%':'—')+' ('+n+')'+(n<(catalog.min_samples||30)?' · dastlabki':'');}).join(' | ')||'Hali natija yo‘q']){
+  for(const value of [m.id,m.free?(m.text?'FREE':'Matnli emas'):'Ruxsat kerak',catalog.experiential_probes?.[m.id]?(catalog.experiential_probes[m.id].status+(catalog.experiential_probes[m.id].http_status?' · HTTP '+catalog.experiential_probes[m.id].http_status:'')+(catalog.experiential_probes[m.id].reason?' · '+catalog.experiential_probes[m.id].reason:'')+' · '+new Date(catalog.experiential_probes[m.id].checked_at).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent'})):catalog.attempts?.[m.id]?.status||(m.free&&m.text?'Navbatda / alias':'—'),w+l,(w+l)?(100*w/(w+l)).toFixed(1)+'%':'—',Object.entries(st).map(([k,x])=>{const n=x.wins+x.losses;return (strategyNames[k]||k)+': '+(n?(100*x.wins/n).toFixed(1)+'%':'—')+' ('+n+')'+(n<(catalog.min_samples||30)?' · dastlabki':'');}).join(' | ')||'Hali natija yo‘q']){
    const td=document.createElement('td');td.textContent=value;tr.append(td);
   }$('catalog-rows').append(tr);
  }
