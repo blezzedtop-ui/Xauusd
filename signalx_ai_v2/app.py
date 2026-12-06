@@ -1192,7 +1192,51 @@ async def tick(symbol):
             except Exception:
                 STORE_OK=False
 
+def claim_explabs_probe(nonce):
+    # An explicitly requested test runs at most once per nonce, even after restart.
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_explabs_probe_once (nonce text PRIMARY KEY)")
+        return conn.execute("INSERT INTO signalx_explabs_probe_once (nonce) VALUES (%s) ON CONFLICT DO NOTHING RETURNING nonce",(nonce,)).fetchone() is not None
+
+def explabs_probe_model():
+    preferred=("gpt-6-luna","deepseek-v4.1-flash","clef")
+    free=unique_free()
+    return next((m for slug in preferred for m in free if m.removesuffix(":free").split("/")[-1]==slug),None)
+
+async def run_explabs_probe_once():
+    nonce=os.getenv("EXPLABS_PROBE_NONCE","").strip()
+    if not nonce or len(nonce)>64:return
+    def report(status,**fields):
+        # Never log keys, response bodies, prompts, or arbitrary upstream text.
+        print("EXPLABS_PROBE "+json.dumps({"status":status,**fields},ensure_ascii=True),flush=True)
+    try:
+        if not STORE_OK or not await asyncio.to_thread(claim_explabs_probe,nonce):return
+        if not EXPLABS or not AI_SETTINGS["free"]:
+            report("BLOCKED",reason="missing_key_or_free_disabled");return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            await refresh_catalog(client,force=True)
+            model=explabs_probe_model()
+            q=await refresh_free_quota(client,force=True)
+            if not model or not q.get("available") or q.get("remaining",0)<8192:
+                report("BLOCKED",reason="free_model_or_quota_unverified",quota_available=bool(q.get("available")));return
+            r=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":32},timeout=15)
+            if r.status_code==200:
+                body=r.json()
+                answer=body["choices"][0]["message"]["content"]
+                report("ONLINE" if isinstance(answer,str) and answer.strip() else "EMPTY",model=model,http_status=200,remaining_before=q["remaining"])
+            else:
+                code=""
+                try:
+                    raw=r.json().get("error",{}).get("code","")
+                    if isinstance(raw,str) and len(raw)<80 and all(c.isalnum() or c in "_-" for c in raw):code=raw
+                except Exception:pass
+                COOLDOWN[model]=time.time()+300
+                report("LIMITED" if r.status_code==429 else "OFFLINE",model=model,http_status=r.status_code,error_code=code,remaining_before=q["remaining"])
+    except Exception as exc:
+        report("ERROR",reason=type(exc).__name__)
+
 async def worker():
+    await run_explabs_probe_once()
     while True:
         if EXPLABS:
             async with httpx.AsyncClient(timeout=15) as client:
