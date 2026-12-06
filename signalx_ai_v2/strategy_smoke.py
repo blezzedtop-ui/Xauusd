@@ -453,3 +453,13 @@ finally:
 assert 'trendline_trade_setup(rows[-400:],symbol,atr)' in app_text
 assert 'count>=required and not any' in app_text
 print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, insufficient touches and WAIT-only before AI approval passed.")
+
+# Exact documented free GLM identifier is distinct from its priced sibling.
+glm=pro_pilot.ONEAI_MODELS["oneai_glm"]
+assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm,"pricing":{"prompt":"0","completion":"0"}},{"id":glm.removesuffix(":free")}]) is None
+assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm.removesuffix(":free")}])
+assert pro_pilot.oneai_catalog_block("oneai_glm",glm,[{"id":glm,"pricing":{"prompt":"0.01","completion":"0"}}])
+assert pro_pilot.oneai_catalog_block("oneai_glm",glm.removesuffix(":free"),[{"id":glm}])
+qwen=pro_pilot.ONEAI_MODELS["oneai_qwen"]
+assert pro_pilot.oneai_catalog_block("oneai_qwen",qwen,[{"id":qwen},{"id":qwen.removesuffix(":free")}])=="Priced twin blocked"
+print("One AI GLM exact free ID and price safety tests passed.")
