@@ -822,3 +822,19 @@ assert not control_ns["analysis_enabled"]("BTC/USD")
 assert asyncio.run(control_ns["ai_votes"](None,{},"WAIT","BTC/USD",{}))==[]
 assert asyncio.run(control_ns["tick"]("BTC/USD")) is None
 print("XAU-only production allowlist: retired instrument rejected before any AI, market or background analysis; UI removed.")
+
+# A minute-labelled quote may render, but it must not authorize a new paper entry.
+execution_ns={"LIVE_QUOTES":{},"live_feed_status":lambda symbol,q,now:"LIVE"}
+execution_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name=="live_execution_ready"]
+exec(compile(ast.Module(body=execution_nodes,type_ignores=[]),"live_execution","exec"),execution_ns)
+ready=execution_ns["live_execution_ready"]
+assert not ready("XAU/USD",1262)
+execution_ns["LIVE_QUOTES"]["XAU/USD"]={"timestamp":1260,"received_at":1262,"minute_precision":True}
+assert not ready("XAU/USD",1262)
+execution_ns["LIVE_QUOTES"]["XAU/USD"]={"timestamp":1260,"received_at":1262,"minute_precision":False}
+assert not ready("XAU/USD",1262)
+execution_ns["LIVE_QUOTES"]["XAU/USD"]={"timestamp":1261,"received_at":1262,"minute_precision":False}
+assert ready("XAU/USD",1262)
+assert not ready("XAU/USD",1270)
+assert "embed-widget-advanced-chart.js" not in model_html and "strategy=chart&timeframe=" in model_html
+print("Unified dashboard data and strict paper entry freshness checks passed.")
