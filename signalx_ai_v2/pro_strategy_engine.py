@@ -56,7 +56,7 @@ def plan(result, data, side, structural=False):
 TRENDLINE_VERSION="active-trendline-v2"
 TECHNICAL_VERSION="technical-breakout-retest-v3"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else VERSION
 
 TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
 
@@ -717,6 +717,190 @@ def snr_trade(tf):
     raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart SNR AI · {event} · {score}/100 · AI tasdig‘i kutilmoqda")
     return raw,lv,m5
 
+
+# Classic strategy and chart geometry remain separate from AI consensus.
+CLASSIC_VERSION="smart-classic-ai-v1"
+
+def classic_pivot(row):
+    t,o,h,l,c=row
+    if not (0<l<=min(o,c)<=max(o,c)<=h and h>l):return {}
+    p=(h+l+c)/3
+    return {"source_time":t,"P":p,"R1":2*p-l,"R2":p+h-l,"R3":h+2*(p-l),"S1":2*p-h,"S2":p-h+l,"S3":l-2*(h-p)}
+
+def classic_patterns(data):
+    if len(data)<30:return []
+    atr=technical_indicators(data)["atr"]
+    if not atr:return []
+    n=len(data);out=[]
+    for d,field,opp in ((1,"low","high"),(-1,"high","low")):
+        ps=fib_pivots(data,field);qs=fib_pivots(data,opp)
+        def point(i,f):return {"time":data[i]["time"],"price":data[i][f]}
+        def add(name,ids,neck,known,stop):
+            price=neck[-1]["price"]
+            br=next((k for k in range(known+1,n) if (data[k]["close"]-price)*d>.1*atr and (data[k]["close"]-data[k]["open"])*d>=.4*atr),None)
+            invalid=any((x[field]-stop)*d<-.15*atr for x in data[known+1:]) or (br is not None and any((x["close"]-price)*d<-.5*atr for x in data[br+1:]))
+            if invalid or n-1-known>70:return
+            out.append({"name":name,"side":"BUY" if d==1 else "SELL","points":ids,"neck":neck,"confirmed_time":data[known]["time"],"status":"CONFIRMED" if br is not None else "FORMING","break_time":data[br]["time"] if br is not None else None})
+        for a,b in list(zip(ps,ps[1:]))[-5:]:
+            mids=[k for k in qs if a<k<b]
+            if not mids or not 5<=b-a<=65 or abs(data[a][field]-data[b][field])>.5*atr:continue
+            m=max(mids,key=lambda k:d*data[k][opp]);v=data[m][opp]
+            if (v-data[b][field])*d<1.3*atr:continue
+            add("DOUBLE_BOTTOM" if d==1 else "DOUBLE_TOP",[point(a,field),point(m,opp),point(b,field)],[point(m,opp)],b+2,min(data[a][field],data[b][field]) if d==1 else max(data[a][field],data[b][field]))
+        for a,b,c in list(zip(ps,ps[1:],ps[2:]))[-4:]:
+            x=[k for k in qs if a<k<b];y=[k for k in qs if b<k<c]
+            if not x or not y or not 8<=c-a<=90 or abs(data[a][field]-data[c][field])>.8*atr:continue
+            m=max(x,key=lambda k:d*data[k][opp]);q=max(y,key=lambda k:d*data[k][opp])
+            if min((data[a][field]-data[b][field])*d,(data[c][field]-data[b][field])*d)<.6*atr:continue
+            if abs(data[m][opp]-data[q][opp])>.8*atr:continue
+            add("INVERSE_HS" if d==1 else "HEAD_SHOULDERS",[point(a,field),point(m,opp),point(b,field),point(q,opp),point(c,field)],[point(m,opp),point(q,opp)],c+2,data[b][field])
+    # Conservative parallel countertrend channel after a directional pole.
+    for d in (1,-1):
+        for end in range(n-3,max(15,n-20),-1):
+            start=end-9;pole=start-5
+            if pole<0 or (data[start]["close"]-data[pole]["close"])*d<2.5*atr:continue
+            hs=[k for k in fib_pivots(data,"high") if start<=k<=end]
+            ls=[k for k in fib_pivots(data,"low") if start<=k<=end]
+            if len(hs)<2 or len(ls)<2:continue
+            a,b=hs[0],hs[-1];c,e=ls[0],ls[-1]
+            sh=(data[b]["high"]-data[a]["high"])/(b-a);sl=(data[e]["low"]-data[c]["low"])/(e-c)
+            if sh*d>=0 or sl*d>=0 or abs(sh-sl)>.12*atr:continue
+            upper=lambda k:data[a]["high"]+sh*(k-a)
+            lower=lambda k:data[c]["low"]+sl*(k-c)
+            if any(lower(k)>=upper(k) or data[k]["high"]>upper(k)+.25*atr or data[k]["low"]<lower(k)-.25*atr for k in range(start,end+1)):continue
+            known=max(b,e)+2
+            br=next((k for k in range(known+1,n) if (data[k]["close"]-(upper(k) if d==1 else lower(k)))*d>.15*atr and (data[k]["close"]-data[k]["open"])*d>=.4*atr),None)
+            if any((data[k]["close"]-(lower(k) if d==1 else upper(k)))*d<-.2*atr for k in range(known+1,n)):continue
+            out.append({"name":"BULL_FLAG" if d==1 else "BEAR_FLAG","side":"BUY" if d==1 else "SELL","points":[],"channels":[[{"time":data[a]["time"],"price":data[a]["high"]},{"time":data[b]["time"],"price":data[b]["high"]}],[{"time":data[c]["time"],"price":data[c]["low"]},{"time":data[e]["time"],"price":data[e]["low"]}]],"neck":[],"status":"CONFIRMED" if br is not None else "FORMING","confirmed_time":data[known]["time"],"break_time":data[br]["time"] if br is not None else None})
+            break
+    return sorted(out,key=lambda x:x["confirmed_time"])[-6:]
+
+def classic_chart_context(rows,frame,pivot_rows=None):
+    d=candles(rows,400);out={"frame":frame,"pivots":{},"zones":[],"patterns":[],"trendlines":[]}
+    for f,rr in (pivot_rows or {}).items():
+        if rr:
+            p=classic_pivot(rr[-1])
+            if p:out["pivots"][f]=p
+    if len(d)<29:return out
+    ind=technical_indicators(d);atr=ind["atr"];cl=[b["close"] for b in d]
+    out.update(ind,ema20=technical_ema(cl,20),ema50=technical_ema(cl,50),ema200=technical_ema(cl,200))
+    if atr<=0:return out
+    out["zones"]=[z for z in snr_zones(rows,frame,400) if z["status"] not in ("BROKEN","INVALID")][-10:]
+    out["patterns"]=classic_patterns(d)
+    # Draw only validated actual swing anchors, no extrapolation through candles.
+    for field,side in (("low","BUY"),("high","SELL")):
+        dd=1 if side=="BUY" else -1;ps=fib_pivots(d,field)[-14:]
+        for b in reversed(ps):
+            found=False
+            for a in reversed([i for i in ps if i<=b-5]):
+                pa,pb=d[a][field],d[b][field]
+                if (pb-pa)*dd<.15*atr:continue
+                slope=(pb-pa)/(b-a);line=lambda k:pa+slope*(k-a)
+                hits=[i for i in ps if a<=i<=b and abs(d[i][field]-line(i))<=.18*atr]
+                if len(hits)<3 or any((d[k][field]-line(k))*dd<-.2*atr for k in range(a+1,len(d))):continue
+                if abs(d[-1]["close"]-line(len(d)-1))>3*atr:continue
+                out["trendlines"].append({"side":side,"start":d[a]["time"],"end":d[-1]["time"],"price":pa,"price2":line(len(d)-1),"touches":len(hits)})
+                found=True;break
+            if found:break
+    recent=d[-12:];lo=min(x["low"] for x in recent);hi=max(x["high"] for x in recent)
+    if hi-lo<=2.5*atr and ind["adx"]<25:out["consolidation"]={"low":lo,"high":hi,"time":recent[0]["time"]}
+    return out
+
+def classic_trade(tf):
+    raw={"signal":"WAIT","reason":"Smart Classic AI: M5/M15/H1/H4/D1 yopilgan tarix kerak","checks":{}}
+    lv={};base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    ts=base[-1][0]+300
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in TECH_FRAMES.items()}
+    m5=candles(rows["M5"],400);m15=candles(rows["M15"],400)
+    if any(len(rows[f])<(220 if f in ("H1","H4") else 60) for f in TECH_FRAMES):return raw,lv,m5
+    if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in TECH_FRAMES.items()):
+        raw["reason"]="Smart Classic AI: timeframe eskirgan";return raw,lv,m5
+    # Conservative one-hour margin covers session/DST boundaries during replay.
+    daily=[b for b in tf.get("D1",[]) if b[0]+90000<=ts]
+    if not daily or ts-daily[-1][0]>4*86400:
+        raw["reason"]="Smart Classic AI: oxirgi yopilgan D1 pivot mavjud emas";return raw,lv,m5
+    pv=classic_pivot(daily[-1])
+    if not pv:return raw,lv,m5
+    lv.update(pivot=pv["P"],pivot_source_time=pv["source_time"],**{k.lower():v for k,v in pv.items() if k!="source_time"})
+    biases=[]
+    for f in ("H4","H1"):
+        cl=[b[4] for b in rows[f]]
+        e50,e200=technical_ema(cl,50),technical_ema(cl,200);prior=technical_ema(cl[:-5],50)
+        biases.append(1 if cl[-1]>e50>e200 and e50>prior else -1 if cl[-1]<e50<e200 and e50<prior else 0)
+    d=biases[0]
+    lv.update(h4_bias="BUY" if d==1 else "SELL" if d==-1 else "WAIT",h1_bias="BUY" if biases[1]==1 else "SELL" if biases[1]==-1 else "WAIT")
+    if not d or d!=biases[1]:raw["reason"]="Smart Classic AI: H4/H1 EMA trend mos emas";return raw,lv,m5
+    side="BUY" if d==1 else "SELL"
+    cl=[b["close"] for b in m15];e20,e50=technical_ema(cl,20),technical_ema(cl,50)
+    lo,hi=sorted((e20,e50));ind=technical_indicators(m15);atr=ind["atr"]
+    lv.update(ema20=e20,ema50=e50,ema_low=lo,ema_high=hi,adx=ind["adx"],rsi=ind["rsi"],direction=side)
+    if atr<=0 or (e20-e50)*d<=0:raw["reason"]="Smart Classic AI: M15 EMA mos emas";return raw,lv,m5
+    rsi_ok=50<=ind["rsi"]<=70 if d==1 else 30<=ind["rsi"]<=50
+    if ind["adx"]<25 or not rsi_ok:raw["reason"]="Smart Classic AI: RSI / ADX filtri";return raw,lv,m5
+    # A setup is known only when the M15 candle closes. Scan the recent window
+    # for first subsequent M5 touch and first confirmation, never retroactive.
+    zones=snr_zones(rows["M15"],"M15")
+    patterns=classic_patterns(m15)
+    options=[]
+    for j in range(max(50,len(m15)-12),len(m15)):
+        b=m15[j];prev=m15[j-1]
+        ec=cl[:j+1];a20,a50=technical_ema(ec,20),technical_ema(ec,50)
+        zl,zh=sorted((a20,a50));known=b["time"]+900
+        # Pullback: impulse away from aligned EMA band, then first retest.
+        if (a20-a50)*d>0 and (b["close"]-(zh if d==1 else zl))*d>.2*atr and (prev["close"]-(zh if d==1 else zl))*d<=.2*atr and (b["close"]-b["open"])*d>.3*atr:
+            options.append(("EMA_PULLBACK",known,zl,zh,None))
+        # Only use a pivot that was already fully closed when the break occurred.
+        if pv["source_time"]+90000> b["time"]:continue
+        for k in ("P","R1","R2","S1","S2"):
+            p=pv[k]
+            if (prev["close"]-p)*d<=0 and (b["close"]-p)*d>.12*atr and (b["close"]-b["open"])*d>=.6*atr and abs(b["close"]-b["open"])>=.55*(b["high"]-b["low"]):
+                options.append(("PIVOT_BREAKOUT",known,p-.12*atr,p+.12*atr,p))
+    candidates=[]
+    for event,known,zl,zh,p in options:
+        if known<m5[0]["time"]:continue
+        after=[k for k,x in enumerate(m5) if x["time"]>=known]
+        distal=zl if d==1 else zh
+        if any((m5[k]["close"]-distal)*d<-.15*atr for k in after):continue
+        hits=[k for k in after if m5[k]["low"]<=zh and m5[k]["high"]>=zl]
+        touch=hits[0] if hits else None;trigger=None
+        if touch is not None:
+            for k in range(max(3,touch),min(len(m5),touch+7)):
+                x=m5[k];prev=m5[k-3:k];bound=max(y["high"] for y in prev) if d==1 else min(y["low"] for y in prev)
+                if (x["close"]-bound)*d>0 and (x["close"]-x["open"])*d>=.4*(x["high"]-x["low"]) and (x["close"]-(zh if d==1 else zl))*d>0:
+                    trigger=k;break
+        confirmed=trigger==len(m5)-1
+        overlap=event=="PIVOT_BREAKOUT" or any(z["status"] in ("FRESH","ACTIVE","RBS","SBR") and z["low"]<=zh and z["high"]>=zl and ("BUY" if z["status"]=="RBS" else "SELL" if z["status"]=="SBR" else z["side"])==side for z in zones) or any(zl<=v<=zh for k,v in pv.items() if k!="source_time")
+        pattern=any(x["side"]==side and x["status"]=="CONFIRMED" and x.get("break_time") is not None and x["break_time"]>=known-12*900 for x in patterns)
+        # Price action receives credit only on actual confirmed rejection;
+        # chart patterns are optional context, not independent orders.
+        score=20+15+15*overlap+15*(confirmed or pattern)+10*(touch is not None)+10+10+5*confirmed
+        candidates.append((confirmed,score,known,event,zl,zh,p,touch,overlap,pattern))
+    if not candidates:raw["reason"]="Smart Classic AI: EMA pullback / pivot breakout kutilmoqda";return raw,lv,m5
+    confirmed,score,known,event,zl,zh,p,touch,overlap,pattern=max(candidates,key=lambda x:x[:3])
+    lv.update(quality_score=score,trade_event=event,setup_low=zl,setup_high=zh,setup_time=known,breakout_time=known-900)
+    if p is not None:lv["breakout_level"]=p
+    if touch is not None:lv["retest_time"]=m5[touch]["time"]
+    raw["checks"]={"htf":True,"ema":True,"rsi":True,"adx":True,"zone_confluence":overlap,"pattern":pattern,"first_retest":touch is not None and len(m5)-1-touch<=6,"m5_confirmation":confirmed}
+    raw["reason"]=f"Smart Classic AI · {event} · {score}/100 · "+("retest kutilmoqda" if touch is None else "M5 tasdiq yoki sifat yetarli emas")
+    if not (confirmed and touch is not None and score>=84):return raw,lv,m5
+    e=m5[-1]["close"];a5=technical_indicators(m5)["atr"]
+    extreme=min(zl,min(x["low"] for x in m5[touch:])) if d==1 else max(zh,max(x["high"] for x in m5[touch:]))
+    sl=extreme-d*.2*a5;risk=(e-sl)*d
+    if risk<=0 or risk>4*atr or (e-(zh if d==1 else zl))*d>atr:raw["reason"]="Smart Classic AI: entry kechikkan / SL juda uzoq";return raw,lv,m5
+    targets=[v for k,v in pv.items() if k!="source_time" and (v-e)*d>0]
+    for z in zones:
+        effective="BUY" if z["status"]=="RBS" else "SELL" if z["status"]=="SBR" else z["side"]
+        if z["status"] in ("FRESH","ACTIVE","RBS","SBR") and effective!=side:
+            v=z["low"] if d==1 else z["high"]
+            if (v-e)*d>0:targets.append(v)
+    targets=sorted(set(targets),key=lambda v:(v-e)*d)
+    if not targets or (targets[0]-e)*d<.75*risk:raw["reason"]="Smart Classic AI: keyingi Pivot/SNR juda yaqin yoki yo‘q";return raw,lv,m5
+    t1=targets[0];t2=next((v for v in targets[1:] if (v-e)*d>=risk and (v-t1)*d>=.25*risk),None)
+    if t2 is None:raw["reason"]="Smart Classic AI: ikkinchi haqiqiy target yo‘q";return raw,lv,m5
+    raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart Classic AI · {event} · {score}/100 · AI tasdig‘i kutilmoqda")
+    return raw,lv,m5
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -730,6 +914,9 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="classic":
+        raw,lv,d=classic_trade(tf)
+        return result(raw,lv,d)
     if key=="snr":
         raw,lv,d=snr_trade(tf)
         return result(raw,lv,d)
@@ -756,12 +943,6 @@ def evaluate(key,tf,frame):
     d=candles(tf.get(frame,[]),320 if key in ("trendline","fibonacci") else 220)
     minimum={"technical":40,"classic":60,"trendline":40,"fibonacci":40,"snr":35}[key]
     if len(d)<minimum:return result(reason=f"PRO {NAMES[key]}: {minimum} closed candles required")
-    if key=="classic":
-        ref=d[-2];pivot=CORE["calculate_pivot_levels"](ref["high"],ref["low"],ref["close"],d[-1]["close"])
-        lv=get_levels(pivot);lv.update(support=pivot["s1"],resistance=pivot["r1"])
-        raw=CORE["_classic_trade"](d,pivot);lv.update(get_levels(raw))
-        for k in ("entry","stop_loss"):lv.pop(k,None)
-        return result(raw,lv,d)
     if key=="trendline":
         raw=active_trendline(d);lv={}
         if raw.get("available"):
@@ -777,4 +958,4 @@ def evaluate(key,tf,frame):
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob","snr") else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob","snr","classic") else entry_tf) for k in NAMES}

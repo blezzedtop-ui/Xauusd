@@ -128,7 +128,16 @@ core=pro_strategy_engine.CORE
 d=pro_strategy_engine.candles(rows,220)
 ref=d[-2]
 pv=core["calculate_pivot_levels"](ref["high"],ref["low"],ref["close"],d[-1]["close"])
-assert pro_strategy_engine.evaluate("classic",tf,"M15")["pro_result"]==core["_classic_trade"](d,pv)
+assert pro_strategy_engine.evaluate("classic",tf,"M15")["engine"]==pro_strategy_engine.CLASSIC_VERSION
+assert pro_strategy_engine.evaluate("classic",tf,"M15")["candidate"]=="WAIT"
+cp=pro_strategy_engine.classic_pivot([1000,100,120,80,110])
+assert cp["S3"]<cp["S2"]<cp["S1"]<cp["P"]<cp["R1"]<cp["R2"]<cp["R3"]
+assert abs(cp["P"]-310/3)<1e-9
+assert pro_strategy_engine.classic_pivot([1000,100,100,100,100])=={}
+cc=pro_strategy_engine.classic_chart_context(rows,"M15",{"D1":[[1000,100,120,80,110]]})
+assert cc["pivots"]["D1"]==cp and cc["ema200"] is not None and "signal" not in cc
+assert ns["configured_timeframes"]({"strategy_timeframes":{"classic":"H4"}})["classic"]=="M5"
+print("Smart Classic context: traditional pivots, EMA warmup, WAIT isolation and fixed M5 passed.")
 assert pro_strategy_engine.evaluate("snr",tf,"M15")["engine"]==pro_strategy_engine.SNR_VERSION
 assert pro_strategy_engine.evaluate("snr",{"M15":rows},"M5")["candidate"]=="WAIT"
 p=core["build_key_level_signal"](d,pv,news_blocked=False)
@@ -738,8 +747,8 @@ visual=ict_v5.chart_context(m5,300)
 assert visual["buy_liquidity"]>visual["sell_liquidity"]
 assert "candidate" not in visual and "signal" not in visual
 assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
-assert 'strategy not in ("ict","fibonacci","ob","snr") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("fibonacci","ob","snr") else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob","snr","classic") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("fibonacci","ob","snr","classic") else frame' in app_text
 assert 'fibChartFrames' in model_html and "const options=page==='technical'?['M5']" in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
