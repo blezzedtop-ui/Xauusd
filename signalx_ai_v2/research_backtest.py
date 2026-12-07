@@ -124,7 +124,7 @@ def replay_ict(symbol,ordered,ends,base,start,finish):
     result={"strategy":"ict","timeframe":"M5","engine":VERSION,"status":"insufficient","decision":"research_only",
             "historical_news":False,"historical_ai":False}
     if any(k not in ordered for k in FRAMES):
-        return {**result,"reason":"ICT V5: multi-timeframe tarix yetarli emas"}
+        return {**result,"reason":"ICT V6: multi-timeframe tarix yetarli emas"}
     needed=tuple(FRAMES)+(("M1",) if "M1" in ordered else ())
     indices=[i for i,t in enumerate(ends["M5"]) if i>=79 and start<=t<finish][-MAX_EVALUATIONS:]
     signals=[];eligible=[]
@@ -142,10 +142,10 @@ def replay_ict(symbol,ordered,ends,base,start,finish):
         eligible.append(ts)
         if v["candidate"] in ("BUY","SELL"):signals.append((ts,v["candidate"],v["levels"]))
     if len(eligible)<30:
-        return {**result,"reason":"ICT V5: causal warmup/history <30 eligible M5 bars","evaluations":len(eligible)}
+        return {**result,"reason":"ICT V6: causal warmup/history <30 eligible M5 bars","evaluations":len(eligible)}
     boundary=int(eligible[0]+(finish-eligible[0])*.6)
-    modes={"ict_v5":{"train":simulate_ict([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),
-                    "test":simulate_ict([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
+    modes={"ict_v6":{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),
+                    "test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
     return {**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,
             "modes":modes,"qualified":[],"reason":"Technical-only sample; historical AI and news missing; no auto approval"}
 
@@ -261,4 +261,4 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
         output.append({"strategy":key,"timeframe":frame,"status":"tested","evaluations":count,"from":eval_start,"split":boundary,"to":finish,
                        "modes":modes,"qualified":[],"decision":"research_only"})
     return {"status":"complete","symbol":symbol,"from":start,"to":finish,"base_bars":len(base),"rows":output,"engine":VERSION,
-            "method":"Technical candidates only; no historical AI/news. ICT V5 structural stop and opposite liquidity TP1; Technical V3, Smart OB, Smart SNR and Smart Classic structural stop and half TP1/half TP2; other PRO strategies use ATR paper execution. Chronological split; no automatic promotion."}
+            "method":"Technical candidates only; no historical AI/news. ICT V6 structural stop and half TP1/half TP2; Technical V3, Smart OB, Smart SNR and Smart Classic structural stop and half TP1/half TP2; other PRO strategies use ATR paper execution. Chronological split; no automatic promotion."}

@@ -12,6 +12,7 @@ let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,
 let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
 let liveTimer=null,liveRequest=null,liveSnapshot=null,liveBarTime=null;
 let trendStructure=[],trendAutoFit=true;
+const ictOptions={liquidity:true,levels:true,asia:true,structure:true,fvg:true,ob:true,range:true,sessions:false,historical:false};
 const obOptions={higher:false,historical:false},snrOptions={higher:false,historical:false},classicOptions={D1:true,W1:false,MN1:false,zones:true,patterns:true,trendlines:true,ema:true};
 function trendRange(bars,lines,group=null){
  const indices=new Map(bars.map((b,i)=>[b.time,i]));
@@ -189,7 +190,7 @@ function barsOf(p){
 }
 function draw(p,L){
  if(!chart)create(L);
- const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(['fibonacci','ob','snr','classic'].includes(p.strategy)&&x.timeframe==='M5')));
+ const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(['ict','fibonacci','ob','snr','classic'].includes(p.strategy)&&x.timeframe==='M5')));
  const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
@@ -204,13 +205,13 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')||(p.strategy==='snr'&&h.engine!=='smart-snr-ai-v1')||(p.strategy==='classic'&&h.engine!=='smart-classic-ai-v1')?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v6')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')||(p.strategy==='snr'&&h.engine!=='smart-snr-ai-v1')||(p.strategy==='classic'&&h.engine!=='smart-classic-ai-v1')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  // Cross-timeframe Fibonacci overlays preserve prices and map timestamps only to real displayed candles.
  const anchor=t=>{
    if(times.has(t))return t;
-   if(!['fibonacci','ob','snr','classic'].includes(p.strategy)||!finite(t))return null;
+   if(!['ict','fibonacci','ob','snr','classic'].includes(p.strategy)||!finite(t))return null;
    let lo=0,hi=bars.length-1,ix=-1;
    while(lo<=hi){const m=(lo+hi)>>1;if(bars[m].time<=t){ix=m;lo=m+1;}else hi=m-1;}
    if(ix<0)return null;
@@ -226,23 +227,26 @@ function draw(p,L){
  const latest=last?.time||null;
  const scopeStart=anchor(historical?.time||st.candle_open)||latest;
  if(p.strategy==='ict'){
-   const c=p.ict_context||{};
+   const c=p.ict_context||{},past=t=>finite(t)&&first&&t<first.time?first.time:anchor(t);
    if(!historical){
-     line(c.buy_liquidity,'BSL · '+p.timeframe,chartColors.red,anchor(c.buy_liquidity_time));
-     line(c.sell_liquidity,'SSL · '+p.timeframe,chartColors.green,anchor(c.sell_liquidity_time));
-     if(!finite(levels.equilibrium))line(c.equilibrium,'EQ 50% · '+p.timeframe,chartColors.gold);
-     for(const [k,color,fill] of [['bull',chartColors.green,'#30d59a21'],['bear',chartColors.red,'#ed6a7021']]){
-       if(!finite(levels.fvg_low))zone(c[k+'_fvg_low'],c[k+'_fvg_high'],k.toUpperCase()+' FVG · context',color,fill,anchor(c[k+'_fvg_time']));
-       if(!finite(levels.ob_low))zone(c[k+'_ob_low'],c[k+'_ob_high'],k.toUpperCase()+' OB · context',color,fill,anchor(c[k+'_ob_time']));
+     if(ictOptions.liquidity)for(const q of c.liquidity||[]){if(q.status==='SWEPT'&&!ictOptions.historical||q.end&&first&&q.end<first.time)continue;line(q.price,q.kind+' · '+p.timeframe+(q.status==='SWEPT'?' · OLD':''),q.status==='SWEPT'?chartColors.muted:['BSL','EQH'].includes(q.kind)?chartColors.red:chartColors.green,past(q.time),q.end?past(q.end):null);}
+     if(ictOptions.levels)for(const [k,label,col] of [['pdh','PDH',chartColors.red],['pdl','PDL',chartColors.green],['pwh','PWH',chartColors.red],['pwl','PWL',chartColors.green]])line(c[k],label,col);
+     if(ictOptions.asia){line(c.asian_high,'ASIAN HIGH',chartColors.gold,past(c.asian_end));line(c.asian_low,'ASIAN LOW',chartColors.gold,past(c.asian_end));}
+     if(ictOptions.structure){for(const x of c.structure_events||[])line(x.price,x.kind,chartColors.purple,past(x.time),past(x.end));for(const x of c.sweeps||[])line(x.price,'SWEEP '+x.side,chartColors.gold,past(x.time),past(x.time));}
+     for(const z of [...(ictOptions.fvg?c.gaps||[]:[]),...(ictOptions.ob?c.blocks||[]:[])]){
+       const old=['INVALID','FILLED'].includes(z.status);if(old&&!ictOptions.historical||z.end&&first&&z.end<first.time)continue;
+       const color=old?chartColors.muted:z.kind==='IFVG'||z.kind==='BREAKER'?chartColors.purple:z.side==='BUY'?chartColors.green:chartColors.red;
+       zone(z.low,z.high,z.kind+' '+z.side+' · '+z.status,color,old?'#94a3b818':z.side==='BUY'?'#30d59a20':'#ed6a7020',past(z.time),z.end?past(z.end):null);
+       if(z.kind==='FVG'||z.kind==='IFVG')line(z.mid,'CE 50%',color,past(z.time),z.end?past(z.end):null);
      }
+     if(ictOptions.range){zone(c.equilibrium,c.range_high,'PREMIUM',chartColors.red,'#ed6a7010');zone(c.range_low,c.equilibrium,'DISCOUNT',chartColors.green,'#30d59a10');line(c.equilibrium,'EQ 50%',chartColors.gold);zone(c.ote_low,c.ote_high,'OTE '+(c.ote_side||'')+' · 62–79%',chartColors.gold,'#e7c27020',past(c.ote_time));line(c.ote_705,'OTE 70.5%',chartColors.gold,past(c.ote_time));}
+     if(ictOptions.sessions)for(const x of c.sessions||[])zone(x.low,x.high,x.name+' KILL ZONE',chartColors.purple,'#a78bfa18',past(x.time),past(x.end));
    }
-   const start=anchor(levels.sweep_time);
-   zone(levels.ob_low,levels.ob_high,'ORDER BLOCK',chartColors.green,'#30d59a21',anchor(levels.ob_time)||start);
-   zone(levels.fvg_low,levels.fvg_high,'FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||start);
-   line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,start);
-   line(levels.mss,'MSS',chartColors.purple,anchor(levels.mss_time)||start);
-   line(levels.equilibrium,'M15 EQ 50%',chartColors.gold);line(levels.equilibrium_m30,'M30 EQ 50%',chartColors.muted);
-   line(levels.sweep_extreme,'SWEEP EXTREME',chartColors.red,start);
+   const t=anchor(levels.sweep_time),color=levels.h1_bias==='SELL'?chartColors.red:chartColors.green;
+   if(ictOptions.ob||historical)zone(levels.ob_low,levels.ob_high,'M5 SETUP OB',color,'#a78bfa22',anchor(levels.ob_time)||t);
+   if(ictOptions.fvg||historical)zone(levels.fvg_low,levels.fvg_high,'M5 SETUP FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||t);
+   if(ictOptions.range||historical){zone(levels.ote_low,levels.ote_high,'M5 SETUP OTE',chartColors.gold,'#e7c27020',anchor(levels.impulse_end_time)||t);line(levels.equilibrium,'M15 EQ 50%',chartColors.gold);line(levels.equilibrium_m30,'M30 EQ 50%',chartColors.muted);}
+   if(ictOptions.structure||historical){line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,t);line(levels.mss,'MSS',chartColors.purple,anchor(levels.mss_time)||t);line(levels.sweep_extreme,'SWEEP EXTREME',chartColors.red,t);}
  }
  if(p.strategy==='classic'){
    if(!historical){
@@ -384,8 +388,8 @@ function draw(p,L){
    line(levels.tp2,'TP2'+suffix,chartColors.green,scopeStart,null,true);
  }
  const marks=history.filter(h=>anchor(h.time)!==null).map(h=>({time:anchor(h.time),position:h.side==='BUY'?'belowBar':'aboveBar',color:h.side==='BUY'?chartColors.green:chartColors.red,shape:h.side==='BUY'?'arrowUp':'arrowDown',text:h.side}));
- if(p.strategy==='ict'&&anchor(levels.sweep_time)!==null)marks.push({time:levels.sweep_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'SWEEP'});
- if(p.strategy==='ict')for(const [key,label,color] of [['mss_time','MSS',chartColors.purple],['fvg_time','FVG',chartColors.blue],['retest_time','RETEST',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
+ if(p.strategy==='ict'&&anchor(levels.sweep_time)!==null)marks.push({time:anchor(levels.sweep_time),position:'inBar',color:chartColors.gold,shape:'circle',text:'SWEEP'});
+ if(p.strategy==='ict')for(const [key,label,color] of [['mss_time','MSS',chartColors.purple],['fvg_time','FVG',chartColors.blue],['retest_time','RETEST',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='snr')for(const [key,label,color] of [['breakout_time','BREAK',chartColors.purple],['retest_time','RETEST',chartColors.gold],['sweep_time','SWEEP',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='fibonacci')for(const [key,label,color] of [['bos_time','BOS',chartColors.purple],['sweep_time','SWEEP',chartColors.gold],['retest_time','OTE RETEST',chartColors.green]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='classic')for(const [key,label] of [['breakout_time','SETUP'],['retest_time','RETEST']])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color:chartColors.gold,shape:'circle',text:label});
@@ -429,7 +433,7 @@ function draw(p,L){
    }
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
- if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V5 · '+p.timeframe+' grafik konteksti (BSL/SSL, FVG, OB) · signal M5 da alohida tekshiriladi. '+(st.reason||'')+' · AutoTrade: RESEARCH LOCK'+(p.market_closed?' · Bozor yopiq':'');
+ if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V6 · '+p.timeframe+' · '+(p.ict_context?.gaps?.length||0)+' FVG/IFVG · '+(p.ict_context?.blocks?.length||0)+' OB · '+(p.ict_context?.kill_zone||'—')+' · M5 AI/PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN')+(p.market_closed?' · Bozor yopiq':'');
  if(p.strategy==='snr'&&!historical)$('lw-legend').textContent='Smart SNR AI · '+p.timeframe+' · '+(p.snr_context?.total||0)+' tasdiqlangan SNR · M5 AI/PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
  if(p.strategy==='ob'&&!historical)$('lw-legend').textContent='Smart OB AI · '+p.timeframe+' · '+(p.ob_context?.total||0)+' tasdiqlangan OB · grafik konteksti savdo signali emas · M5 AI / PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
  if(p.strategy==='fibonacci'&&!historical){
@@ -466,5 +470,5 @@ function init(){
  $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.klinecharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
-window.SignalXStrategyChart={classicOption:key=>!!classicOptions[key],toggleClassic:key=>{if(Object.hasOwn(classicOptions,key)){classicOptions[key]=!classicOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='classic')draw(lastPayload,L);}).catch(()=>{});}}},snrOption:key=>!!snrOptions[key],toggleSNR:key=>{if(Object.hasOwn(snrOptions,key)){snrOptions[key]=!snrOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='snr')draw(lastPayload,L);}).catch(()=>{});}}},obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ob')draw(lastPayload,L);}).catch(()=>{});}}},render,leave};
+window.SignalXStrategyChart={ictOption:key=>!!ictOptions[key],toggleICT:key=>{if(Object.hasOwn(ictOptions,key)){ictOptions[key]=!ictOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ict')draw(lastPayload,L);}).catch(()=>{});}}},classicOption:key=>!!classicOptions[key],toggleClassic:key=>{if(Object.hasOwn(classicOptions,key)){classicOptions[key]=!classicOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='classic')draw(lastPayload,L);}).catch(()=>{});}}},snrOption:key=>!!snrOptions[key],toggleSNR:key=>{if(Object.hasOwn(snrOptions,key)){snrOptions[key]=!snrOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='snr')draw(lastPayload,L);}).catch(()=>{});}}},obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ob')draw(lastPayload,L);}).catch(()=>{});}}},render,leave};
 })();

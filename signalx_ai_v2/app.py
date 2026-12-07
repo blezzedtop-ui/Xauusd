@@ -366,7 +366,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-ict-v5-technical-v3-v2" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-ict-v6-technical-v3-v3" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -374,7 +374,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-ict-v5-technical-v3-v2")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-ict-v6-technical-v3-v3")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -1130,7 +1130,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
         "Output ONLY a JSON object, without markdown. Keep reasoning short. "
         'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","ob":"WAIT","snr":"WAIT"}}. '
-        "Evaluate each strategy independently. For ICT V5, approve only the supplied technical candidate with aligned HTF, sweep, displacement, MSS, first FVG retest, structural SL and opposite liquidity TP; news must be CLEAR. Otherwise WAIT. For Technical V3, approve only the supplied candidate with H4/H1 EMA50/200 aligned, closed M15 breakout, first M5 retest and RSI/ADX/ATR confirmation; otherwise WAIT. For Fibonacci Hybrid OTE, approve only the supplied BUY or SELL candidate with aligned H4/H1 structure, confirmed M15 BOS and impulse, OTE retest, OB or FVG overlap, liquidity sweep, first closed M5 confirmation, quality_score at least 84, valid structural SL/TP and CLEAR news. Otherwise WAIT. Never create a Fibonacci trade from a WAIT candidate. For Smart OB AI, approve only the supplied candidate with H4/H1 alignment, confirmed M15 BOS displacement OB, liquidity sweep, first M5 retest structure confirmation, score >=84, valid SL/TP and CLEAR news. FVG and OTE are confluence; never invent zones or approve WAIT. For Smart SNR AI, approve only the supplied candidate with aligned H4/H1, causal M15 support/resistance cluster, first M5 bounce or strong breakout retest (RBS/SBR), quality_score >=84, real opposing SNR targets, valid SL/TP and CLEAR news. Reject fake breaks and WAIT candidates. For Smart Classic AI, approve only the supplied candidate with aligned H4/H1 EMA50/200, M15 EMA20/50, RSI and ADX, first confirmed M5 EMA pullback or strong daily pivot breakout-retest, score >=84, actual pivot/SNR targets and CLEAR news. Chart patterns alone are not signals. Never approve WAIT. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
+        "Evaluate each strategy independently. For ICT V6, approve only supplied candidate with HTF alignment, sweep, displacement, MSS, first FVG retest, premium/discount, quality_score >=84, valid SL and two opposite liquidity targets, CLEAR news. OTE/OB and Kill Zone are optional confluence; never approve WAIT. Otherwise WAIT. For Technical V3, approve only the supplied candidate with H4/H1 EMA50/200 aligned, closed M15 breakout, first M5 retest and RSI/ADX/ATR confirmation; otherwise WAIT. For Fibonacci Hybrid OTE, approve only the supplied BUY or SELL candidate with aligned H4/H1 structure, confirmed M15 BOS and impulse, OTE retest, OB or FVG overlap, liquidity sweep, first closed M5 confirmation, quality_score at least 84, valid structural SL/TP and CLEAR news. Otherwise WAIT. Never create a Fibonacci trade from a WAIT candidate. For Smart OB AI, approve only the supplied candidate with H4/H1 alignment, confirmed M15 BOS displacement OB, liquidity sweep, first M5 retest structure confirmation, score >=84, valid SL/TP and CLEAR news. FVG and OTE are confluence; never invent zones or approve WAIT. For Smart SNR AI, approve only the supplied candidate with aligned H4/H1, causal M15 support/resistance cluster, first M5 bounce or strong breakout retest (RBS/SBR), quality_score >=84, real opposing SNR targets, valid SL/TP and CLEAR news. Reject fake breaks and WAIT candidates. For Smart Classic AI, approve only the supplied candidate with aligned H4/H1 EMA50/200, M15 EMA20/50, RSI and ADX, first confirmed M5 EMA pullback or strong daily pivot breakout-retest, score >=84, actual pivot/SNR targets and CLEAR news. Chart patterns alone are not signals. Never approve WAIT. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
     def decision_model(mid):
         slug=mid.removesuffix(":free").split("/")[-1]
@@ -2512,7 +2512,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
     s=STATES[symbol]
     frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES and strategy not in ("ict","fibonacci","ob","snr","classic") else timeframe
-    analysis_frame="M5" if strategy in ("fibonacci","ob","snr","classic") else frame
+    analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic") else frame
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     extended=s.get("trendline_chart_feed",{})
     if strategy=="trendline":
@@ -2568,13 +2568,27 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         ob_context=pro_strategy_engine.ob_chart_context(feed.get("bars",[]),frame)
         ob_context["higher"]=[pro_strategy_engine.ob_chart_context(display_source(symbol,f).get("bars",[]),f) for f in ("H1","H4") if f!=frame]
     fib_context=pro_strategy_engine.fibonacci_chart_context(feed.get("bars",[]),frame) if strategy=="fibonacci" else {}
-    ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1]) if strategy=="ict" else {}
+    ict_context={}
+    if strategy=="ict":
+        day=display_source(symbol,"D1").get("bars",[])
+        week=display_source(symbol,"W1").get("bars",[])
+        if not week and symbol=="XAU/USD":week=(await display_history(symbol,"W1")).get("bars",[])
+        if not week and symbol=="BTC/USD" and day:
+            grouped={}
+            for row in day:
+                date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
+                start=date-dt.timedelta(days=date.weekday());grouped.setdefault(start,{})[date]=row
+            for start,days in sorted(grouped.items()):
+                if len(days)!=7 or start+dt.timedelta(days=7)>dt.datetime.now(dt.timezone.utc).date():continue
+                rr=[days[start+dt.timedelta(days=i)] for i in range(7)]
+                week.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
+        ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1],frame,day,week,display_source(symbol,"M15").get("bars",[]))
     if strategy=="ict" and not setup:
-        setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V5 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V5 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
+        setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V6 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V6 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":"M5","research_only":True}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
     history=s.get("strategy_signal_history",{}).get(strategy,{}).get(analysis_frame,[])
-    if strategy in ("fibonacci","snr","classic") and frame!="M5":
+    if strategy in ("ict","fibonacci","snr","classic") and frame!="M5":
         older=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
         history=sorted({h["id"]:h for h in [*older,*history] if h.get("id")}.values(),key=lambda h:h["time"])
     if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:

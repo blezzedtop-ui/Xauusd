@@ -660,7 +660,7 @@ assert shared["close"]==short["close"]
 assert 'strategy not in ("chart","views")' in app_text
 print("Unified display chart: shared symbol/timeframe history, 2000 cap, instrument isolation and unchanged analysis feed passed.")
 
-# ICT Smart V5: causal sweep -> displaced MSS -> first FVG retest,
+# ICT Smart V6: causal sweep -> displaced MSS -> first FVG retest,
 # mirrored BUY/SELL fixtures and a calendar blackout; not performance results.
 import ict_smart_engine as ict_v5
 from research_backtest import simulate_ict
@@ -687,6 +687,11 @@ lv=buy["levels"]
 assert lv["sl"]<lv["sweep_extreme"]<lv["entry"]<lv["tp1"]<=lv["tp2"]
 assert lv["sweep_time"]<lv["mss_time"]<lv["fvg_time"]<lv["retest_time"]
 assert lv["rr_tp1"]>=1.5
+assert 84<=lv["quality_score"]<=100 and lv["tp2"]>lv["tp1"]
+assert lv["ote_low"]<lv["ote_705"]<lv["ote_high"]
+assert ict_v5.VERSION=="ict-smart-v6"
+assert ict_v5.kill_zone(int(dt.datetime(2026,12,7,12,tzinfo=dt.timezone.utc).timestamp()))=="NEW_YORK"
+assert ict_v5.kill_zone(int(dt.datetime(2026,7,7,11,tzinfo=dt.timezone.utc).timestamp()))=="NEW_YORK"
 mirrored={f:[[b[0],250-b[1],250-b[3],250-b[2],250-b[4]] for b in rows] for f,rows in tf.items()}
 sell=ict_v5.evaluate(mirrored,ends,"BTC/USD",clear)
 assert sell["candidate"]=="SELL",sell
@@ -704,15 +709,18 @@ sim_bars=[[cutoff,103.5,104,103,103.5],[cutoff+300,103.5,lv["tp1"]+.2,103,lv["tp
 sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
 assert '"paper_only":True,"research_locked":[]' in app_text
-print("ICT Smart V5: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
+print("ICT Smart V6: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
 
 # Independent ICT visual context: zones never become signals.
 visual=ict_v5.chart_context(m5,300)
 assert visual["buy_liquidity"]>visual["sell_liquidity"]
 assert "candidate" not in visual and "signal" not in visual
 assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
+assert all(z["low"]<z["high"] for z in visual["gaps"]+visual["blocks"])
+assert "liquidity" in visual and "sessions" in visual
+assert "toggleICT" in model_html
 assert 'strategy not in ("ict","fibonacci","ob","snr","classic") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("fibonacci","ob","snr","classic") else frame' in app_text
+assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic") else frame' in app_text
 assert 'fibChartFrames' in model_html and "const options=page==='technical'?['M5']" in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
