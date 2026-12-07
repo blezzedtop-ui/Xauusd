@@ -274,19 +274,23 @@ function draw(p,L){
    }
  }
  if(p.strategy==='fibonacci'){
-   const start=anchor(levels.swing_start_time),end=anchor(levels.swing_end_time);
-   const hybrid=active.engine==='fibonacci-hybrid-ote-v1';
-   const color=levels.direction==='SELL'?chartColors.red:chartColors.green;
-   if(hybrid&&start!==null&&end!==null&&start!==end&&finite(levels.swing_start)&&finite(levels.swing_end))
-     items.push({kind:'slope',start,end,price:levels.swing_start,price2:levels.swing_end,color:chartColors.gold,width:2,dash:true,label:'M15 BOS IMPULSE'});
-   zone(levels.ote_low,levels.ote_high,hybrid?'OTE 62–79%':'OLD FIB ZONE',chartColors.gold,'#e7c27020',end||start);
-   zone(levels.golden_low,levels.golden_high,'GOLDEN POCKET 61.8–65%',color,levels.direction==='SELL'?'#ed6a702a':'#30d59a2a',end||start);
-   zone(levels.ob_low,levels.ob_high,'M15 ORDER BLOCK',color,'#30d59a25',anchor(levels.ob_time)||start);
-   zone(levels.fvg_low,levels.fvg_high,'M15 FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||start);
-   zone(levels.confluence_low,levels.confluence_high,'OLD OB / FVG',chartColors.green,'#30d59a25',start);
-   line(levels.bos_price,'M15 BOS',chartColors.purple,anchor(levels.bos_time));
-   line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,anchor(levels.sweep_time));
-   for(const [key,price] of Object.entries(levels)){
+   const context=!historical&&!finite(levels.ote_low)?p.fib_context:null;
+   const lv=context?.levels||levels;
+   const start=anchor(lv.swing_start_time),end=anchor(lv.swing_end_time);
+   const hybrid=!!context||active.engine==='fibonacci-hybrid-ote-v1';
+   const frame=context?.frame||'M15';
+   const tag=context?' · CONTEXT':'';
+   const color=lv.direction==='SELL'?chartColors.red:chartColors.green;
+   if(hybrid&&start!==null&&end!==null&&start!==end&&finite(lv.swing_start)&&finite(lv.swing_end))
+     items.push({kind:'slope',start,end,price:lv.swing_start,price2:lv.swing_end,color:chartColors.gold,width:2,dash:true,label:frame+' '+(context?.status==='SWING_CONTEXT'?'SWING':'BOS IMPULSE')+tag});
+   zone(lv.ote_low,lv.ote_high,hybrid?'OTE 62–79%'+tag:'OLD FIB ZONE',chartColors.gold,'#e7c27020',end||start);
+   zone(lv.golden_low,lv.golden_high,'GOLDEN POCKET 61.8–65%'+tag,color,lv.direction==='SELL'?'#ed6a702a':'#30d59a2a',end||start);
+   zone(lv.ob_low,lv.ob_high,frame+' ORDER BLOCK'+tag,color,lv.direction==='SELL'?'#ed6a7025':'#30d59a25',anchor(lv.ob_time)||start);
+   zone(lv.fvg_low,lv.fvg_high,frame+' FVG'+tag,chartColors.blue,'#72a5ff20',anchor(lv.fvg_time)||start);
+   zone(lv.confluence_low,lv.confluence_high,'OLD OB / FVG',chartColors.green,'#30d59a25',start);
+   line(lv.bos_price,frame+' BOS'+tag,chartColors.purple,anchor(lv.bos_time));
+   line(lv.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,anchor(lv.sweep_time));
+   for(const [key,price] of Object.entries(lv)){
      if(!key.startsWith('fib_'))continue;
      const ratio=Number(key.slice(4));
      if(finite(ratio))line(price,'FIB '+((hybrid&&ratio<0?1-ratio:ratio)*100).toFixed(1)+'%',ratio>=.618&&ratio<=.79?chartColors.gold:chartColors.muted,end||start);
@@ -357,7 +361,10 @@ function draw(p,L){
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V5 · '+p.timeframe+' grafik konteksti (BSL/SSL, FVG, OB) · signal M5 da alohida tekshiriladi. '+(st.reason||'')+' · AutoTrade: RESEARCH LOCK'+(p.market_closed?' · Bozor yopiq':'');
- if(p.strategy==='fibonacci')$('lw-legend').textContent+=' Grafik '+p.timeframe+' · M15 Fibonacci zonalari · M5 AI/AutoTrade signali (grafik konteksti alohida).';
+ if(p.strategy==='fibonacci'&&!historical){
+   const hasTrade=finite(levels.ote_low),ctx=p.fib_context||{};
+   $('lw-legend').textContent=(hasTrade?'M15 savdo Fibonacci zonasi':finite(ctx.levels?.ote_low)?ctx.frame+' '+(ctx.status==='BOS_CONTEXT'?'BOS':'SWING')+' · CONTEXT ONLY (savdo signali emas)':'Tasdiqlangan swing topilmadi · zona kutilmoqda')+' · M5 AI/AutoTrade alohida · '+(st.reason||p.note||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
+ }
  if(p.strategy==='technical')$('lw-legend').textContent+=' Technical V3 M5 EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;

@@ -2532,6 +2532,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     if strategy=="chart" or setup.get("timeframe")!=analysis_frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     if strategy=="fibonacci" and not setup:
         setup={"candidate":"WAIT","signal":"WAIT","reason":"Fibonacci Hybrid AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.FIB_VERSION,"timeframe":"M5"}
+    fib_context=pro_strategy_engine.fibonacci_chart_context(feed.get("bars",[]),frame) if strategy=="fibonacci" else {}
     ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1]) if strategy=="ict" else {}
     if strategy=="ict" and not setup:
         setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V5 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V5 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
@@ -2548,7 +2549,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
         "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
         "ema":({str(n):[[b[0],pro_strategy_engine.technical_ema([x[4] for x in feed["bars"][max(0,i-399):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n in (20,50,200)} if strategy=="technical" else {}),
-        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"analysis_timeframe":"M5" if strategy in ("ict","fibonacci") else frame,
+        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"fib_context":fib_context,"analysis_timeframe":"M5" if strategy in ("ict","fibonacci") else frame,
         "halted":s.get("halted",False),"source":s.get("market_source","Twelve Data")+" closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 

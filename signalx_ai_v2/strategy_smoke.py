@@ -141,6 +141,20 @@ assert pro_strategy_engine.fib_price(120,100,.79)==100+20*.79
 assert pro_strategy_engine.fib_price(100,120,-.272)>120
 assert pro_strategy_engine.fib_price(120,100,-.618)<100
 assert ns["configured_timeframes"]({"strategy_timeframes":{"fibonacci":"H4"}})["fibonacci"]=="M5"
+# Independent chart fallback: genuine confirmed swing while trade HTF is unavailable.
+prices=[100,101,102,103,104,103,102,101,100,99,100,101,102,104,106,108,110,109,108,107,106,105,106,107,108,107,106,105,104,105,106,107,108,109,108,107,106,105,106,107]
+visual_rows=[[i*300,p,p+.2,p-.2,p] for i,p in enumerate(prices)]
+for sign in (1,-1):
+    test_rows=visual_rows if sign==1 else [[t,300-o,300-l,300-h,300-c] for t,o,h,l,c in visual_rows]
+    visual=pro_strategy_engine.fibonacci_chart_context(test_rows,"M5")
+    assert visual["status"] in ("BOS_CONTEXT","SWING_CONTEXT")
+    lv=visual["levels"]
+    assert lv["golden_low"]<lv["golden_high"] and lv["ote_low"]<lv["ote_high"]
+    assert "entry" not in lv and "signal" not in visual and "candidate" not in visual
+    assert lv["swing_start_time"]<lv["swing_end_time"]
+assert pro_strategy_engine.fibonacci_chart_context([[i*300,100,100,100,100] for i in range(60)],"H1")["levels"]=={}
+assert pro_strategy_engine.evaluate("fibonacci",{"M5":visual_rows},"M5")["candidate"]=="WAIT"
+print("Fibonacci display-only context: confirmed swing, mirrored prices, flat rejection and trade gate isolation passed.")
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
 expected=core["build_ict_m30_m5"](pro_strategy_engine.candles(rows,260),pro_strategy_engine.candles(rows,260))
 ict.pop("evaluated_at",None);expected.pop("evaluated_at",None)

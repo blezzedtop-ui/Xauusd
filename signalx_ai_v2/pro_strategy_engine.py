@@ -257,6 +257,69 @@ def fib_bias(data):
 def fib_price(start,end,ratio):
     return end+(start-end)*ratio
 
+
+def fibonacci_chart_context(rows,frame):
+    """Display-only measured swing, independent of trade gates and AI.
+    Prefer a confirmed BOS impulse; otherwise label a confirmed swing as context.
+    No orders, no fabricated prices, no live candle anchors.
+    """
+    data=candles(rows,320)
+    out={"frame":frame,"status":"NO_CONFIRMED_SWING","levels":{}}
+    if len(data)<15:return out
+    h,l=fib_pivots(data,"high"),fib_pivots(data,"low")
+    if not h or not l:return out
+    atr=technical_indicators(data)["atr"] if len(data)>=29 else sum(b["high"]-b["low"] for b in data[-14:])/14
+    if atr<=0:return out
+    candidates=[]
+    for d,ends,starts,top,bottom in ((1,h,l,"high","low"),(-1,l,h,"low","high")):
+        for q in ends:
+            if q<len(data)-100:continue
+            prior=[i for i in starts if i<q]
+            if not prior:continue
+            i=prior[-1]
+            a,b=data[i][bottom],data[q][top]
+            if (b-a)*d<atr:continue
+            if any((x[bottom]-a)*d<=0 for x in data[q+1:]):continue
+            # Recent opposite pivot must not be more extreme before the endpoint.
+            if any((x[top]-b)*d>0 for x in data[i:q]):continue
+            old=[k for k in ends if k<i and k+2<q]
+            bos=None
+            if old:
+                k=old[-1];p=data[k][top]
+                j=next((j for j in range(max(i+1,k+3),q+1)
+                        if (data[j]["close"]-p)*d>.05*atr and (data[j]["open"]-p)*d<=0),None)
+                if j is not None:bos=(j,p)
+            extended=any((x[top]-b)*d>0 for x in data[q+1:])
+            # An old broken endpoint is context, never a current confirmed BOS.
+            status="BOS_CONTEXT" if bos and not extended else "SWING_CONTEXT"
+            candidates.append((q,i,d,bos,status,extended))
+    if not candidates:return out
+    # Prefer nearby valid BOS, then the most recent measured swing.
+    recent=max(x[0] for x in candidates)
+    q,i,d,bos,status,extended=max(candidates,key=lambda x:(x[4]=="BOS_CONTEXT" and recent-x[0]<=12,x[0],x[1]))
+    top,bottom=("high","low") if d==1 else ("low","high")
+    a,b=data[i][bottom],data[q][top]
+    gl,gh=sorted((fib_price(a,b,.618),fib_price(a,b,.65)))
+    ol,oh=sorted((fib_price(a,b,.62),fib_price(a,b,.79)))
+    lv={"direction":"BUY" if d==1 else "SELL","swing_start":a,"swing_end":b,
+        "swing_start_time":data[i]["time"],"swing_end_time":data[q]["time"],
+        "golden_low":gl,"golden_high":gh,"ote_low":ol,"ote_high":oh}
+    lv.update({"fib_"+str(r):fib_price(a,b,r) for r in FIB_RATIOS})
+    if bos and status=="BOS_CONTEXT":
+        j,p=bos;lv.update(bos_time=data[j]["time"],bos_price=p)
+        for k in range(j-1,i-1,-1):
+            c=data[k]
+            if (c["close"]-c["open"])*d>=0:continue
+            if not any((x["close"]<c["low"] if d==1 else x["close"]>c["high"]) for x in data[k+1:]):
+                lv.update(ob_low=c["low"],ob_high=c["high"],ob_time=c["time"])
+            break
+    for k in range(q,max(2,i)-1,-1):
+        x,y=data[k-2],data[k]
+        lo,hi=(x["high"],y["low"]) if d==1 else (y["high"],x["low"])
+        if hi>lo and not any((z["low"]<=lo if d==1 else z["high"]>=hi) for z in data[k+1:]):
+            lv.update(fvg_low=lo,fvg_high=hi,fvg_time=y["time"]);break
+    return {"frame":frame,"status":status,"levels":lv}
+
 def fibonacci_hybrid(tf):
     raw={"signal":"WAIT","reason":"Fibonacci AI: yopilgan M5/M15/H1/H4 shamlar yetarli emas","checks":{}}
     lv={}
