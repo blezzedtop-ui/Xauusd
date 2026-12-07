@@ -550,8 +550,8 @@ assert '"history_limit":2000,"history_source"' in app_text
 print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-400 local scope passed.")
 
 # Live display is isolated from signal and execution data.
-live_ns={"math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
-live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot","live_feed_status")]
+live_ns={"LIVE_SECONDS":{"BTC/USD":{},"XAU/USD":{}}, "math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
+live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot","live_feed_status","record_live_second")]
 exec(compile(ast.Module(body=live_nodes,type_ignores=[]),"live_chart","exec"),live_ns)
 record=live_ns["record_live_tick"];snapshot=live_ns["live_chart_snapshot"]
 start=1800000000
@@ -796,3 +796,14 @@ assert not any(control_ns["analysis_controls"]().values())
 assert asyncio.run(control_ns["tick"]("BTC/USD")) is None
 assert asyncio.run(control_ns["ai_votes"](None,{},"WAIT","BTC/USD",{}))==[]
 print("Disabled-symbol worker and provider paths block analysis; controls independent.")
+
+# Real observed seconds remain separate from closed candles; no synthetic gaps.
+seconds_ns={"LIVE_SECONDS":{"BTC/USD":{},"XAU/USD":{}},"live_provider":lambda symbol:"twelve"}
+seconds_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_second","live_second_history")]
+exec(compile(ast.Module(body=seconds_nodes,type_ignores=[]),"<live-seconds>","exec"),seconds_ns)
+rec=seconds_ns["record_live_second"];hist=seconds_ns["live_second_history"]
+rec("BTC/USD",100,1000.1,"twelve");rec("BTC/USD",103,1000.8,"twelve");rec("BTC/USD",101,1003.2,"twelve")
+assert hist("BTC/USD",1003)==[[1000,100,103,100,103],[1003,101,101,101,101]]
+assert hist("XAU/USD",1003)==[] and hist("BTC/USD",1200)==[]
+rec("BTC/USD",105,1004,"coinbase");assert hist("BTC/USD",1004)==[]
+print("1-second observed tick OHLC, gaps, source isolation and retention passed.")

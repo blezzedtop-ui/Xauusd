@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
 import httpx
+from websockets.asyncio.client import connect
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
@@ -1781,6 +1782,7 @@ async def worker():
 
 # Shared real-market stream. Live preview is read-only; confirmed signals and paper execution still require closed candles.
 LIVE_QUOTES={}
+LIVE_SECONDS={s:{} for s in SYMBOLS}
 LIVE_MINUTES={s:{} for s in SYMBOLS}
 LIVE_STATUS={s:"CONNECTING" for s in SYMBOLS}
 LIVE_METRICS={s:{} for s in SYMBOLS}
@@ -1828,6 +1830,24 @@ def live_provider(symbol):
     return "coinbase" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "twelve"
 
 
+def record_live_second(symbol,price,now,provider):
+    # Arrival-time OHLC only: no invented ticks or filled gaps. Independent of analysis.
+    sec=int(now)
+    state=LIVE_SECONDS[symbol]
+    if state.get("provider")!=provider:
+        state.clear();state["provider"]=provider;state["bars"]={}
+    bars=state["bars"]
+    if sec in bars:
+        b=bars[sec];b[2]=max(b[2],price);b[3]=min(b[3],price);b[4]=price
+    else:bars[sec]=[sec,price,price,price,price]
+    for t in list(bars):
+        if t<sec-179:del bars[t]
+
+def live_second_history(symbol,now):
+    state=LIVE_SECONDS.get(symbol,{})
+    if state.get("provider")!=live_provider(symbol):return []
+    return [b for t,b in sorted(state.get("bars",{}).items()) if int(now)-179<=t<=int(now)]
+
 def record_live_tick(event,now):
     if event.get("event")!="price":return False
     symbol=event.get("symbol")
@@ -1852,6 +1872,7 @@ def record_live_tick(event,now):
         "last_change_at":now if changed else prev.get("last_change_at",now),
         "minute_precision":minute_evidence}
     LIVE_STATUS[symbol]="STREAMING"
+    record_live_second(symbol,p,now,provider)
     minute=t//60*60;bins=LIVE_MINUTES[symbol]
     if minute in bins:
         b=bins[minute];b[2]=max(b[2],p);b[3]=min(b[3],p);b[4]=p
@@ -1906,7 +1927,6 @@ async def live_quote_worker():
         for s in SYMBOLS:
             if live_provider(s)=="twelve":LIVE_STATUS[s]="UNAVAILABLE"
         return
-    from websockets.asyncio.client import connect
     delay=5
     while True:
         try:
@@ -1951,7 +1971,6 @@ async def live_quote_worker():
 
 async def coinbase_live_worker():
     # The BTC candle fallback is Coinbase. Never overlay Twelve Data quotes on that history.
-    from websockets.asyncio.client import connect
     symbol="BTC/USD"
     delay=5
     while True:
@@ -2584,7 +2603,10 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
         feed=state.get("trendline_chart_feed",{})
         if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
     else:feed=display_source(symbol,timeframe)
-    result=live_chart_snapshot(symbol,timeframe,feed,time.time())
+    now=time.time()
+    result=live_chart_snapshot(symbol,timeframe,feed,now)
+    result["second_bars"]=live_second_history(symbol,now)
+    result["second_time_basis"]="server_receive"
     result["preview"]=live_preview(symbol,result.get("price"),result.get("timestamp")).get(strategy)
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
@@ -2713,6 +2735,10 @@ async def technical_views_report(symbol:str="XAU/USD",timeframe:str="M30"):
 @app.get("/assets/technical-views.js")
 def technical_views_script():
     return FileResponse(ROOT/"technical_views.js",media_type="application/javascript")
+
+@app.get("/assets/live-seconds.js")
+def live_seconds_script():
+    return FileResponse(ROOT/"live_seconds.js",media_type="application/javascript")
 
 @app.get("/assets/strategy-charts.js")
 def strategy_chart_script():

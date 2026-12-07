@@ -3,17 +3,18 @@
 const $=id=>document.getElementById(id),fmt=n=>Number.isFinite(n)?n.toFixed(2):"—",dir=n=>n===1?"BUY":n===-1?"SELL":"WAIT",stamp=n=>n?new Date(n*1000).toLocaleString("uz-UZ",{timeZone:"Asia/Tashkent"}):"—";
 let scope="",generation=0,timer=null,chart=null,candle=null,series={},oscCharts=[],libPromise=null,payload=null,frame="M30",optional=false,request=null,lastKey="";
 let liveTimer=null,liveRequest=null,liveGeneration=0,closedBars=[],formingTime=null;
-function resetLive(){liveGeneration++;clearTimeout(liveTimer);liveTimer=null;liveRequest?.abort();liveRequest=null;formingTime=null;}
+function resetLive(){window.SignalXSeconds?.clear("views-chart");liveGeneration++;clearTimeout(liveTimer);liveTimer=null;liveRequest?.abort();liveRequest=null;formingTime=null;}
 function startLive(symbol,fetcher){
  resetLive();const gen=liveGeneration;
  async function loop(){if(gen!==liveGeneration||scope!==symbol)return;const started=performance.now(),controller=new AbortController();liveRequest=controller;const wanted=frame,timeout=setTimeout(()=>controller.abort(),6000);
  try{const r=await fetcher("/api/strategy-chart/live?symbol="+encodeURIComponent(symbol)+"&timeframe="+encodeURIComponent(wanted)+"&strategy=views",{signal:controller.signal});if(!r.ok)throw Error("Live unavailable");const v=await r.json();if(gen!==liveGeneration||wanted!==frame||v.symbol!==symbol||v.timeframe!==wanted)return;
+ window.SignalXSeconds?.paint("views-chart",v,symbol);
  const fresh=["LIVE","STREAMING_MINUTE"].includes(v.status),a=v.forming,valid=fresh&&Array.isArray(a)&&a.length===5&&a.every(Number.isFinite)&&closedBars.length&&a[0]>closedBars.at(-1).time&&a[3]<=Math.min(a[1],a[4])&&a[2]>=Math.max(a[1],a[4]);
  if(candle&&formingTime!==null&&(!valid||formingTime!==a[0])){candle.setData(closedBars);formingTime=null;}
  if(candle&&valid){candle.update({time:a[0],open:a[1],high:a[2],low:a[3],close:a[4]});formingTime=a[0];}
- const left=Number.isFinite(v.ends_at)?Math.max(0,v.ends_at-v.server_time):null;const label=v.status==="STREAMING_MINUTE"?"STREAM · 1 min vaqt belgisi":v.status;
+ const left=Number.isFinite(v.ends_at)?Math.max(0,v.ends_at-v.server_time):null;const label=v.status==="STREAMING_MINUTE"?"LIVE · 1 s ekran · manba 1 min timestamp":v.status==="LIVE"?"LIVE · 1 s":v.status;
  $("views-live-status").textContent=label+(fresh?" · "+fmt(v.price)+(left===null?"":" · "+Math.floor(left/60)+":"+String(left%60).padStart(2,"0")):" · yopilgan shamlar");
- }catch(e){if(gen===liveGeneration){if(candle&&formingTime!==null)candle.setData(closedBars);formingTime=null;$("views-live-status").textContent="Jonli oqim kutilmoqda…";}}finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(gen===liveGeneration&&scope===symbol)liveTimer=setTimeout(loop,Math.max(0,1000-(performance.now()-started)));}}
+ }catch(e){if(gen===liveGeneration){window.SignalXSeconds?.paint("views-chart",null,symbol);if(candle&&formingTime!==null)candle.setData(closedBars);formingTime=null;$("views-live-status").textContent="Jonli oqim kutilmoqda…";}}finally{clearTimeout(timeout);if(liveRequest===controller)liveRequest=null;if(gen===liveGeneration&&scope===symbol)liveTimer=setTimeout(loop,Math.max(0,1000-(performance.now()-started)));}}
  loop();
 }
 let activeFetcher=null;
