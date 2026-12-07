@@ -1765,8 +1765,14 @@ def local_strategy_setups(tf,ends,symbol,now):
     context={"m1_bias":bias(m1),"m5_bias":d,"m15_bias":bias(m15)}
     for v in out.values():
         v.update(candle_open=t,atr=at,levels=dict(context),reason="LOCAL: M1/M5/M15 tasdig‘i yoki strategiya triggeri kutilmoqda")
-    if not d or any(x!=d for x in context.values()):return out
-    if (price-o)*d<.08*at:return out
+    # M1 is timing context, not a veto on a confirmed M5/M15 local setup.
+    if not d or context["m15_bias"]!=d:
+        for v in out.values():v["reason"]="LOCAL: M5/M15 trend mos emas"
+        return out
+    if (price-o)*d<.08*at:
+        for v in out.values():v["reason"]="LOCAL: M5 tasdiqlovchi yopilish kutilmoqda"
+        return out
+    for v in out.values():v["reason"]="LOCAL: M5/M15 "+("BUY" if d==1 else "SELL")+" · M1 "+("BUY" if context["m1_bias"]==1 else "SELL" if context["m1_bias"]==-1 else "WAIT")+" · alohida strategiya triggeri kutilmoqda"
     side="BUY" if d==1 else "SELL"
     adverse=3 if d==1 else 2
     favorable=2 if d==1 else 3
@@ -1775,12 +1781,18 @@ def local_strategy_setups(tf,ends,symbol,now):
         return [(p,a[i][0]) for i,p in confirmed_pivots(a,field,n)]
     # Real local stop and two distinct local opposing swing targets.
     stops=[(p,tm,f) for f in ("M5","M15") for p,tm in pivot_prices(rows[f][:-1],adverse) if (wick-p)*d>0 and (price-p)*d>=.25*at]
-    if not stops:return out
+    if not stops:
+        for v in out.values():v["reason"]="LOCAL: haqiqiy swing SL topilmadi"
+        return out
     stop,st,stf=min(stops,key=lambda x:(price-x[0])*d)
     targets=sorted([(p,tm,f) for f in ("M5","M15") for p,tm in pivot_prices(rows[f][:-1],favorable,300) if (p-price)*d>=.25*at],key=lambda x:(x[0]-price)*d)
-    if not targets:return out
+    if not targets:
+        for v in out.values():v["reason"]="LOCAL: haqiqiy swing TP topilmadi"
+        return out
     one=targets[0];two=next((x for x in targets[1:] if (x[0]-one[0])*d>=.2*at),None)
-    if not two:return out
+    if not two:
+        for v in out.values():v["reason"]="LOCAL: ikkinchi mustaqil swing TP topilmadi"
+        return out
     risk=abs(price-stop)
     plan={"entry":price,"sl":stop,"tp1":one[0],"tp2":two[0],"rr_tp1":abs(one[0]-price)/risk,"rr_tp2":abs(two[0]-price)/risk,
           "sl_source":{"frame":stf,"time":st},"tp1_source":{"frame":one[2],"time":one[1]},"tp2_source":{"frame":two[2],"time":two[1]}}
