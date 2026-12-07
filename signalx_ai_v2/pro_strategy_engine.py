@@ -27,7 +27,7 @@ CORE={"Any":Any,"mean":mean,"math":math,"datetime":dt.datetime,"timezone":dt.tim
       "MarketDataError":MarketDataError,"PIVOT_NO_TRADE_PCT":0.0010,"SL_BUFFER_PCT":0.0015}
 exec(compile(ast.Module(body=_nodes,type_ignores=[]),str(_source),"exec"),CORE)
 NAMES={"ict":"ICT Trade","technical":"Technical Trade","classic":"Classic Trade",
-       "trendline":"Trendline Trade","fibonacci":"Fibonacci Trade","ob":"OB Trade","snr":"SNR Trade"}
+       "trendline":"Trendline Trade","fibonacci":"Fibonacci Trade","ob":"OB Trade","snr":"SNR Trade","views":"Technical Views"}
 VERSION="pro-shared-v1"
 
 def candles(rows,limit):
@@ -56,7 +56,7 @@ def plan(result, data, side, structural=False):
 TRENDLINE_VERSION="active-trendline-v2"
 TECHNICAL_VERSION="smart-technical-ai-v4"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else "smart-technical-views-v3" if key=="views" else VERSION
 
 TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
 
@@ -1043,6 +1043,10 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="views":
+        from technical_views import evaluate_views
+        raw,lv,d=evaluate_views(tf)
+        return result(raw,lv,d)
     if key=="classic":
         raw,lv,d=classic_trade(tf)
         return result(raw,lv,d)
@@ -1087,4 +1091,4 @@ def evaluate(key,tf,frame):
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob","snr","classic") else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob","snr","classic","views") else entry_tf) for k in NAMES}

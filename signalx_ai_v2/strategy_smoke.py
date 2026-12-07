@@ -11,9 +11,9 @@ tree=ast.parse(Path("app.py").read_text())
 names={"ema","features","confirmed_pivots","select_active_trendline","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
 import pro_strategy_engine
-ns={"pro_strategy_engine":pro_strategy_engine,"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr","ob")},
+ns={"pro_strategy_engine":pro_strategy_engine,"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr","ob","views")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
-    "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1","ob":"M5"}}
+    "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1","ob":"M5","views":"M5"}}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
 def candles(n,seed,drift,scale):
     rng=random.Random(seed)
@@ -98,13 +98,23 @@ for mode in ("report","optional"):
     q=report[mode]
     assert q["r3"]>q["r2"]>q["r1"]>q["reference"]>q["s1"]>q["s2"]>q["s3"]
     assert q["pivot"] in (q["r1"],q["s1"])
-    assert q["active"] in (-1,1)
+    assert q["active"] in (-1,0,1)
+    assert q["level_kinds"]["pivot"] in ("SWING","ATR_PROJECTION")
     assert 0<=q["indicators"]["rsi"]<=100
 assert len(report["charts"]["M5"]["bars"])==400
 assert all(x["time"] in {b[0] for b in report["charts"]["M5"]["bars"]} for x in report["charts"]["M5"]["indicators"])
 assert build_views({"M30":rows[:20],"M5":base},{"M30":0,"M5":0}) is None
 json.dumps(report,allow_nan=False)
-print("Technical Views report, level order, aligned M5 and indicators passed.")
+from technical_views import first_retest,VERSION as VIEWS_VERSION
+assert pro_strategy_engine.engine_for("views")==VIEWS_VERSION
+assert ns["configured_timeframes"]({"strategy_timeframes":{"views":"H4"}})["views"]=="M5"
+rr={"active":1,"pivot":100,"pivot_low":99.8,"pivot_high":100.2,"scenario_time":300}
+bb=[[300,100.1,100.6,99.9,100.4],[600,100.4,100.9,100.3,100.8]]
+assert first_retest(bb,rr)
+assert first_retest(bb+[[900,100.8,101.2,100.6,101]],rr) is None
+assert first_retest(bb[:1],rr) is None
+assert pro_strategy_engine.evaluate("views",{"M5":base},"M5")["candidate"]=="WAIT"
+print("Technical Views V3: causal pivot report, labelled projection, independent chart and first retest deduplication passed.")
 
 # Research-only trade simulator: next-bar entry, stop first on dual hit,
 # cost deduction and no future data at signal generation.
@@ -719,8 +729,8 @@ assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
 assert all(z["low"]<z["high"] for z in visual["gaps"]+visual["blocks"])
 assert "liquidity" in visual and "sessions" in visual
 assert "toggleICT" in model_html
-assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical") else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical","views") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views") else frame' in app_text
 assert 'fibChartFrames' in model_html and 'technicalChartFrames' in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1

@@ -193,19 +193,24 @@ def simulate_technical(signals,base,symbol,start,end):
     return {**score(trades),"open":opened,"gap_skips":gaps,"entry_skips":skipped,"signals":len(signals)}
 
 def replay_technical(symbol,ordered,ends,base,start,finish,key="technical"):
-    from pro_strategy_engine import evaluate, TECH_FRAMES, TECHNICAL_VERSION, OB_VERSION, SNR_VERSION, CLASSIC_VERSION
-    result={"strategy":key,"timeframe":"M5","engine":OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else TECHNICAL_VERSION,"status":"insufficient","decision":"research_only","historical_ai":False}
+    from pro_strategy_engine import evaluate, TECH_FRAMES, TECHNICAL_VERSION, OB_VERSION, SNR_VERSION, CLASSIC_VERSION, engine_for
+    result={"strategy":key,"timeframe":"M5","engine":OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else engine_for(key),"status":"insufficient","decision":"research_only","historical_ai":False}
     if not set(TECH_FRAMES).issubset(ordered):return {**result,"reason":"Technical V4: M5/M15/H1/H4 history missing"}
     indices=[i for i,t in enumerate(ends["M5"]) if i>=59 and start<=t<finish][-MAX_EVALUATIONS:]
     signals=[];eligible=[]
     for i in indices:
         ts=ends["M5"][i];local={}
         for f,sec in TECH_FRAMES.items():
-            n=bisect_right(ends[f],ts);minimum=220 if key in ("technical","classic") and f in ("H1","H4") else 60
+            n=bisect_right(ends[f],ts);minimum=220 if key in ("technical","classic","views") and f in ("H1","H4") else 60
             if n<minimum or ts-ends[f][n-1]>=sec:break
             local[f]=ordered[f][max(0,n-400):n]
         if len(local)!=len(TECH_FRAMES):continue
-        if key=="classic":
+        if key=="views":
+            if "M30" not in ordered:continue
+            n=bisect_right(ends["M30"],ts)
+            if n<60 or ts-ends["M30"][n-1]>=1800:continue
+            local["M30"]=ordered["M30"][max(0,n-400):n]
+        if key in ("classic","views"):
             if "D1" not in ordered:continue
             n=bisect_right(ends["D1"],ts)
             if not n:continue
@@ -214,7 +219,7 @@ def replay_technical(symbol,ordered,ends,base,start,finish,key="technical"):
         if v["candidate"] in ("BUY","SELL"):signals.append((ts,v["candidate"],v["levels"]))
     if len(eligible)<30:return {**result,"reason":"Technical V4: causal warmup/history <30 eligible M5 bars","evaluations":len(eligible)}
     boundary=int(eligible[0]+(finish-eligible[0])*.6)
-    modes={("smart_ob_v1" if key=="ob" else "smart_snr_v1" if key=="snr" else "smart_classic_v1" if key=="classic" else "technical_v4"):{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
+    modes={("smart_ob_v1" if key=="ob" else "smart_snr_v1" if key=="snr" else "smart_classic_v1" if key=="classic" else "smart_views_v3" if key=="views" else "technical_v4"):{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
     return {**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,"modes":modes,"qualified":[],"reason":"Structural SL; 50% TP1 / 50% TP2; no historical AI; no auto promotion"}
 
 def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn):
@@ -229,7 +234,7 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
     for key,frame in configured.items():
         if key=="ict":
             output.append(replay_ict(symbol,ordered,ends,base,start,finish));continue
-        if key in ("technical","ob","snr","classic"):
+        if key in ("technical","ob","snr","classic","views"):
             output.append(replay_technical(symbol,ordered,ends,base,start,finish,key));continue
         # New strict AI trendline is not the retired PRO V2 strategy. Do not
         # present V2 replay statistics as evidence for the new live engine.

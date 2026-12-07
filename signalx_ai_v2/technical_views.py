@@ -1,4 +1,4 @@
-"""Independent Technical Views v2.2 web port. No AI or order execution."""
+"""Technical Views V3: closed-bar scenarios and paper-only candidates."""
 import math
 from collections import deque
 from bisect import bisect_right
@@ -27,111 +27,146 @@ def indicators(rows):
                     "bb_upper":ma20+2*sd if sd is not None else None,"bb_lower":ma20-2*sd if sd is not None else None})
     return out
 
-def targets(direction,price,levels,pivot):
-    vals=[x for x in levels if abs(x-pivot)>1e-9 and (x>price if direction==1 else x<price)]
-    return (vals+[None,None])[:2]
+VERSION="smart-technical-views-v3"
+FRAMES={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":90000}
 
-def next_level(anchor,d,up,points,fallback):
-    good=[p for p in points if (p>=anchor+d if up else p<=anchor-d)]
-    if good:return min(good) if up else max(good)
-    if fallback>=anchor+d if up else fallback<=anchor-d:return fallback
-    return anchor+(1 if up else -1)*d*1.5
+def closed_rows(tf,ts):
+    return {f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FRAMES.items()}
+
+def indicators_v3(rows):
+    out=indicators(rows);ema=None;pos=neg=0;dx=[];adx=None
+    for i,(b,x) in enumerate(zip(rows,out)):
+        if i==199:ema=sum(y[4] for y in rows[:200])/200
+        elif ema is not None:ema+=(b[4]-ema)*2/201
+        x.update(ema200=ema,macd_hist=x["macd"]-x["macd_signal"],adx=None)
+        if i:
+            a=rows[i-1];u=b[2]-a[2];v=a[3]-b[3];p=u if u>v and u>0 else 0;n=v if v>u and v>0 else 0
+            if i<=14:pos+=p;neg+=n
+            else:pos+=p-pos/14;neg+=n-neg/14
+            if i>=14:
+                dx.append(100*abs(pos-neg)/(pos+neg) if pos+neg else 0)
+                if len(dx)==14:adx=sum(dx)/14
+                elif adx is not None:adx+=(dx[-1]-adx)/14
+                x["adx"]=adx
+    return out
 
 def trend(rows):
     if len(rows)<50:return 0
-    return 1 if rows[-1][4]>=sum(b[4] for b in rows[-50:])/50 else -1
+    c=rows[-1][4];avg=sum(b[4] for b in rows[-50:])/50
+    return 1 if c>avg else -1 if c<avg else 0
+
+def clusters(points,at):
+    groups=[]
+    for p,t in sorted(points):
+        if groups and abs(p-groups[-1]["price"])<=.3*at:
+            g=groups[-1];g["points"].append(p);g["price"]=sum(g["points"])/len(g["points"])
+        else:groups.append({"price":p,"points":[p]})
+    return groups
+
+def make_report(rows):
+    if len(rows)<50:return None
+    ind=indicators_v3(rows);highs=[];lows=[];report=None
+    for i,b in enumerate(rows):
+        if i>=6:
+            k=i-3
+            for field,pool in ((2,highs),(3,lows)):
+                p=rows[k][field]
+                if all((p>rows[z][field] if field==2 else p<rows[z][field]) for z in range(k-3,k+4) if z!=k):pool.append((p,b[0]))
+        x=ind[i];at=x["atr"];c=b[4]
+        if x["ma50"] is None or at is None or at<=0:continue
+        highs=[q for q in highs if q[1]>=b[0]-1800*120];lows=[q for q in lows if q[1]>=b[0]-1800*120]
+        if report is None or c>=report["r3"] or c<=report["s3"] or (i-report["index"]>=48 and b[0]-report["scenario_time"]>=6*1800):
+            score=sum(1 if cond else -1 for cond in (c>x["ma50"],x["ma20"]>x["ma50"],x["macd"]>0,x["rsi"]>50))
+            pref=1 if score>0 else -1 if score<0 else (1 if c>x["ma50"] else -1)
+            def levels(pool,side):
+                groups=sorted([g for g in clusters(pool,at) if (g["price"]-c)*side>=.25*at],key=lambda g:(g["price"]-c)*side)
+                vals=[];kinds=[];counts=[]
+                for g in groups:
+                    if vals and (g["price"]-vals[-1])*side<.35*at:continue
+                    vals.append(g["price"]);kinds.append("SWING");counts.append(len(g["points"]))
+                    if len(vals)==3:break
+                while len(vals)<3:
+                    vals.append((vals[-1] if vals else c)+side*.9*at);kinds.append("ATR_PROJECTION");counts.append(0)
+                return vals,kinds,counts
+            rr,rk,rc=levels(highs,1);ss,sk,sc=levels(lows,-1)
+            p=ss[0] if pref==1 else rr[0]
+            kinds={**{f"r{n+1}":rk[n] for n in range(3)},**{f"s{n+1}":sk[n] for n in range(3)}}
+            kinds["pivot"]=sk[0] if pref==1 else rk[0]
+            report={"index":i,"reference":c,"pivot":p,"pivot_low":p-.15*at,"pivot_high":p+.15*at,"pivot_touches":sc[0] if pref==1 else rc[0],"level_kinds":kinds,
+                    **{f"r{n+1}":rr[n] for n in range(3)},**{f"s{n+1}":ss[n] for n in range(3)},"preferred":pref,"active":pref,"report_time":b[0],"confirmed_at":b[0]+1800,"scenario_time":b[0]+1800,"scenario":"PREFERRED"}
+        else:
+            current=1 if c>report["pivot_high"] else -1 if c<report["pivot_low"] else 0
+            if current and current!=report["active"]:
+                if (c-b[1])*current>=.5*at:report.update(active=current,scenario_time=b[0]+1800,scenario="PREFERRED" if current==report["preferred"] else "ALTERNATIVE")
+                else:report["active"]=0
+        report.update(close=c,indicators=x,analysis_close=b[0]+1800)
+    if report is None:return None
+    r=report
+    def targets(side,price,real=False):
+        vals=[r[k] for k in ("r1","r2","r3","s1","s2","s3") if (r[k]-price)*side>0 and abs(r[k]-r["pivot"])>1e-9 and (not real or r["level_kinds"][k]=="SWING")]
+        return sorted(set(vals),key=lambda p:(p-price)*side)
+    r.update(preferred_targets=targets(r["preferred"],r["pivot"]),alternative_targets=targets(-r["preferred"],r["pivot"]),active_targets=targets(r["active"],r["close"]) if r["active"] else [],real_targets=targets(r["active"],r["close"],True) if r["active"] else [])
+    return r
+
+def first_retest(base,r):
+    d=r["active"];p=r["pivot"];lo=r["pivot_low"];hi=r["pivot_high"];known=r["scenario_time"]
+    if not d or not base or known<base[0][0]:return None
+    bars=[b for b in base if b[0]>=known]
+    if not bars or bars[0][0]!=known or any(y[0]-x[0]!=300 for x,y in zip(bars,bars[1:])):return None
+    k=next((i for i,b in enumerate(bars) if b[3]<=hi and b[2]>=lo),None)
+    if k is None or any((b[4]-(lo if d==1 else hi))*d<0 for b in bars):return None
+    touch=bars[k];span=touch[2]-touch[3]
+    if span<=0 or (touch[4]-p)*d<=0 or (touch[4]-touch[1])*d<=0:return None
+    wick=min(touch[1],touch[4])-touch[3] if d==1 else touch[2]-max(touch[1],touch[4])
+    if wick<.2*span:return None
+    trigger=touch[2] if d==1 else touch[3]
+    i=next((i for i in range(k+1,min(len(bars),k+7)) if (bars[i][4]-trigger)*d>0 and (bars[i][4]-bars[i][1])*d>0),None)
+    if i!=len(bars)-1:return None
+    return {"time":touch[0],"extreme":min(x[3] for x in bars[k:]) if d==1 else max(x[2] for x in bars[k:])}
+
+def evaluate_views(tf):
+    raw={"signal":"WAIT","reason":"Technical Views V3: M5/M15/M30/H1/H4/D1 tarix kerak","checks":{}}
+    lv={};base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    from pro_strategy_engine import candles
+    ts=base[-1][0]+300;data=closed_rows(tf,ts);m5=data["M5"];out=candles(m5,400)
+    if any(len(data[f])<(220 if f in ("H1","H4") else 50 if f=="D1" else 60) for f in FRAMES):return raw,lv,out
+    if any(ts-(data[f][-1][0]+sec)>=sec for f,sec in FRAMES.items() if f!="D1") or ts-data["D1"][-1][0]>4*86400:
+        raw["reason"]="Technical Views V3: timeframe eskirgan";return raw,lv,out
+    r=make_report(data["M30"])
+    if not r:return raw,lv,out
+    d=r["active"]
+    lv.update({k:r[k] for k in ("pivot","pivot_low","pivot_high","r1","r2","r3","s1","s2","s3","scenario","scenario_time","report_time","level_kinds","pivot_touches")})
+    lv.update(preferred="BUY" if r["preferred"]==1 else "SELL",active="BUY" if d==1 else "SELL" if d==-1 else "WAIT",quality_score=0)
+    if not d:raw["reason"]="Technical Views V3: pivot no-trade zone";return raw,lv,out
+    htf=all(trend(data[f])==d and (data[f][-1][4]-indicators_v3(data[f])[-1]["ema200"])*d>0 for f in ("H1","H4"))
+    day=trend(data["D1"]);mid=trend(data["M15"]);x=indicators_v3(m5)[-1];at=x["atr"];m=r["indicators"]
+    rsi=52<=x["rsi"]<=70 if d==1 else 30<=x["rsi"]<=48
+    macd=x["macd_hist"]*d>0
+    momentum=m["adx"] is not None and m["adx"]>=20 and at is not None and at>0
+    retest=first_retest(m5,r);real=r["level_kinds"]["pivot"]=="SWING";close=m5[-1][4]
+    targets=sorted(set(r[k] for k in ("r1","r2","r3","s1","s2","s3") if r["level_kinds"][k]=="SWING" and (r[k]-close)*d>0 and r[k]!=r["pivot"]),key=lambda p:(p-close)*d)
+    score=20*htf+20*real+15*(mid==d)+10*rsi+10*macd+15*bool(retest)+5*momentum+5*(len(targets)>=2)
+    lv.update(quality_score=score,rsi=x["rsi"],macd_hist=x["macd_hist"],adx=m["adx"],direction="BUY" if d==1 else "SELL")
+    raw["checks"]={"htf":htf,"daily":day==d,"pivot_real":real,"m15":mid==d,"rsi":rsi,"macd":macd,"retest":bool(retest),"atr_adx":momentum,"real_targets":len(targets)>=2}
+    raw["reason"]=f"Technical Views V3 · {r['scenario']} · {score}/100 · retest/filtr tasdig‘i kutilmoqda"
+    if not (htf and day==d and real and retest and momentum and rsi and len(targets)>=2 and score>=84):return raw,lv,out
+    sl=(min(retest["extreme"],r["pivot_low"]) if d==1 else max(retest["extreme"],r["pivot_high"]))-.2*at*d
+    risk=(close-sl)*d
+    if not (.5*at<=risk<=4*at and (targets[0]-close)*d>=.75*risk and (targets[1]-close)*d>=risk):raw["reason"]="Technical Views V3: SL yoki target masofasi mos emas";return raw,lv,out
+    lv.update(retest_time=retest["time"],tp3=targets[2] if len(targets)>2 else None)
+    raw.update(signal="BUY" if d==1 else "SELL",entry=close,stop_loss=sl,take_profit=targets[:2],reason=f"Technical Views V3 · {r['scenario']} · {score}/100 · AI tasdig‘i kutilmoqda")
+    return raw,lv,out
+
+def chart_context(rows,frame):
+    rows=rows[-400:]
+    from pro_strategy_engine import snr_chart_context
+    return {"bars":rows,"indicators":indicators_v3(rows),"zones":snr_chart_context(rows,frame)["zones"] if rows else []}
 
 def build_views(tf,ends):
-    """Replay confirmed M30 reports and optional M5 entry confirmation; display only."""
-    rows=tf.get("M30",[]);base=tf.get("M5",[])
-    if len(rows)<50 or not base:return None
-    ind=indicators(rows);entry_ind=indicators(base)
-    highs=deque(maxlen=120);lows=deque(maxlen=120)
-    reports=[];state=None;last_report_idx=-1;last_entry_idx=-1
-    stage=0;setup_side=0;setup_bar=-1;reject_bar=-1;trigger=None;extreme=None;trade=None;events=[]
-    # Pine report refresh on new analysis close unless crossing or an entry is pending.
-    # Two deterministic replays: normal report and optional M5 confirmation.
-    def replay(enabled):
-        highs.clear();lows.clear();report=None;stage=0;setup_side=0;setup_bar=-1;reject_bar=-1;trigger=None;extreme=None;trade=None;events=[];snapshots=[]
-        mi=-1
-        def analysis(i):
-            nonlocal report,stage,setup_side,setup_bar,mi
-            v=ind[i];b=rows[i];ac=b[4];atr=v["atr"]
-            if i>=6:
-                j=i-3
-                if all(rows[j][2]>rows[k][2] for k in range(j-3,j+4) if k!=j):highs.append(rows[j][2])
-                if all(rows[j][3]<rows[k][3] for k in range(j-3,j+4) if k!=j):lows.append(rows[j][3])
-            if v["ma50"] is None or atr is None or atr<=0 or v["rsi"] is None:return
-            score=sum(1 if cond else -1 for cond in (ac>=v["ma50"],v["ma20"]>=v["ma50"],v["macd"]>=0,v["rsi"]>=50))
-            preferred=(1 if ac>=v["ma50"] else -1) if score==0 else (1 if score>0 else -1)
-            buf=atr*.05
-            crossed=report is not None and (ac<report["pivot"]-buf if report["active"]==1 else ac>report["pivot"]+buf)
-            exhausted=report is not None and (ac>=report["r3"] or ac<=report["s3"])
-            if report is None or exhausted or (not crossed and stage==0):
-                stage=0;d=max(atr*.65,1e-8);hi=max(q[2] for q in rows[max(0,i-119):i+1]);lo=min(q[3] for q in rows[max(0,i-119):i+1])
-                r1=next_level(ac,d,True,highs,hi);r2=next_level(r1,d,True,highs,hi);r3=next_level(r2,d,True,highs,hi)
-                s1=next_level(ac,d,False,lows,lo);s2=next_level(s1,d,False,lows,lo);s3=next_level(s2,d,False,lows,lo)
-                pivot=s1 if preferred==1 else r1
-                report={"r1":r1,"r2":r2,"r3":r3,"s1":s1,"s2":s2,"s3":s3,"pivot":pivot,"reference":ac,"preferred":preferred,"active":1 if ac>pivot+buf else -1 if ac<pivot-buf else preferred,"report_time":b[0],"confirmed_at":b[0]+1800}
-            else:
-                active=1 if ac>report["pivot"]+buf else -1 if ac<report["pivot"]-buf else report["active"]
-                if active!=report["active"]:
-                    report["active"]=active
-                    if enabled and trade is None:stage=1;setup_side=active;setup_bar=mi
-            report.update(indicators=v,close=ac,analysis_close=b[0]+1800)
-            snapshots.append(dict(report))
-        # Process analysis closes in order relative to each closed M5 candle.
-        j=0
-        for k,b in enumerate(base):
-            mi=k;end=b[0]+300
-            while j<len(rows) and rows[j][0]+1800<=end:analysis(j);j+=1
-            if not enabled or report is None or entry_ind[k]["atr"] is None:continue
-            p=report["pivot"];tol=report["indicators"]["atr"]*.15;side=report["active"];o,h,l,c=b[1:]
-            if stage and (k-setup_bar>24 or side!=setup_side or (c<p-tol if setup_side==1 else c>p+tol)):stage=0
-            span=max(h-l,1e-8)
-            bull=p-2*tol<=l<=p+tol and c>p and c>o and (min(o,c)-l)/span>=.2
-            bear=p-tol<=h<=p+2*tol and c<p and c<o and (h-max(o,c))/span>=.2
-            entered=False
-            if stage<=1 and trade is None:
-                d=setup_side if stage==1 else side
-                if (d==1 and bull) or (d==-1 and bear):
-                    if stage==0:setup_bar=k
-                    stage=2;setup_side=d;reject_bar=k;trigger=h if d==1 else l;extreme=l if d==1 else h
-            if stage==2 and trade is None and k>reject_bar and (c>trigger if setup_side==1 else c<trigger):
-                d=setup_side;t1,t2=targets(d,c,[report["r1"],report["r2"],report["r3"]] if d==1 else [report["s1"],report["s2"],report["s3"]],p)
-                if t1 is not None:
-                    atr=entry_ind[k]["atr"]
-                    stop=min(extreme,p)-atr*.2 if d==1 else max(extreme,p)+atr*.2
-                    trade={"side":d,"time":b[0],"entry":c,"sl":stop,"tp1":t1,"tp2":t2,"hit_first":False}
-                    events.append({"kind":"BUY" if d==1 else "SELL",**trade});entered=True
-                stage=0
-            if trade is not None and not entered:
-                d=trade["side"]
-                if l<=trade["sl"] if d==1 else h>=trade["sl"]:
-                    events.append({"kind":"SL HIT","time":b[0],"side":d});trade=None
-                else:
-                    if not trade["hit_first"] and (h>=trade["tp1"] if d==1 else l<=trade["tp1"]):
-                        events.append({"kind":"TP1 HIT","time":b[0],"side":d});trade["hit_first"]=True
-                        if trade["tp2"] is None:trade=None
-                    if trade and trade["tp2"] is not None and (h>=trade["tp2"] if d==1 else l<=trade["tp2"]):
-                        events.append({"kind":"TP2 HIT","time":b[0],"side":d});trade=None
-        while j<len(rows):analysis(j);j+=1
-        if report is None:return None
-        r=report;pref=r["preferred"];p=r["pivot"];res=[r[k] for k in ("r1","r2","r3")];sup=[r[k] for k in ("s1","s2","s3")]
-        r["preferred_targets"]=targets(pref,r["reference"],res if pref==1 else sup,p)
-        r["alternative_targets"]=targets(-pref,p,sup if pref==1 else res,p)
-        r["active_targets"]=r["preferred_targets"] if r["active"]==pref else r["alternative_targets"]
-        r["short_trend"]=trend(tf.get("H4",[]));r["medium_trend"]=trend(tf.get("D1",[]))
-        r["stage"]=stage;r["trade"]=trade;r["events"]=events[-60:]
-        return r
-    report=replay(False);optional=replay(True)
-    if report is None:return None
-    # Forward-fill analysis indicators only after the corresponding M30 bar closes.
-    ends30=[b[0]+1800 for b in rows]
-    def aligned(bars,period):
-        result=[]
-        for b in bars:
-            k=bisect_right(ends30,b[0]+period)-1
-            if k>=0:result.append({**ind[k],"time":b[0]})
-        return result
-    return {"report":report,"optional":optional,"charts":{"M30":{"bars":rows[-400:],"indicators":ind[-400:]},"M5":{"bars":base[-400:],"indicators":aligned(base[-400:],300)}},"close":ends.get("M30"),"entry_close":ends.get("M5")}
+    base=tf.get("M5",[])
+    if not base:return None
+    ts=base[-1][0]+300;data=closed_rows(tf,ts);r=make_report(data["M30"])
+    if not r:return None
+    r.update(short_trend=trend(data["H4"]),medium_trend=trend(data["D1"]),h1_trend=trend(data["H1"]),trade=None,stage=0,events=[])
+    return {"version":VERSION,"report":r,"optional":dict(r),"charts":{f:chart_context(data[f],f) for f in ("M30","M5")},"close":r["analysis_close"],"entry_close":ts}
