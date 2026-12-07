@@ -1119,6 +1119,17 @@ assert set(local)==set(local_keys)
 assert local["technical"]["candidate"]=="BUY",local["technical"]
 assert local["technical"]["levels"]["sl"]<100.8<local["technical"]["levels"]["tp1"]<local["technical"]["levels"]["tp2"]
 assert all(v["trade_scope"]=="LOCAL" for v in local.values())
+# Opposite M1 does not veto a valid M5/M15 continuation.
+fixture["M1"][-1]=[cut-60,70,71,69,70]
+local_ns["ema"]=lambda v,n:v[-1]+((-1 if v[-1]==70 else 1) if n==8 else 0)
+mixed=local_ns["local_strategy_setups"](fixture,{"M5":cut},"XAU/USD",cut+15)
+assert mixed["technical"]["candidate"]=="BUY",mixed["technical"]
+assert mixed["technical"]["levels"]["m1_bias"]==-1
+fixture["M15"][-1]=[cut-900,70,71,69,70]
+blocked=local_ns["local_strategy_setups"](fixture,{"M5":cut},"XAU/USD",cut+15)
+assert all(v["candidate"]=="WAIT" for v in blocked.values())
+fixture["M15"][-1]=[cut-900,98,99,97,98.5]
+
 missing=local_ns["local_strategy_setups"]({"M5":fixture["M5"]},{"M5":cut},"XAU/USD",cut+15)
 assert all(v["candidate"]=="WAIT" for v in missing.values())
 local_emits=[]
