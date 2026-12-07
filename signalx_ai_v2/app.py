@@ -203,7 +203,7 @@ def remember_strategy_signal(state,key,setup):
     history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
     signal_id=f"{frame}:{opened}:{setup['signal']}"
     if any(x.get("id")==signal_id for x in history):return
-    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required"),"signal_origin":setup.get("signal_origin","TECHNICAL")})
     del history[:-60]
 
 def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
@@ -355,6 +355,11 @@ def init_store():
                 state.pop("chart_stale_base",None)
                 state["trendline_engine"]=LIVE_TRENDLINE_VERSION
             paper_book(state)
+            if not state.get("independent_ai_review_v1"):
+                state["strategy_scans"]={}
+                state["last_poll"]=0
+                state["ai_review"]={"status":"IDLE"}
+                state["independent_ai_review_v1"]=True
             if not state.get("technical_only_no_news_v1"):
                 state["strategies"]={}
                 state["strategy_scans"]={}
@@ -457,10 +462,10 @@ def queue_paper_signal(state,key,setup,frame,now):
     except (KeyError,TypeError,ValueError):entry(state,"CANCEL",reason="Signal SL/TP mavjud emas",strategies=[key],signal_id=sid);return False
     if not all(math.isfinite(v) and v>0 for v in (sl,t1,t2)) or (side=="BUY" and not sl<t1<=t2) or (side=="SELL" and not sl>t1>=t2):
         entry(state,"CANCEL",reason="Signal SL/TP noto‘g‘ri",strategies=[key],signal_id=sid);return False
-    pending.append({"side":side,"after":int(now),"strategies":[key],"timeframes":{key:frame},"structural_levels":{"sl":sl,"tp1":t1,"tp2":t2},"signal_id":sid,"lot":PAPER_LOT})
+    pending.append({"side":side,"after":int(now),"strategies":[key],"timeframes":{key:frame},"structural_levels":{"sl":sl,"tp1":t1,"tp2":t2},"signal_id":sid,"lot":PAPER_LOT,"signal_origin":setup.get("signal_origin","TECHNICAL")})
     seen.append(sid);del seen[:-4000]
     paper_book(state)
-    entry(state,"QUEUED",side=side,strategies=[key],signal_id=sid,lot=PAPER_LOT)
+    entry(state,"QUEUED",side=side,strategies=[key],signal_id=sid,lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"))
     return True
 
 def autotrade_view():
@@ -1077,6 +1082,55 @@ def quota_reserve(payload,system,models):
     return sum(len(payload.encode("utf-8"))+len(system.encode("utf-8"))+4096+
                (8192 if ai_mode()=="MAX_POWER" else 4096) for _ in models)
 
+def independent_ai_plans(tf,ends):
+    # Paper-only discovery uses observed, already confirmed swing prices.
+    # Never treat a generic independent plan as a passed strategy rule.
+    cutoff=ends.get("M5")
+    if not cutoff:return {}
+    periods={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":90000}
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=cutoff][-2000:] for f,sec in periods.items()}
+    if any(len(rows[f])<60 for f in ("M5","M15","H1","H4")):return {}
+    if any(not ends.get(f) or ends[f]>cutoff or cutoff-ends[f]>periods[f] for f in ("M5","M15","H1","H4")):return {}
+    if any(y[0]-x[0]!=300 for x,y in zip(rows["M5"][-12:-1],rows["M5"][-11:])):return {}
+    price=rows["M5"][-1][4]
+    unit=trend_unit(rows["M5"])
+    if not math.isfinite(price) or price<=0 or not math.isfinite(unit) or unit<=0:return {}
+    plans={}
+    for side,d in (("BUY",1),("SELL",-1)):
+        def observed(frames,field,lookback):
+            out=[]
+            for f in frames:
+                a=rows[f]
+                for i,p in confirmed_pivots(a,field,lookback):
+                    if math.isfinite(p) and p>0:
+                        out.append((p,f,a[i][0]))
+            return out
+        # A stop must be outside the current candle on the adverse side.
+        adverse=observed(("M5","M15"),3 if d==1 else 2,160)
+        stops=[x for x in adverse if (price-x[0])*d>=.5*unit and (rows["M5"][-1][3 if d==1 else 2]-x[0])*d>0]
+        if not stops:continue
+        stop=min(stops,key=lambda x:(price-x[0])*d)
+        targets=observed(("M15","M30","H1","H4"),2 if d==1 else 3,400)
+        targets=sorted((x for x in targets if (x[0]-price)*d>=.5*unit),key=lambda x:(x[0]-price)*d)
+        if not targets:continue
+        one=targets[0]
+        two=next((x for x in targets[1:] if (x[0]-one[0])*d>=.25*unit),None)
+        if not two:continue
+        risk=abs(price-stop[0])
+        plans[side]={"entry":price,"sl":stop[0],"tp1":one[0],"tp2":two[0],"rr_tp1":abs(one[0]-price)/risk,"rr_tp2":abs(two[0]-price)/risk,
+                     "sl_source":{"frame":stop[1],"time":stop[2]},"tp1_source":{"frame":one[1],"time":one[2]},"tp2_source":{"frame":two[1],"time":two[2]}}
+    return plans
+
+def choose_independent_ai_signal(key,setup,replies,total):
+    # Independent AI views are distinct from the deterministic candidate.
+    if setup.get("candidate")!="WAIT":return None
+    plans=setup.get("independent_plans",{})
+    directions={x for x in replies if x in ("BUY","SELL")}
+    if len(directions)!=1:return None
+    side=next(iter(directions))
+    if side not in plans or not strategy_consensus(key,side,replies,total)["ai_approved"]:return None
+    return side
+
 def ai_scope(fs,strategies):
     frames=set()
     for setup in strategies.values():
@@ -1098,11 +1152,18 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
-    system=("Review paper-trading setups using only the supplied closed candles. Use technical evidence only; economic news is not a signal criterion. Do not invent prices. "
-        "Output ONLY a JSON object, without markdown. Keep reasoning short. "
-        'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","ob":"WAIT","snr":"WAIT","views":"WAIT"}}. '
-        "Evaluate each strategy independently. For ICT V6, approve only supplied candidate with HTF alignment, sweep, displacement, MSS, first FVG retest, premium/discount, quality_score >=84, valid SL and two opposite liquidity targets. OTE/OB and Kill Zone are optional confluence; never approve WAIT. Otherwise WAIT. For Technical V4, approve only supplied candidate with aligned H4/H1 EMA50/200, M15 EMA20/50, closed Donchian breakout or EMA pullback, first M5 rejection, RSI/ADX/DI/ATR filters, score >=84, structural SL/TP. MACD is additional confluence. Never approve WAIT. For Fibonacci Hybrid OTE, approve only the supplied BUY or SELL candidate with aligned H4/H1 structure, confirmed M15 BOS and impulse, OTE retest, OB or FVG overlap, liquidity sweep, first closed M5 confirmation, quality_score at least 84, valid structural SL/TP. Otherwise WAIT. Never create a Fibonacci trade from a WAIT candidate. For Smart OB AI, approve only the supplied candidate with H4/H1 alignment, confirmed M15 BOS displacement OB, liquidity sweep, first M5 retest structure confirmation, score >=84, valid SL/TP. FVG and OTE are confluence; never invent zones or approve WAIT. For Smart SNR AI, approve only the supplied candidate with aligned H4/H1, causal M15 support/resistance cluster, first M5 bounce or strong breakout retest (RBS/SBR), quality_score >=84, real opposing SNR targets, valid SL/TP. Reject fake breaks and WAIT candidates. For Smart Classic AI, approve only the supplied candidate with aligned H4/H1 EMA50/200, M15 EMA20/50, RSI and ADX, first confirmed M5 EMA pullback or strong daily pivot breakout-retest, score >=84, actual pivot/SNR targets. Chart patterns alone are not signals. Never approve WAIT. For Technical Views V3, approve only supplied candidate with D1/H4/H1 alignment, real M30 pivot, M15 context, first closed M5 rejection and trigger break, quality_score >=84, two real targets, valid SL/TP. ATR projections never qualify for execution. Never approve WAIT. For Smart Trendline V5, confirm only supplied closed M5 candidate with aligned D1/H4/H1, M15/M30 local context, at least three prior confirmed touches, zero body crossings, first bounce or decisive break-retest, quality_score >=84, structural stop and two real swing targets. Never approve WAIT. Do not invent geometry. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features","independent_plans")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    system=("Review each of the eight XAU/USD paper-trading strategies independently on every supplied closed candle. "
+        "Use only supplied observed prices and technical evidence; economic news is not a criterion. "
+        "The deterministic candidate is one source, not the only source. If candidate is BUY/SELL, confirm only that direction if its strategy evidence and plan are valid. "
+        "If candidate is WAIT, independently look for BUY/SELL using that strategy's technical lens; select a direction only when the supplied independent_plans contains that direction and the closed candle evidence supports it. "
+        "Independent views are exploratory paper-only signals, not claims that all deterministic strategy rules passed. Never invent a price, zone, geometry, indicator or missing confirmation. Choose WAIT when evidence is insufficient. "
+        "ICT: liquidity sweep, MSS, displacement, FVG, premium/discount and HTF. Technical: EMA, trend, breakout/pullback, RSI/ADX/ATR. "
+        "Classic: EMA, daily pivot, price action, SNR. Trendline: actual swings, geometry, bounce or break/retest. "
+        "Fibonacci: BOS impulse, OTE, retracement and confluence. OB: actual displacement order blocks, retest, liquidity. "
+        "SNR: confirmed support/resistance, first bounce or break/retest. Technical Views: real pivot, D1/H4/H1 context and M5 rejection. "
+        "Output only JSON with a side and short reason, strategies mapping all eight keys ict,technical,classic,trendline,fibonacci,ob,snr,views to BUY/SELL/WAIT, and strategy_reasons explaining each actual decision. "
+        "Do not fabricate missing data or recommend live orders.")
     messages=[{"role":"system","content":system},{"role":"user","content":payload}]
     def decision_model(mid):
         slug=mid.removesuffix(":free").split("/")[-1]
@@ -1113,7 +1174,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         if decision_model(mid):
             answers=body.get("answers",[])
             sides={x.get("name"):x.get("choice") for x in answers if isinstance(x,dict) and x.get("type")=="choice"}
-            reason="Decisions API orqali oltita strategiya alohida baholandi."
+            reason="Decisions API orqali sakkizta strategiya mustaqil baholandi."
             overall=sides.get("overall","WAIT")
         else:
             message=body["choices"][0]["message"]
@@ -1148,7 +1209,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     async def ask(mid):
         try:
             if decision_model(mid):
-                questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only the supplied data. Choose WAIT if the setup is unclear or invalid. This is a paper-trading review, not an order.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
+                questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only supplied closed candles and strategy context. If rule candidate is BUY/SELL confirm that side only. If rule candidate is WAIT independently assess the technical lens; BUY/SELL is allowed only if the corresponding independent_plans side exists and evidence supports it. Choose WAIT if unclear or invalid. Paper only; do not invent prices.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
                 r=await client.post(base+"/decisions",headers=headers,json={"model":mid,"input":payload,"questions":questions},timeout=25)
             else:
                 request={"model":mid,"messages":messages,"max_tokens":2500 if ai_mode()=="MAX_POWER" else 1000 if ai_mode()=="ECO" else 1500}
@@ -1336,7 +1397,7 @@ def advance(bar, symbol):
         if not all(math.isfinite(v) and v>0 for v in (c,sl,t1,t2)) or (c-sl)*direction<=0 or (t1-c)*direction<=0 or (t2-t1)*direction<0 or ((l<=sl or h>=t1) if direction==1 else (h>=sl or l<=t1)):
             entry(STATE,"CANCEL",reason="Kirishdan oldin SL/TP buzilgan yoki narx rejadan chiqqan",strategies=keys,signal_id=sid);continue
         position={"side":side,"entry":c,"sl":sl,"tp":t2,"tp1":t1,"tp2":t2,"risk":abs(c-sl),"partial_done":False,"structural":True,
-            "units":PAPER_LOT*PAPER_XAU_CONTRACT_OZ,"lot":PAPER_LOT,"entry_time":t+300,"strategies":keys,"timeframes":order.get("timeframes",{}),"signal_id":sid}
+            "units":PAPER_LOT*PAPER_XAU_CONTRACT_OZ,"lot":PAPER_LOT,"entry_time":t+300,"strategies":keys,"timeframes":order.get("timeframes",{}),"signal_id":sid,"signal_origin":order.get("signal_origin","TECHNICAL")}
         remaining.append(position);STATE["day_trades"]+=1
         entry(STATE,"OPEN",**position)
     STATE["paper_positions"]=remaining
@@ -1475,29 +1536,17 @@ async def tick(symbol):
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
                 if due:
-                    q=await refresh_free_quota(client) if AI_SETTINGS["free"] else dict(FREE_QUOTA)
-                    actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
-                    # All modes skip WAIT; only actionable setups with verified live feed can spend tokens.
-                    selected=actionable
-                    if not paper_feed_ready(symbol,time.time()):
-                        selected={}
-                        for setup in due.values():
-                            setup["signal"]="WAIT";setup["reason"]+=" | Jonli narx oqimi eskirgan yoki uzilgan"
-                    if not selected:
-                        if not paper_feed_ready(symbol,time.time()):
-                            for key in due:scans.pop(key,None)
-                        for key,setup in due.items():
-                            setup["reason"]+=" | AI so‘rovi tejaldi"
-                            setup.update(strategy_consensus(key,setup["candidate"],[],len(enabled_model_ids())))
-                        STATE["votes"]=[]
-                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi" if paper_feed_ready(symbol,time.time()) else "WAIT: jonli narx oqimi eskirgan yoki uzilgan; AI token sarflanmadi"
-                        STATE["updated"]=utcnow().isoformat()
-                        await asyncio.to_thread(persist,symbol)
-                        return
-                    due=selected
-                    STATE["note"]="Tanlangan timeframe bo‘yicha AI tahlili"
+                    # Every fresh M5 close is reviewed, including WAIT.
+                    # Quota and provider cooldowns remain enforced inside ai_votes.
+                    plans=independent_ai_plans(tf,ends)
+                    for key,setup in due.items():
+                        setup["technical_candidate"]=setup.get("candidate","WAIT")
+                        if setup["technical_candidate"]=="WAIT":setup["independent_plans"]=plans
+                    STATE["votes"]=[]
+                    STATE["ai_review"]={"status":"RUNNING","started":utcnow().isoformat(),"candle_close":ends.get("M5"),"strategies":list(due)}
+                    STATE["note"]="AI mustaqil tahlil · barcha sakkizta strategiya"
                     await asyncio.to_thread(persist,symbol)
-                    # Include only the newly due setups in the actionable vote set.
+                    # All newly closed strategy contexts, even WAIT, go to AI.
                     payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
                     vote_fs=dict(fs)
                     if "trendline" in due and trend_feed.get("bars"):
@@ -1507,13 +1556,25 @@ async def tick(symbol):
                         if configured["trendline"] not in vote_fs:vote_fs[configured["trendline"]]=payload_set["trendline"]["trendline_market_features"]
                     votes=await ai_votes(client,vote_fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
                     STATE["votes"]=votes
-                    remember_ai_snapshot(STATE,votes,utcnow().isoformat(),{k:configured[k] for k in due})
+                    review_end=utcnow().isoformat()
+                    answered=sum(bool(v.get("strategies")) for v in votes)
+                    STATE["ai_review"].update(status="DONE" if answered else "NO_REPLY",finished=review_end,answered=answered,attempted=len(votes),note=STATE.get("model_coverage",{}).get("note",""))
+                    remember_ai_snapshot(STATE,votes,review_end,{k:configured[k] for k in due})
                     approved=[]
                     total=len(enabled_model_ids())
                     for key,setup in due.items():
                         side=setup["candidate"]
                         panel=selected_votes(STATE,key,votes)
                         replies=[v.get("strategies",{}).get(key) for v in panel]
+                        independent_side=choose_independent_ai_signal(key,setup,replies,total)
+                        if independent_side:
+                            side=independent_side
+                            setup["candidate"]=side
+                            setup["signal_origin"]="AI_INDEPENDENT"
+                            setup["levels"]={**setup.get("levels",{}),**setup["independent_plans"][side]}
+                            setup["reason"]+=" | Mustaqil AI virtual signal (texnik kandidat WAIT)"
+                        else:
+                            setup["signal_origin"]="TECHNICAL" if side in ("BUY","SELL") else "WAIT"
                         setup.update(strategy_consensus(key,side,replies,total))
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
                         if not paper_feed_ready(symbol,time.time()):
@@ -1521,7 +1582,7 @@ async def tick(symbol):
                         if setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
-                        setup["ai_analyzed_at"]=utcnow().isoformat()
+                        setup["ai_analyzed_at"]=review_end if setup["ai_answered"] else None
                         remember_strategy_signal(STATE,key,setup)
                         if any(x["side"] in ("BUY","SELL","WAIT") for x in setup["ai_votes"]):
                             STATE.setdefault("strategy_ai_history",{})[key]={"timeframe":configured[key],"updated":setup["ai_analyzed_at"],"candle_close":setup["candle_close"],"votes":setup["ai_votes"],"all_votes":setup["all_votes"],"candidate":setup["candidate"]}
@@ -1529,10 +1590,10 @@ async def tick(symbol):
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: tanlangan timeframe shartlari yoki AI tasdig‘i yetarli emas"
+                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas" if answered else "AI javobi olinmadi · "+(STATE.get("model_coverage",{}).get("note") or "provayder/limit holatini tekshiring")
                     if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
                     for key in approved:
-                        entry(STATE,"SIGNAL",side=strategies[key]["signal"],reason=strategies[key]["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT)
+                        entry(STATE,"SIGNAL",side=strategies[key]["signal"],reason=strategies[key]["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT,signal_origin=strategies[key].get("signal_origin","TECHNICAL"))
                         queue_paper_signal(STATE,key,strategies[key],configured[key],time.time())
                 elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
                     STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
@@ -1544,6 +1605,7 @@ async def tick(symbol):
             STATE["note"]=("XAU/USD bozori yopiq · tarixiy API limitda" if symbol=="XAU/USD" and not gold_session_open(time.time()) else "Market data / AI: "+("Twelve Data limit · cooldown" if time.monotonic()<MARKET_RETRY_UNTIL else type(exc).__name__))
             STATE["updated"]=utcnow().isoformat()
             STATE["votes"]=[]
+            if STATE.get("ai_review",{}).get("status")=="RUNNING":STATE["ai_review"].update(status="ERROR",finished=utcnow().isoformat(),note=type(exc).__name__)
             for setup in STATE.get("strategies",{}).values():
                 setup["signal"]="WAIT"
                 setup["ai_confirmations"]=0
@@ -2195,6 +2257,7 @@ async def state(symbol:str="XAU/USD"):
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
         view["last_ai_snapshot"]=s.get("last_ai_snapshot")
+        view["ai_review"]=s.get("ai_review",{}) if analysis_enabled(symbol) else {"status":"OFF"}
         view["autotrade"]=autotrade_view()
         view["analysis_enabled"]=analysis_enabled(symbol)
         if not view["analysis_enabled"]:
