@@ -907,7 +907,7 @@ print("News-independent technical signals: no calendar request or approval gate.
 
 # Independent AI signal review: a WAIT rule does not skip the model, but a
 # trade still needs an observed plan, independent consensus and no conflict.
-review_ns={"math":math}
+review_ns={"math":math,"MIN_AI_MODELS":2}
 review_names={"strategy_consensus","choose_independent_ai_signal","independent_ai_plans","confirmed_pivots","trend_unit"}
 review_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in review_names]
 exec(compile(ast.Module(body=review_nodes,type_ignores=[]),"independent_review","exec"),review_ns)
