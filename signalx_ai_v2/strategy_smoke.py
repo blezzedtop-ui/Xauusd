@@ -565,10 +565,10 @@ assert any(c["scope"]=="GLOBAL" for c in long_candidates)
 assert any(c["scope"]=="LOCAL" for c in long_candidates)
 assert_chart_geometry(long_wave,long_candidates)
 for c in long_candidates:
-    if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-400][0]
+    if c["scope"]=="LOCAL":assert c["start"]>=long_wave[-2000][0]
 assert 'native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)' in app_text
-assert '"history_limit":2000,"history_source"' in app_text
-print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-400 local scope passed.")
+assert '"history_limit":5000 if strategy=="trendline" and frame=="M5" else 2000' in app_text
+print("Trendline 2000-candle fixture: overlap merge, cap, global geometry and expanded local scope passed.")
 
 # Live display is isolated from signal and execution data.
 live_ns={"live_provider":lambda symbol:"twelve","LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_SECONDS":{"BTC/USD":{},"XAU/USD":{}}, "math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
@@ -641,10 +641,10 @@ for i in range(500):
     local_window_rows.append([1700000000+i*300,c,c+.8,c-.8,c])
 local_window_candidates=[c for c in chart_ns["chart_line_candidates"](local_window_rows,"BTC/USD") if c["scope"]=="LOCAL"]
 assert local_window_candidates
-assert all(c["start"]>=local_window_rows[-400][0] for c in local_window_candidates)
+assert all(c["start"]>=local_window_rows[-min(2000,len(local_window_rows))][0] for c in local_window_candidates)
 assert any(c["start"]<local_window_rows[-100][0] for c in local_window_candidates)
 assert_chart_geometry(local_window_rows,local_window_candidates)
-print("Local 400-candle search: older valid swings discovered; strict geometry preserved.")
+print("Expanded local search: older valid swings discovered; strict geometry preserved.")
 
 # Minute-stamped stream: continuously changing prices must stay visible
 # throughout the provider minute without accepting a frozen or old stream.
@@ -859,3 +859,12 @@ assert ready("XAU/USD",1262)
 assert not ready("XAU/USD",1270)
 assert "embed-widget-advanced-chart.js" not in model_html and "strategy=chart&timeframe=" in model_html
 print("Unified dashboard data and strict paper entry freshness checks passed.")
+
+# Expanded analysis windows are separate from the existing UI and entry filters.
+assert ict_v5.ANALYSIS_LOOKBACK==2000
+assert '"outputsize": 128 if incremental else 5000' in app_text
+assert '"M1":2000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000' in app_text
+assert '"M5":5000,"M15":3000,"M30":3000,"H1":1500,"H4":1500,"D1":1000' in app_text
+assert 'local_start=0 if global_scope else max(0,n-2000)' in app_text
+assert len(merge_history([],long_rows,5000))==2300
+print("Expanded shared history limits and causal strategy windows passed.")
