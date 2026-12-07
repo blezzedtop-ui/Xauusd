@@ -742,8 +742,8 @@ assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
 assert all(z["low"]<z["high"] for z in visual["gaps"]+visual["blocks"])
 assert "liquidity" in visual and "sessions" in visual
 assert "toggleICT" in model_html
-assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical","views","trendline","ai_trade") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views","trendline","ai_trade") else frame' in app_text
 assert 'fibChartFrames' in model_html and 'technicalChartFrames' in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
@@ -933,7 +933,7 @@ assert 'scans.get(key,{}).get("review_close")!=minute_close' in app_text
 assert 'if minute_ready and fresh and (is_new or changed):' in app_text
 assert 'frames={"M1"}' in app_text
 assert 'STATE.setdefault("minute_signal_ids",[])' in app_text
-assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5"}' in app_text
+assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5","ai_trade":"M5"}' in app_text
 print("M1 AI review cadence with M5 entries and duplicate protection passed.")
 
 # Older pages must overlap and may never overwrite the newer observed prices.
@@ -950,3 +950,17 @@ assert 'params["end_date"]=history_end' in app_text
 assert "signalx_history_archive" in app_text
 assert "HISTORY_BACKFILL_NEXT=now+120" in app_text
 print("Persistent analysis history and overlapping page safety passed.")
+
+# AI Trade reuses one observed model reply and does not count correlated strategies twice.
+fusion_names={"ai_fusion_sources","ai_fusion_model_vote","ai_trade_wait","ai_trade_setup"}
+fusion_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in fusion_names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ("AI_FAMILIES","AI_REGIME_KEYS","AI_TRADE_VERSION") for t in n.targets)]
+fusion_ns={"math":math}
+exec(compile(ast.Module(body=fusion_nodes,type_ignores=[]),"<fusion>","exec"),fusion_ns)
+fvote=fusion_ns["ai_fusion_model_vote"]
+assert fvote({"strategies":{"ict":"BUY","ob":"BUY"}},["ict","ob"],"BUY")=="WAIT"
+assert fvote({"strategies":{"ict":"BUY","technical":"BUY"}},["ict","technical"],"BUY")=="BUY"
+assert fvote({"strategies":{"ict":"BUY","technical":"SELL"}},["ict","technical"],"BUY")=="SELL"
+assert fvote({"strategies":{}},["ict","technical"],"BUY") is None
+assert fusion_ns["ai_trade_setup"]({}, {}, {})["candidate"]=="WAIT"
+assert pick("ai_trade",{"candidate":"WAIT","independent_plans":{"BUY":{}}},["BUY"]*4,4) is None
+print("AI Trade V1: correlation-family deduplication, reused model votes, conflict, no data and independent WAIT bypass blocked.")
