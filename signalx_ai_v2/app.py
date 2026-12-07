@@ -659,6 +659,7 @@ async def timeframe_data(client,symbol,base,frames):
                     tf[frame],ends[frame]=cached[1],cached[2]
                 elif agg:tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
                 else:continue
+    print("ANALYSIS_HISTORY "+json.dumps({"symbol":symbol,"counts":{f:len(v) for f,v in tf.items()},"closes":ends},separators=(",",":")),flush=True)
     # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
     DISPLAY_CANDLE_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
     return tf,ends
@@ -2203,7 +2204,7 @@ def chart_line_candidates(rows,symbol):
         windows=(12,8,5,3) if global_scope else (7,5,3,2)
         min_span=max(16,min(160,int(n*.12))) if global_scope else 4
         max_span=n-1 if global_scope else max(12,min(55,int(n*.28)))
-        local_start=0 if global_scope else max(0,n-400)
+        local_start=0 if global_scope else max(0,n-2000)
         candidates={}
         for w in windows:
             pivots=[]
@@ -2468,7 +2469,7 @@ def chart_display_candidates(rows,symbol):
     """Keep full history available, but prefer major lines in current structure.
     Do not alter the worker's existing trade-candidate or risk logic."""
     full=chart_line_candidates(rows,symbol)
-    recent=chart_line_candidates(rows[-400:],symbol) if len(rows)>400 else full
+    recent=chart_line_candidates(rows[-2000:],symbol) if len(rows)>2000 else full
     idx={b[0]:i for i,b in enumerate(rows)}
     n=len(rows);out=[]
     for group in CHART_LINE_GROUPS:
@@ -2657,6 +2658,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     extended=s.get("trendline_chart_feed",{})
     feed=await display_history(symbol,frame) or feed
+    if strategy=="trendline" and frame=="M5" and extended.get("frame")==frame and extended.get("bars") and extended.get("close",0)>=feed.get("close",0):feed=extended
     if not analysis_enabled(symbol):
         return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),"bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),"history_key":feed.get("history_key"),"history_limit":5000 if strategy=="trendline" and frame=="M5" else 2000,"history_source":feed.get("source"),"ema":{},"setup":{"candidate":"WAIT","signal":"WAIT","reason":"Analysis OFF","levels":{}},"history":[],"outcomes":[],"ict_context":{},"fib_context":{},"ob_context":{},"snr_context":{},"classic_context":{},"analysis_timeframe":analysis_frame,"halted":s.get("halted",False),"source":s.get("market_source","Twelve Data"),"note":"Analysis OFF","analysis_enabled":False},headers={"Cache-Control":"no-store"})
     setup=s.get("strategies",{}).get(strategy,{})
