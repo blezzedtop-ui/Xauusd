@@ -322,7 +322,7 @@ with patch.dict(pro_pilot.ROUTE_HEALTH,{},clear=True), patch.dict(pro_pilot.ROUT
         got=asyncio.run(pro_pilot.first_external(None,[],max_attempts=4))
         assert order==["gemini","zai"] and got["provider"]=="zai",order
 assert "EXPLABS_RETRY_UNTIL" in app_text
-assert "external_window=50" in app_text and "max_attempts=4,deadline=deadline" in app_text
+assert "external_window=(50 if paid_approved() else 12)" in app_text and "max_attempts=4,deadline=deadline" in app_text
 assert "max(3,math.ceil(answered*rate))" in app_text
 print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
 
