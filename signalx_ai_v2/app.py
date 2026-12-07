@@ -2222,7 +2222,8 @@ def chart_line_candidates(rows,symbol):
             for ai,i in enumerate(anchors):
                 for j in anchors[ai+1:]:
                     span=j-i
-                    if span<min_span or span>max_span:continue
+                    if span>max_span:break
+                    if span<min_span:continue
                     v=rows[i][field];delta=rows[j][field]-v
                     local_trs=sorted(trs[max(0,i-1):j])
                     unit=max(typical*.4,local_trs[len(local_trs)//2] if local_trs else typical)
@@ -2469,7 +2470,7 @@ def chart_display_candidates(rows,symbol):
     """Keep full history available, but prefer major lines in current structure.
     Do not alter the worker's existing trade-candidate or risk logic."""
     full=chart_line_candidates(rows,symbol)
-    recent=chart_line_candidates(rows[-2000:],symbol) if len(rows)>2000 else full
+    recent=chart_line_candidates(rows[-400:],symbol) if len(rows)>400 else full
     idx={b[0]:i for i,b in enumerate(rows)}
     n=len(rows);out=[]
     for group in CHART_LINE_GROUPS:
