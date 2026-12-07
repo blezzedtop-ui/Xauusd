@@ -96,7 +96,8 @@ def live_engine_for(key):
     return LIVE_TRENDLINE_VERSION if key=="trendline" else ict_smart_engine.VERSION if key=="ict" else pro_strategy_engine.engine_for(key)
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
-MODEL_SCAN_SECONDS = 120
+MODEL_SCAN_SECONDS = 50
+AI_REVIEW_INTERVAL_SECONDS = 60
 MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
 EXPLABS_RETRY_UNTIL=0.0
@@ -355,6 +356,11 @@ def init_store():
                 state.pop("chart_stale_base",None)
                 state["trendline_engine"]=LIVE_TRENDLINE_VERSION
             paper_book(state)
+            if not state.get("minute_ai_review_v1"):
+                state["strategy_scans"]={}
+                state["last_poll"]=0
+                state["ai_review"]={"status":"IDLE","interval_seconds":AI_REVIEW_INTERVAL_SECONDS}
+                state["minute_ai_review_v1"]=True
             if not state.get("independent_ai_review_v1"):
                 state["strategy_scans"]={}
                 state["last_poll"]=0
@@ -651,7 +657,7 @@ async def native_bars(client,symbol,frame,limit=400):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
-    # Cache by interval. Market worker still polls at most every five minutes.
+    # Cache by interval; the M1 AI review shares the same validated feed.
     bucket=int(now)//max(60,min(seconds,3600 if seconds>=86400 else seconds))
     key=(symbol,frame) if limit==400 else (symbol,frame,limit)
     old=TF_CACHE.get(key)
@@ -1132,7 +1138,7 @@ def choose_independent_ai_signal(key,setup,replies,total):
     return side
 
 def ai_scope(fs,strategies):
-    frames=set()
+    frames={"M1"}
     for setup in strategies.values():
         if setup.get("reason")=="Not due; ignore":continue
         frames.add(setup.get("timeframe","M15"))
@@ -1152,8 +1158,8 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
-    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features","independent_plans")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
-    system=("Review each of the eight XAU/USD paper-trading strategies independently on every supplied closed candle. "
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","review_candle_close","trendline_market_features","independent_plans")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    system=("Review all eight XAU/USD paper-trading strategies on each new closed M1 candle, using the existing M5 entry rules and higher-timeframe evidence. "
         "Use only supplied observed prices and technical evidence; economic news is not a criterion. "
         "The deterministic candidate is one source, not the only source. If candidate is BUY/SELL, confirm only that direction if its strategy evidence and plan are valid. "
         "If candidate is WAIT, independently look for BUY/SELL using that strategy's technical lens; select a direction only when the supplied independent_plans contains that direction and the closed candle evidence supports it. "
@@ -1238,16 +1244,20 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     pool=choose_models(state,strategies)
     votes=[]
     attempted=state.setdefault("model_attempts",{})
-    deadline=time.monotonic()+MODEL_SCAN_SECONDS
+    deadline=time.monotonic()+(120 if paid_approved() else MODEL_SCAN_SECONDS)
     stop_reason=""
-    # Leave an independent-provider window even when Experiential is slow.
-    external_window=50 if pro_pilot.available_routes(external_vote_models()) else 0
+    if not pool and AI_SETTINGS["free"]:
+        stop_reason=CATALOG.get("error") or ("Experiential bepul model katalogi bo‘sh" if not unique_free() else "Experiential bepul modellar cooldown/limitda")
+    # Reserve time for a separate free-provider attempt without exceeding the M1 scan budget.
+    external_window=(50 if paid_approved() else 12) if pro_pilot.available_routes(external_vote_models()) else 0
     exp_deadline=deadline-external_window
     for i in range(0,len(pool),MODEL_BATCH):
-        if time.monotonic()+45>exp_deadline:
+        if time.monotonic()+5>exp_deadline:
             stop_reason="Experiential navbati; boshqa provayderlarga vaqt ajratildi"
             break
-        q=await refresh_free_quota(client,force=True)
+        try:q=await asyncio.wait_for(refresh_free_quota(client,force=True),timeout=max(1,min(8,exp_deadline-time.monotonic())))
+        except asyncio.TimeoutError:
+            stop_reason="Experiential limit tekshiruvi vaqti tugadi";break
         if not q["available"]:
             stop_reason=q.get("error") or "Experiential qoldig‘i tasdiqlanmadi"
             break
@@ -1261,7 +1271,11 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             prior=attempted.get(mid,{})
             attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
         await asyncio.to_thread(persist,symbol)
-        results=await asyncio.gather(*(ask(m) for m in batch))
+        async def bounded_ask(mid):
+            try:return await asyncio.wait_for(ask(mid),timeout=max(1,min(32,exp_deadline-time.monotonic())))
+            except asyncio.TimeoutError:
+                return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi uchun ajratilgan vaqt tugadi","billing":"FREE"}
+        results=await asyncio.gather(*(bounded_ask(m) for m in batch))
         votes.extend(results)
         for v in results:
             rec=attempted[v["model"]]
@@ -1414,7 +1428,7 @@ async def tick(symbol):
             return
         paused=not analysis_enabled(symbol)
         if paused and not STATE.get("position"):return
-        poll_seconds=60 if "M1" in configured_timeframes(STATE).values() else 300
+        poll_seconds=AI_REVIEW_INTERVAL_SECONDS
         bucket=int(time.time())//poll_seconds
         if STATE["last_poll"]==bucket:
             return
@@ -1508,13 +1522,16 @@ async def tick(symbol):
                 due={}
                 scans=STATE.setdefault("strategy_scans",{})
                 now=time.time()
+                minute_close=ends.get("M1")
+                minute_ready=bool(minute_close and "M1" in fs and minute_close%60==0 and 0<=now-minute_close<120)
                 changed=STATE.get("engine_version")!=ENGINE_VERSION
                 for key,frame in configured.items():
                     prior=previous.get(key,{})
                     long_history=key=="trendline" and trend_feed.get("frame")==frame and bool(trend_feed.get("bars"))
                     source_tf,source_ends=({**tf,frame:trend_feed["bars"]},{**ends,frame:trend_feed["close"]}) if long_history else (tf,ends)
                     # Never reissue an already scanned signal just because older history arrived.
-                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==source_ends.get(frame) else await asyncio.to_thread(strategy_snapshot,key,frame,source_tf,source_ends,symbol)
+                    # Rebuild the deterministic candidate for each M1 review; never reuse an AI-mutated candidate.
+                    setup=await asyncio.to_thread(strategy_snapshot,key,frame,source_tf,source_ends,symbol)
                     if (frame not in fs and not long_history) or frame not in source_ends:
                         strategies[key]=setup;continue
                     close_ts=source_ends[frame]
@@ -1523,10 +1540,11 @@ async def tick(symbol):
                     age=now-close_ts
                     fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
                     old=previous.get(key,{})
-                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=live_engine_for(key)
-                    if fresh and (is_new or changed):
+                    is_new=scans.get(key,{}).get("review_close")!=minute_close or scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=live_engine_for(key)
+                    if minute_ready and fresh and (is_new or changed):
+                        setup["review_candle_close"]=minute_close
                         due[key]=setup
-                        scans[key]={"frame":frame,"close":close_ts}
+                        scans[key]={"frame":frame,"close":close_ts,"review_close":minute_close}
                     elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts:
                         setup=old
                     else:
@@ -1536,15 +1554,15 @@ async def tick(symbol):
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
                 if due:
-                    # Every fresh M5 close is reviewed, including WAIT.
+                    # Every fresh M1 close is reviewed, including WAIT, with M5 entry rules unchanged.
                     # Quota and provider cooldowns remain enforced inside ai_votes.
                     plans=independent_ai_plans(tf,ends)
                     for key,setup in due.items():
                         setup["technical_candidate"]=setup.get("candidate","WAIT")
                         if setup["technical_candidate"]=="WAIT":setup["independent_plans"]=plans
                     STATE["votes"]=[]
-                    STATE["ai_review"]={"status":"RUNNING","started":utcnow().isoformat(),"candle_close":ends.get("M5"),"strategies":list(due)}
-                    STATE["note"]="AI mustaqil tahlil · barcha sakkizta strategiya"
+                    STATE["ai_review"]={"status":"RUNNING","started":utcnow().isoformat(),"candle_close":minute_close,"strategy_candle_close":ends.get("M5"),"interval_seconds":AI_REVIEW_INTERVAL_SECONDS,"strategies":list(due)}
+                    STATE["note"]="AI mustaqil M1 tahlil · barcha sakkizta strategiya"
                     await asyncio.to_thread(persist,symbol)
                     # All newly closed strategy contexts, even WAIT, go to AI.
                     payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
@@ -1593,10 +1611,19 @@ async def tick(symbol):
                     STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas" if answered else "AI javobi olinmadi · "+(STATE.get("model_coverage",{}).get("note") or "provayder/limit holatini tekshiring")
                     if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
                     for key in approved:
-                        entry(STATE,"SIGNAL",side=strategies[key]["signal"],reason=strategies[key]["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT,signal_origin=strategies[key].get("signal_origin","TECHNICAL"))
-                        queue_paper_signal(STATE,key,strategies[key],configured[key],time.time())
+                        setup=strategies[key]
+                        # Reviewing the same M5 candle repeatedly must not duplicate trades or journal signals.
+                        sid=f"{key}:{configured[key]}:{int(setup['candle_close'])}:{setup['signal']}"
+                        seen=STATE.setdefault("minute_signal_ids",[])
+                        if sid not in seen:
+                            entry(STATE,"SIGNAL",side=setup["signal"],reason=setup["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),signal_id=sid)
+                            seen.append(sid);del seen[:-4000]
+                            queue_paper_signal(STATE,key,setup,configured[key],time.time())
+                elif not minute_ready:
+                    STATE["note"]="AI M1: yangi haqiqiy yopilgan M1 sham kutilmoqda"
+                    STATE["ai_review"]={**STATE.get("ai_review",{}),"status":"WAIT_M1","interval_seconds":AI_REVIEW_INTERVAL_SECONDS}
                 elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
-                    STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
+                    STATE["note"]="AI M1: yangi yopilgan sham kutilmoqda"
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
         except Exception as exc:
