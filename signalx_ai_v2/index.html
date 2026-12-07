@@ -360,7 +360,7 @@ function drawVotes(v=[],snapshot=null){const pending=v.filter(x=>x.billing==='AP
 function coverageText(c){return c?.updated?("Navbat: "+c.ever_attempted+"/"+c.eligible+" sinab ko‘rilgan · "+c.ever_answered+" kamida bir marta javob bergan. Oxirgi bepul tahlil: "+c.answered+"/"+c.attempted+" javob. "+(c.note||"")):"Model navbati hali boshlanmagan.";}
 let aiSettings=null, aiDirty=false,aiMode='SMART';
 function paintAIMode(){
- const descriptions={ECO:'Faqat BUY/SELL imkoniyatlari; ixchamroq kontekst.',SMART:'Faqat BUY/SELL imkoniyatlari; barcha yoqilgan modellarga kerakli kontekst.',MAX_POWER:'Yangi yopilgan shamlarda WAIT ham tekshiriladi; chuqurroq javob limiti.'};
+ const descriptions={ECO:'Har yangi M5 shamda barcha strategiyalar; ixcham kontekst.',SMART:'Har yangi M5 shamda barcha strategiyalar, mustaqil AI tahlili.',MAX_POWER:'Har yangi M5 shamda WAIT ham mustaqil baholanadi; chuqurroq javob limiti.'};
  for(const b of document.querySelectorAll('[data-ai-mode]')){const active=b.dataset.aiMode===aiMode;b.setAttribute('aria-pressed',String(active));b.style.background=active?'#d9b46a':'#111a27';b.style.color=active?'#111827':'#cbd5e1';}
  $('ai-mode-note').textContent=descriptions[aiMode]+' 90% sarflansa ustuvor signallargina tekshiriladi.';
 }
@@ -466,7 +466,7 @@ window.addEventListener('resize',scaleReference);scaleReference();
 function paintConsensus(votes=[],snapshot=null,state=null){
  const valid=v=>v&&['BUY','SELL','WAIT'].includes(v.side)&&v.strategies&&Object.keys(v.strategies).length>0;
  const hasSnapshot=Array.isArray(snapshot?.votes)&&snapshot.votes.some(valid);
- const shown=hasSnapshot?snapshot.votes:votes;
+ const current=votes.some(valid);const shown=current?votes:hasSnapshot?snapshot.votes:votes;const review=state?.ai_review||{};
  const n={BUY:0,SELL:0,WAIT:0};for(const v of shown)if(valid(v))n[v.side]++;
  const total=n.BUY+n.WAIT+n.SELL,b=total?100*n.BUY/total:0,w=total?100*n.WAIT/total:0;
  $('consensus-ring').style.background=total?'conic-gradient(#4fe2a0 0% '+b+'%, #d5b77b '+b+'% '+(b+w)+'%, #ff828c '+(b+w)+'% 100%)':'#344254';
@@ -474,13 +474,13 @@ function paintConsensus(votes=[],snapshot=null,state=null){
  for(const k of Object.keys(n))$('consensus-'+k.toLowerCase()).textContent=total?Math.round(100*n[k]/total)+'%':'—';
  $('consensus-reply-count').textContent=total?total+'/'+(hasSnapshot?snapshot.attempted||shown.length:shown.length)+' ta javob':'Javob kutilmoqda';
  const timeEl=$('consensus-memory-time');timeEl.textContent='';timeEl.removeAttribute('datetime');
- const latest=hasSnapshot?snapshot.updated:state?.model_coverage?.updated;
+ const latest=hasSnapshot?snapshot.updated:state?.model_coverage?.updated;const timeText=latest&&Number.isFinite(new Date(latest).getTime())?new Date(latest).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
  if(total&&latest){const d=new Date(latest);if(Number.isFinite(d.getTime())){timeEl.dateTime=d.toISOString();timeEl.textContent=d.toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' (Toshkent)';}}
- $('consensus-memory-label').textContent=total?'Oxirgi saqlangan AI tahlili':'Saqlangan AI javobi yo‘q';
- $('consensus-memory-state').textContent=state?.signal==='BUY'||state?.signal==='SELL'?'Tarixiy ovozlar · joriy signal alohida':total?'Yangi signal kutilmoqda · eski ovozlar':'Yangi AI tahlili kutilmoqda';
+ $('consensus-memory-label').textContent=current?'Joriy AI javoblari':total?'Oxirgi saqlangan AI tahlili':'Saqlangan AI javobi yo‘q';
+ $('consensus-memory-state').textContent=review.status==='RUNNING'?'AI tahlili davom etmoqda · eski javoblar alohida':review.status==='NO_REPLY'?'AI javob bermadi · '+(review.note||'provayder/limit'):review.status==='ERROR'?'AI tahlili xatosi · '+(review.note||''):current?'Yangi M5 AI tahlili yakunlandi':total?'Tarixiy ovozlar · yangi tahlil kutilmoqda':'Yangi AI tahlili kutilmoqda';
  if(state?.halted)$('consensus-memory-state').textContent='Tahlil to‘xtatilgan · tarixiy ovozlar';
  else if(state?.note?.startsWith('Tahlil vaqtincha to‘xtadi'))$('consensus-memory-state').textContent='Tahlil vaqtincha to‘xtagan';
- const list=$('dash-model-list');list.replaceChildren();for(const v of shown){const row=document.createElement('div'),name=document.createElement('span'),side=document.createElement('strong');name.textContent=v.label;side.textContent=v.side;side.className=v.side;row.append(name,side);list.append(row);}if(!shown.length){const free=catalog.models?.filter(x=>x.free&&x.text)||[];const names=[...new Set(free.map(x=>x.id||x.label))].slice(0,3);for(const name of names){const row=document.createElement('div'),n=document.createElement('span'),st=document.createElement('strong');n.textContent='○ '+name;st.textContent='Katalog';row.append(n,st);list.append(row);}if(!names.length)list.textContent='AI modellari yuklanmoqda';}$('dash-model-count').textContent=total?total+' ta oxirgi AI javobi':'Hali AI javobi yo‘q';
+ const list=$('dash-model-list');list.replaceChildren();for(const v of shown){const row=document.createElement('div'),name=document.createElement('span'),side=document.createElement('strong');name.textContent=v.label;side.textContent=v.side;side.className=v.side;row.append(name,side);list.append(row);}if(!shown.length){const free=catalog.models?.filter(x=>x.free&&x.text)||[];const names=[...new Set(free.map(x=>x.id||x.label))].slice(0,3);for(const name of names){const row=document.createElement('div'),n=document.createElement('span'),st=document.createElement('strong');n.textContent='○ '+name;st.textContent='Katalog';row.append(n,st);list.append(row);}if(!names.length)list.textContent='AI modellari yuklanmoqda';}$('dash-model-count').textContent=(review.status==='RUNNING'?'AI analiz jarayonda · ':review.status==='NO_REPLY'?'Yangi javob yo‘q · ':current?'Joriy · ':'Tarixiy · ')+(total?total+' ta AI javobi'+(timeText?' · '+timeText:''):'Hali AI javobi yo‘q');
 }
 function paintAllQuota(settings){
  const fmt=n=>Number(n).toLocaleString('uz-UZ');
