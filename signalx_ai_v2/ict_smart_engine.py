@@ -70,7 +70,7 @@ def ote_range(origin,end):
 def evaluate(tf,ends,symbol,news=None):
     result={"name":"ICT Trade","candidate":"WAIT","signal":"WAIT","reason":"ICT V6 · WAIT",
             "levels":{},"ai_confirmations":0,"engine":VERSION,"pro_signal":"WAIT",
-            "research_only":True,"news":news or {"status":"UNKNOWN","reason":"No historical calendar"}}
+            "research_only":True}
     lv=result["levels"]
     def wait(why):
         result["reason"]="ICT V6 · "+why
@@ -161,7 +161,6 @@ def evaluate(tf,ends,symbol,news=None):
             lv.update(entry=close,sl=sl,tp1=tp1,tp2=tp2,rr_tp1=round((tp1-close)*d/risk,2),
                       rr_tp2=round((tp2-close)*d/risk,2),retest_time=final[0],entry_tf="M1" if m1 else "M5")
             result["pro_signal"]=side
-            if result["news"]["status"]=="BLOCKED":return wait("News blackout · "+result["news"]["reason"])
             # Unknown calendar: technical candidate remains visible for research
             # but live AI approval is blocked by the caller.
             result.update(candidate=side,reason="ICT V6 · "+str(lv["quality_score"])+"/100 · Sweep → MSS → FVG first retest · "+lv["entry_tf"]+" · "+lv["kill_zone"]+" · News "+result["news"]["status"])
