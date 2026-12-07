@@ -2506,7 +2506,7 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
     if symbol not in STATES or timeframe not in TIMEFRAMES or (strategy not in STRATEGIES and strategy not in ("chart","views")):
         raise HTTPException(400,"Instrument yoki timeframe noto‘g‘ri")
     state=STATES[symbol]
-    if strategy in STRATEGIES and strategy!="ict" and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
+    if strategy in STRATEGIES and strategy not in ("ict","fibonacci") and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
     if strategy=="views" and timeframe not in ("M5","M30"):raise HTTPException(400,"Timeframe mismatch")
     if strategy=="trendline":
         feed=state.get("trendline_chart_feed",{})
@@ -2516,33 +2516,39 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
 
 @app.get("/api/strategy-chart")
 async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|None=None):
-    timeframe=timeframe or ("M5" if strategy=="ict" else "M15")
+    timeframe=timeframe or ("M5" if strategy in ("ict","fibonacci") else "M15")
     if symbol not in STATES or (strategy not in STRATEGIES and strategy!="chart") or timeframe not in TIMEFRAMES:
         raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
     # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
     s=STATES[symbol]
-    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES and strategy!="ict" else timeframe
+    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES and strategy not in ("ict","fibonacci") else timeframe
+    analysis_frame="M5" if strategy=="fibonacci" else frame
     feed=s.get("strategy_chart_feed",{}).get(frame,{})
     extended=s.get("trendline_chart_feed",{})
     if strategy=="trendline":
         if extended.get("frame")==frame and extended.get("bars"):feed=extended
     else:feed=await display_history(symbol,frame) or feed
     setup=s.get("strategies",{}).get(strategy,{})
-    if strategy=="chart" or setup.get("timeframe")!=frame or setup.get("engine")!=live_engine_for(strategy):setup={}
+    if strategy=="chart" or setup.get("timeframe")!=analysis_frame or setup.get("engine")!=live_engine_for(strategy):setup={}
+    if strategy=="fibonacci" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":"Fibonacci Hybrid AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.FIB_VERSION,"timeframe":"M5"}
     ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1]) if strategy=="ict" else {}
     if strategy=="ict" and not setup:
         setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V5 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V5 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":frame,"research_only":True}
     market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if market_closed and not setup.get("historical"):setup={}
-    history=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
+    history=s.get("strategy_signal_history",{}).get(strategy,{}).get(analysis_frame,[])
+    if strategy=="fibonacci" and frame!="M5":
+        older=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
+        history=sorted({h["id"]:h for h in [*older,*history] if h.get("id")}.values(),key=lambda h:h["time"])
     if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:
-        history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES[frame][1])]
-    outcomes=[{"time":e["candle_time"],"kind":e["kind"]+" HIT","side":e.get("side")} for e in s.get("journal",[]) if e.get("kind") in ("TP","SL") and isinstance(e.get("candle_time"),(int,float)) and (strategy=="chart" or (strategy in e.get("strategies",[]) and e.get("timeframes",{}).get(strategy)==frame))]
+        history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES.get(h.get("timeframe",frame),TIMEFRAMES[frame])[1])]
+    outcomes=[{"time":e["candle_time"],"kind":e["kind"]+" HIT","side":e.get("side")} for e in s.get("journal",[]) if e.get("kind") in ("TP","SL") and isinstance(e.get("candle_time"),(int,float)) and (strategy=="chart" or (strategy in e.get("strategies",[]) and e.get("timeframes",{}).get(strategy)==analysis_frame))]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
         "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
         "ema":({str(n):[[b[0],pro_strategy_engine.technical_ema([x[4] for x in feed["bars"][max(0,i-399):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n in (20,50,200)} if strategy=="technical" else {}),
-        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"analysis_timeframe":"M5" if strategy=="ict" else frame,
+        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"analysis_timeframe":"M5" if strategy in ("ict","fibonacci") else frame,
         "halted":s.get("halted",False),"source":s.get("market_source","Twelve Data")+" closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 

@@ -695,7 +695,9 @@ visual=ict_v5.chart_context(m5,300)
 assert visual["buy_liquidity"]>visual["sell_liquidity"]
 assert "candidate" not in visual and "signal" not in visual
 assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
-assert 'strategy!="ict" and timeframe!=configured_timeframes' in app_text
+assert 'strategy not in ("ict","fibonacci") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy=="fibonacci" else frame' in app_text
+assert 'fibChartFrames' in model_html and "const options=page==='technical'?['M5']" in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
 print("ICT independent chart timeframe, visual context and explicit history gap passed.")

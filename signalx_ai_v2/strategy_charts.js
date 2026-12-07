@@ -188,7 +188,7 @@ function barsOf(p){
 }
 function draw(p,L){
  if(!chart)create(L);
- const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&x.timeframe===p.timeframe);
+ const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(p.strategy==='fibonacci'&&x.timeframe==='M5')));
  const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
@@ -206,10 +206,22 @@ function draw(p,L){
  for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
- const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
+ // Cross-timeframe Fibonacci overlays preserve prices and map timestamps only to real displayed candles.
+ const anchor=t=>{
+   if(times.has(t))return t;
+   if(p.strategy!=='fibonacci'||!finite(t))return null;
+   let lo=0,hi=bars.length-1,ix=-1;
+   while(lo<=hi){const m=(lo+hi)>>1;if(bars[m].time<=t){ix=m;lo=m+1;}else hi=m-1;}
+   if(ix<0)return null;
+   const a=bars[ix].time;
+   let end=a+frameSeconds(p.timeframe);
+   if(p.timeframe==='MN1'){const d=new Date(a*1000);d.setUTCMonth(d.getUTCMonth()+1);end=d.getTime()/1000;}
+   if(ix+1<bars.length)end=Math.min(end,bars[ix+1].time);
+   return t<end?a:null;
+ };
+ const active=historical||st,within=!historical||anchor(historical.time)!==null,levels=within?(active.levels||{}):{},items=[];
  const line=(price,label,color,start=null,end=null,dash=true)=>{if(finite(price))items.push({kind:'line',price,label,color,start,end,dash,value:true});};
  const zone=(low,high,label,color,fill,start=null,end=null)=>{if(finite(low)&&finite(high))items.push({kind:'zone',price:low,price2:high,label,color,fill,start,end});};
- const anchor=t=>times.has(t)?t:null;
  const latest=last?.time||null;
  const scopeStart=anchor(historical?.time||st.candle_open)||latest;
  if(p.strategy==='ict'){
@@ -265,7 +277,7 @@ function draw(p,L){
    const start=anchor(levels.swing_start_time),end=anchor(levels.swing_end_time);
    const hybrid=active.engine==='fibonacci-hybrid-ote-v1';
    const color=levels.direction==='SELL'?chartColors.red:chartColors.green;
-   if(hybrid&&start!==null&&end!==null&&finite(levels.swing_start)&&finite(levels.swing_end))
+   if(hybrid&&start!==null&&end!==null&&start!==end&&finite(levels.swing_start)&&finite(levels.swing_end))
      items.push({kind:'slope',start,end,price:levels.swing_start,price2:levels.swing_end,color:chartColors.gold,width:2,dash:true,label:'M15 BOS IMPULSE'});
    zone(levels.ote_low,levels.ote_high,hybrid?'OTE 62–79%':'OLD FIB ZONE',chartColors.gold,'#e7c27020',end||start);
    zone(levels.golden_low,levels.golden_high,'GOLDEN POCKET 61.8–65%',color,levels.direction==='SELL'?'#ed6a702a':'#30d59a2a',end||start);
@@ -299,13 +311,13 @@ function draw(p,L){
    line(levels.tp1,'TP1'+suffix,chartColors.green,scopeStart,null,true);
    line(levels.tp2,'TP2'+suffix,chartColors.green,scopeStart,null,true);
  }
- const marks=history.filter(h=>times.has(h.time)).map(h=>({time:h.time,position:h.side==='BUY'?'belowBar':'aboveBar',color:h.side==='BUY'?chartColors.green:chartColors.red,shape:h.side==='BUY'?'arrowUp':'arrowDown',text:h.side}));
+ const marks=history.filter(h=>anchor(h.time)!==null).map(h=>({time:anchor(h.time),position:h.side==='BUY'?'belowBar':'aboveBar',color:h.side==='BUY'?chartColors.green:chartColors.red,shape:h.side==='BUY'?'arrowUp':'arrowDown',text:h.side}));
  if(p.strategy==='ict'&&anchor(levels.sweep_time)!==null)marks.push({time:levels.sweep_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'SWEEP'});
  if(p.strategy==='ict')for(const [key,label,color] of [['mss_time','MSS',chartColors.purple],['fvg_time','FVG',chartColors.blue],['retest_time','RETEST',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
- if(p.strategy==='fibonacci')for(const [key,label,color] of [['bos_time','BOS',chartColors.purple],['sweep_time','SWEEP',chartColors.gold],['retest_time','OTE RETEST',chartColors.green]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
+ if(p.strategy==='fibonacci')for(const [key,label,color] of [['bos_time','BOS',chartColors.purple],['sweep_time','SWEEP',chartColors.gold],['retest_time','OTE RETEST',chartColors.green]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='classic'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
- if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
+ if(confirmed&&!historical&&anchor(st.candle_open)!==null&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:anchor(st.candle_open),position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
  // Map real paper exit events to their enclosing displayed candle; never infer old exit times from journal wall time.
  for(const e of p.outcomes||[]){if(!finite(e.time)||!['TP HIT','SL HIT'].includes(e.kind))continue;let a=0,b=bars.length-1,ix=-1;while(a<=b){const m=(a+b)>>1;if(bars[m].time<=e.time){ix=m;a=m+1;}else b=m-1;}
    if(ix<0||e.time>=bars[ix].time+frameSeconds(p.timeframe))continue;
@@ -323,7 +335,7 @@ function draw(p,L){
  $('lw-status').textContent=bars.length?timing+' · '+stamp(p.candle_close)+' (Toshkent) · '+bars.length+' sham'+(' / '+(p.history_limit||2000)+' · '+(p.history_source==='native'?'bevosita tarix':p.history_source==='fallback'?'zaxira tarix':'tarix yuklanmoqda')):'Bu timeframe uchun yopilgan shamlar hali olinmagan.';
  $('lw-legend').textContent=historical?'Tarixiy AI tasdiqlangan reja · '+stamp(historical.confirmed_at)+' · haqiqiy ijro emas.':confirmed?'AI tasdiqlangan texnik reja · ENTRY/SL/TP haqiqiy ijro narxi emas.': 'Joriy texnik darajalar · yangi AI signali kutilmoqda. Eski BUY/SELL belgilari tarixdan.';
  if(historical&&!within){const lv=historical.levels||{};$('lw-legend').textContent+=' Signal shami mavjud '+bars.length+' sham doirasidan tashqarida. ENTRY '+fmt(lv.entry)+' · SL '+fmt(lv.sl)+' · TP1 '+fmt(lv.tp1)+' · TP2 '+fmt(lv.tp2);}
- if(historical&&times.has(historical.time)&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===historical.time);chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
+ if(historical&&anchor(historical.time)!==null&&picked!==requestFrame){const ix=bars.findIndex(x=>x.time===anchor(historical.time));chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,ix-50),to:Math.min(bars.length+6,ix+36)});}
  if(p.strategy==='trendline'&&!historical){
    const result=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close?aiTrend:null;
    const tradeText=confirmed?'AI '+st.signal+' · '+(levels.trade_event||'TRENDLINE')+' · AutoTrade virtual':(['BUY','SELL'].includes(st.candidate)?'Texnik '+st.candidate+' · AI tasdig‘i kutilmoqda':'Savdo signali WAIT');
@@ -345,6 +357,7 @@ function draw(p,L){
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V5 · '+p.timeframe+' grafik konteksti (BSL/SSL, FVG, OB) · signal M5 da alohida tekshiriladi. '+(st.reason||'')+' · AutoTrade: RESEARCH LOCK'+(p.market_closed?' · Bozor yopiq':'');
+ if(p.strategy==='fibonacci')$('lw-legend').textContent+=' Grafik '+p.timeframe+' · M15 Fibonacci zonalari · M5 AI/AutoTrade signali (grafik konteksti alohida).';
  if(p.strategy==='technical')$('lw-legend').textContent+=' Technical V3 M5 EMA20: oltin · EMA50: ko‘k · EMA200: binafsha.';
  if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;
