@@ -20,7 +20,7 @@ ROOT = Path(__file__).parent
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
-AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[],"ai_mode":"SMART"}
+AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[],"ai_mode":"SMART","disabled_experiential":[],"external_enabled":{}}
 PAID_MODELS = []
 PAID_DISCOVERED = 0
 try:
@@ -252,6 +252,7 @@ def init_store():
         if settings and isinstance(settings[0],dict):
             for k in AI_SETTINGS:
                 if k in settings[0]:AI_SETTINGS[k]=settings[0][k]
+        pro_pilot.ENABLED.update({k:v for k,v in AI_SETTINGS.get("external_enabled",{}).items() if isinstance(v,bool)})
         for symbol, ident in IDS.items():
             row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=%s", (ident,)).fetchone()
             if row:
@@ -1111,12 +1112,18 @@ def model_rank(state, mid, key):
     # Prior smooths small samples; untested models get exploration slots.
     return ((w+5)/(w+l+10) if w+l>=MIN_RANK_SAMPLES else 0.5,min(w+l,1000))
 
+def exp_model_key(mid):
+    return mid.removesuffix(":free").split("/")[-1]
+
+def exp_model_enabled(mid):
+    return exp_model_key(mid) not in AI_SETTINGS.get("disabled_experiential",[])
+
 def unique_free():
     # Do not count bare and vendor-prefixed aliases of the same slug as separate votes.
     found={}
     for row in CATALOG["models"]:
-        if row["free"] and row["text"]:
-            canonical=row["id"].removesuffix(":free").split("/")[-1]
+        if row["free"] and row["text"] and exp_model_enabled(row["id"]):
+            canonical=exp_model_key(row["id"])
             if canonical not in found:found[canonical]=row["id"]
     return list(found.values())
 
@@ -1135,12 +1142,14 @@ def choose_models(state,strategies):
 
 def model_identity(mid):
     slug=mid.removesuffix(":free").split("/")[-1]
-    return "deepseek-v4.1-flash" if slug=="deepseek-v4.1-flash-free" else slug
+    if slug in ("deepseek-v4.1-flash-free","nvidia-deepseek-v4-1-flash"):return "deepseek-v4.1-flash"
+    if slug=="qwen-qwen3.8-27b":return "qwen3.8-27b"
+    return slug
 
 def external_vote_models():
     # A generic free router or an ambiguous relay alias is not an independent
     # model vote. Those routes remain available for Q&A and manual analysis.
-    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova"}] if AI_SETTINGS["free"] else []
+    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova","oneai_deepseek","oneai_qwen"}] if AI_SETTINGS["free"] else []
 
 def enabled_model_ids():
     ids=unique_free() if AI_SETTINGS["free"] else []
@@ -1408,7 +1417,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     if not pool and AI_SETTINGS["free"]:
         stop_reason=CATALOG.get("error") or ("Experiential bepul model katalogi bo‘sh" if not unique_free() else "Experiential bepul modellar cooldown/limitda")
     # Reserve time for a separate free-provider attempt without exceeding the M1 scan budget.
-    external_window=(50 if paid_approved() else 12) if pro_pilot.available_routes(external_vote_models()) else 0
+    external_window=(50 if paid_approved() else 24) if pro_pilot.available_routes(external_vote_models()) else 0
     exp_deadline=deadline-external_window
     for i in range(0,len(pool),MODEL_BATCH):
         if time.monotonic()+5>exp_deadline:
@@ -1439,6 +1448,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         for v in results:
             rec=attempted[v["model"]]
             rec.update(status="OK" if v.get("strategies") else v.get("billing") if v.get("billing")=="APPROVAL_REQUIRED" else "UNAVAILABLE",reason=v.get("reason",""),successes=rec.get("successes",0)+int(bool(v.get("strategies"))))
+            if not v.get("strategies"):COOLDOWN[v["model"]]=max(COOLDOWN.get(v["model"],0),time.time()+120)
         if any(v.get("billing")=="APPROVAL_REQUIRED" or v.get("http_status")==429 for v in results):
             EXPLABS_RETRY_UNTIL=time.time()+300
             stop_reason="Experiential limitiga yetildi; boshqa provayderlarga o‘tildi"
@@ -1921,7 +1931,7 @@ async def run_all_free_probes_once():
         if not await asyncio.to_thread(claim_explabs_probe,"batch:"+nonce):return
     except Exception as exc:
         print("BATCH_MODEL_PROBE claim error "+type(exc).__name__,flush=True);return
-    pro_pilot.set_all(True)
+    # Preserve owner switches during probes.
     deadline=time.monotonic()+180
     async def report(provider,model,status,http_status=None,reason=None):
         result={"model":model,"status":status,"http_status":http_status,"reason":reason,"checked_at":utcnow().isoformat()}
@@ -1935,6 +1945,7 @@ async def run_all_free_probes_once():
     async def external_lane(rows):
         async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
             for row in rows:
+                if not row["enabled"]:continue
                 pid=row["id"];model=row["model"]
                 wait=max(0,pro_pilot.NEXT_CALL.get(pro_pilot.provider_lane(pid),0)-time.monotonic())
                 if wait and wait<=16 and time.monotonic()+wait<deadline:await asyncio.sleep(wait+.1)
@@ -2435,13 +2446,25 @@ async def chart_shared_ai(body:ChartAIInput):
                     pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),))
                     q=await refresh_free_quota(client,force=True)
                     if not pool or not q.get("available") or q["remaining"]<len(body.prompt.encode("utf-8"))+8192:return None
-                    model=pool[0]
-                    resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=12)
-                    if resp.status_code==200:
-                        answer=resp.json()["choices"][0]["message"]["content"]
-                        if isinstance(answer,str) and answer.strip():return {"text":answer,"model":model,"provider":"experiential","historical":historical}
-                    if resp.status_code==429:EXPLABS_RETRY_UNTIL=time.time()+300
-                    COOLDOWN[model]=time.time()+300
+                    for model in pool:
+                        if not exp_model_enabled(model):continue
+                        if deadline-time.monotonic()<3:break
+                        try:
+                            resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=min(8,max(1,deadline-time.monotonic())))
+                            if resp.status_code==200:
+                                answer=resp.json()["choices"][0]["message"]["content"]
+                                if isinstance(answer,str) and answer.strip():
+                                    EXPLABS_PROBE_HISTORY[model]={"status":"ONLINE","checked_at":utcnow().isoformat(),"http_status":200}
+                                    return {"text":answer,"model":model,"provider":"experiential","historical":historical}
+                            EXPLABS_PROBE_HISTORY[model]={"status":"OFFLINE","checked_at":utcnow().isoformat(),"http_status":resp.status_code,"reason":"API javobi yaroqsiz" if resp.status_code==200 else "API xatosi"}
+                            COOLDOWN[model]=time.time()+300
+                            if resp.status_code in (401,403,429):
+                                EXPLABS_RETRY_UNTIL=time.time()+300
+                                break
+                        except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError):
+                            COOLDOWN[model]=time.time()+120
+                            EXPLABS_PROBE_HISTORY[model]={"status":"OFFLINE","checked_at":utcnow().isoformat(),"reason":"Tarmoq yoki javob formati xatosi"}
+                            continue
                 except asyncio.CancelledError:
                     if model:COOLDOWN[model]=time.time()+120
                     raise
@@ -3105,7 +3128,15 @@ class FreeProviderControl(BaseModel):
 
 @app.post("/api/ai-providers/control")
 async def free_provider_control(body:FreeProviderControl):
-    if not pro_pilot.control(body.provider,body.enabled):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        row=next((p for p in pro_pilot.providers() if p["id"]==body.provider),None)
+        if not row or not row["eligible"]:raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
+        saved={**AI_SETTINGS.get("external_enabled",{}),body.provider:body.enabled}
+        updated={**AI_SETTINGS,"external_enabled":saved}
+        await asyncio.to_thread(persist_settings,updated)
+        AI_SETTINGS.update(updated)
+        pro_pilot.control(body.provider,body.enabled)
     return {"ok":True,"providers":pro_pilot.providers()}
 
 @app.get("/api/research-backtest")
@@ -3187,10 +3218,60 @@ async def change_timeframe(body:TimeframeControl):
             await asyncio.to_thread(persist,body.symbol)
         return {"ok":True,"strategy_timeframes":configured_timeframes(state)}
 
+class ExperientialModelControl(BaseModel):
+    model:str=Field(min_length=1,max_length=200)
+    enabled:StrictBool
+
+@app.post("/api/ai-models/control")
+async def experiential_model_control(body:ExperientialModelControl):
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        if not any(r["id"]==body.model and r["free"] and r["text"] for r in CATALOG["models"]):
+            raise HTTPException(400,"Faqat katalogdagi bepul matnli model")
+        disabled=set(AI_SETTINGS.get("disabled_experiential",[]))
+        key=exp_model_key(body.model)
+        if body.enabled:disabled.discard(key)
+        else:disabled.add(key)
+        updated={**AI_SETTINGS,"disabled_experiential":sorted(disabled)}
+        await asyncio.to_thread(persist_settings,updated)
+        AI_SETTINGS.update(updated)
+    return {"ok":True}
+
+def experiential_model_rows(symbol):
+    rows=[]
+    attempts=STATES[symbol].get("model_attempts",{})
+    now=time.time()
+    for row in CATALOG["models"]:
+        mid=row["id"]
+        eligible=row["free"] and row["text"]
+        enabled=eligible and exp_model_enabled(mid)
+        probe=EXPLABS_PROBE_HISTORY.get(mid,{})
+        attempt=attempts.get(mid,{})
+        stamp=attempt.get("time",0) or 0
+        try:probe_time=dt.datetime.fromisoformat(probe.get("checked_at","")).timestamp()
+        except (ValueError,TypeError):probe_time=0
+        if stamp>=probe_time and stamp:
+            last={"status":"ONLINE" if attempt.get("status")=="OK" else attempt.get("status","READY"),"reason":attempt.get("reason"),"checked_at":dt.datetime.fromtimestamp(stamp,dt.timezone.utc).isoformat()}
+        else:last=probe
+        retry=max(0,math.ceil(max(COOLDOWN.get(mid,0),EXPLABS_RETRY_UNTIL)-now))
+        reason=""
+        if not eligible:status="BLOCKED_FREE_POLICY";reason="Bepul matnli model emas"
+        elif not enabled:status="OFF";reason="Qo‘lda o‘chirilgan"
+        elif not AI_SETTINGS["free"]:status="OFF";reason="Umumiy FREE rejimi OFF"
+        elif not EXPLABS:status="KEY_REQUIRED";reason="API kalit mavjud emas"
+        elif retry:status="COOLDOWN";reason=last.get("reason") or "Provayder vaqtincha cheklangan"
+        elif last.get("status")=="PENDING" and now-stamp<90:status="BUSY";reason="Javob kutilmoqda"
+        elif last.get("status")=="ONLINE":status="ONLINE";reason="Oxirgi muvaffaqiyatli javob"
+        elif last.get("status") in ("OFFLINE","UNAVAILABLE","ERROR","EMPTY","LIMITED","APPROVAL_REQUIRED","BLOCKED_FREE_POLICY"):status=last["status"];reason=last.get("reason") or "Oxirgi urinish muvaffaqiyatsiz"
+        else:status="READY";reason="Hali tasdiqlangan javob yo‘q"
+        if last.get("http_status"):reason+=" · HTTP "+str(last["http_status"])
+        rows.append({**row,"enabled":enabled,"eligible":eligible,"status":status,"reason":reason,"retry_seconds":retry if status=="COOLDOWN" else 0,"last_test":last})
+    return rows
+
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"external_providers":pro_pilot.providers(),"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":experiential_model_rows(symbol),"external_providers":pro_pilot.providers(),"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/ai-settings")
 async def read_ai_settings():
@@ -3223,7 +3304,7 @@ async def write_ai_settings(body:AIControl):
                         raise ValueError("cap")
             except Exception:
                 raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
-        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else [],"ai_mode":body.ai_mode}
+        updated={**AI_SETTINGS,"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else [],"ai_mode":body.ai_mode}
         await asyncio.to_thread(persist_settings,updated)
         AI_SETTINGS.update(updated)
         for symbol,state in STATES.items():

@@ -174,7 +174,19 @@ def providers():
         allowed=bool(key and permitted)
         enabled=allowed and ENABLED.get(pid,True)
         status="KEY_REQUIRED" if not key else "READY" if enabled else "OFF" if allowed else "BLOCKED_FREE_POLICY" if pid in SUPPORTED else "NOT_PORTED"
-        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":last_test_for(pid,model),"fallback_state":route_block(pid) if enabled else status,"retry_seconds":max(0,math.ceil(max(NEXT_CALL.get(provider_lane(pid),0),ROUTE_RETRY.get(pid,0))-time.monotonic()))})
+        last=last_test_for(pid,model)
+        block=route_block(pid) if enabled else None
+        display=block or (last.get("status","READY") if enabled and last else status)
+        reason=(last or {}).get("reason") or ""
+        code=(last or {}).get("http_status")
+        if not enabled:reason="Qo‘lda OFF" if allowed else "API kalit yoki bepul tarif tasdig‘i kerak"
+        elif block=="COOLDOWN":reason=reason or ("HTTP "+str(code) if code and code!=200 else "So‘rovlar oralig‘i / vaqtinchalik cheklov")
+        elif block=="BUSY":reason="So‘rov bajarilmoqda"
+        elif block in ("LOCAL_REQUEST_CAP","LOCAL_TOKEN_CAP"):reason="Mahalliy kunlik limit"
+        elif code and code!=200:reason=reason or ("API HTTP "+str(code))
+        elif display=="ONLINE":reason="Oxirgi muvaffaqiyatli javob"
+        elif display=="READY":reason="Hali sinalmagan"
+        out.append({"id":pid,"label":label,"model":model,"status":status,"configured":bool(key),"enabled":enabled,"eligible":allowed,"last_test":last,"display_status":display,"reason":reason,"fallback_state":block if enabled else status,"retry_seconds":max(0,math.ceil(max(NEXT_CALL.get(provider_lane(pid),0),ROUTE_RETRY.get(pid,0))-time.monotonic()))})
     return out
 
 def control(pid,enabled):
@@ -270,6 +282,9 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         return None
     finally:
         IN_FLIGHT.discard(lane)
+        if pid in RESULTS:
+            RESULTS[pid].setdefault("model",model)
+            RESULTS[pid]["checked_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
         if attempted:await record_usage(pid,day,status,tokens)
 
 async def first_external(client,messages,max_tokens=1500,max_attempts=4,deadline=None):
