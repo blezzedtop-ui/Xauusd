@@ -550,7 +550,7 @@ assert '"history_limit":2000,"history_source"' in app_text
 print("Trendline 2000-candle history: overlap merge, cap, global geometry and last-400 local scope passed.")
 
 # Live display is isolated from signal and execution data.
-live_ns={"LIVE_SECONDS":{"BTC/USD":{},"XAU/USD":{}}, "math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
+live_ns={"live_provider":lambda symbol:"twelve","LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_SECONDS":{"BTC/USD":{},"XAU/USD":{}}, "math":math,"LIVE_QUOTES":{},"LIVE_MINUTES":{"BTC/USD":{},"XAU/USD":{}},"LIVE_STATUS":{"BTC/USD":"CONNECTING","XAU/USD":"CONNECTING"},"TIMEFRAMES":{"M30":("30min",1800),"M5":("5min",300)},"gold_session_open":lambda t:False}
 live_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("record_live_tick","live_chart_snapshot","live_feed_status","record_live_second")]
 exec(compile(ast.Module(body=live_nodes,type_ignores=[]),"live_chart","exec"),live_ns)
 record=live_ns["record_live_tick"];snapshot=live_ns["live_chart_snapshot"]
@@ -573,7 +573,7 @@ assert "async def strategy_chart_live" in app_text
 print("Live chart display: real tick OHLC, countdown, stale rejection, closed market and immutable closed candles passed.")
 
 # Real-time health telemetry distinguishes continuing updates from repeated/stale ticks.
-health_ns={"LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_QUOTES":{},"LIVE_STATUS":{"BTC/USD":"STREAMING","XAU/USD":"CONNECTING"},"gold_session_open":lambda t:False}
+health_ns={"live_provider":lambda symbol:"twelve","LIVE_METRICS":{"BTC/USD":{},"XAU/USD":{}},"LIVE_QUOTES":{},"LIVE_STATUS":{"BTC/USD":"STREAMING","XAU/USD":"CONNECTING"},"gold_session_open":lambda t:False}
 health_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("observe_live_tick","live_health_window","live_feed_status")]
 exec(compile(ast.Module(body=health_nodes,type_ignores=[]),"health","exec"),health_ns)
 observe=health_ns["observe_live_tick"];health=health_ns["live_health_window"]
