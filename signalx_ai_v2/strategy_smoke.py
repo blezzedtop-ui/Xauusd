@@ -868,3 +868,33 @@ assert '"M5":5000,"M15":3000,"M30":3000,"H1":1500,"H4":1500,"D1":1000' in app_te
 assert 'local_start=0 if global_scope else max(0,n-2000)' in app_text
 assert len(merge_history([],long_rows,5000))==2300
 print("Expanded shared history limits and causal strategy windows passed.")
+
+# Independent fixed-size paper orders: mixed sides, no daily/loss/position cap,
+# restart-safe dedupe, intact SL/TP, and manual controls.
+import datetime as paper_dt
+paper_state={"position":None,"pending":None,"balance":9000.0,"day":"1970-01-01","day_start":10000.0,"day_trades":3,"halted":False,"last_bar":0,"journal":[]}
+paper_keys=("ict","technical","classic","trendline","fibonacci","ob","snr","views")
+paper_auto={"enabled":True,"strategies":{k:True for k in paper_keys}}
+paper_ns={"STATES":{"XAU/USD":paper_state},"dt":paper_dt,"math":math,"time":type("Clock",(),{"time":staticmethod(lambda:10600)})(),"PAPER_LOT":.01,"PAPER_XAU_CONTRACT_OZ":100.0,"AUTO_SETTINGS":paper_auto,
+          "analysis_enabled":lambda symbol:True,"advance_trials":lambda *args:None,"paper_feed_ready":lambda *args:True,
+          "entry":lambda state,kind,**kw:state["journal"].append({"kind":kind,**kw})}
+paper_names={"paper_book","cancel_paper_pending","queue_paper_signal","auto_allowed","advance","structural_exit"}
+paper_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in paper_names]
+exec(compile(ast.Module(body=paper_nodes,type_ignores=[]),"paper_independent","exec"),paper_ns)
+queue=paper_ns["queue_paper_signal"]
+for i,k in enumerate(paper_keys):
+    buy=i%2==0;setup={"signal":"BUY" if buy else "SELL","ai_approved":True,"candle_close":9900,"levels":{"sl":90 if buy else 110,"tp1":110 if buy else 90,"tp2":120 if buy else 80}}
+    assert queue(paper_state,k,setup,"M5",10001)
+    assert not queue(paper_state,k,setup,"M5",10001)
+assert len(paper_state["paper_pending"])==8
+paper_ns["advance"]([10200,100,102,98,100],"XAU/USD")
+assert len(paper_state["paper_positions"])==8 and not paper_state["paper_pending"]
+assert {p["side"] for p in paper_state["paper_positions"]}=={"BUY","SELL"}
+assert all(p["lot"]==.01 and p["units"]==1 for p in paper_state["paper_positions"])
+assert paper_state["day_trades"]==11
+paper_ns["advance"]([10500,100,111,89,100],"XAU/USD")
+assert len(paper_state["paper_positions"])==0
+assert len([j for j in paper_state["journal"] if j["kind"]=="SL"])==8
+paper_auto["enabled"]=False
+assert not queue(paper_state,"ict",{"signal":"BUY","ai_approved":True,"candle_close":10800,"levels":{"sl":90,"tp1":110,"tp2":120}},"M5",10801)
+print("Eight independent fixed 0.01 lot paper entries, mixed directions, duplicate and exit checks passed.")
