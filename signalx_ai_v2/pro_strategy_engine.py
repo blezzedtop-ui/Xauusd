@@ -54,7 +54,7 @@ def plan(result, data, side, structural=False):
     return {"entry":e,"sl":sl,"tp1":t1,"tp2":t2,"rr_tp1":abs(t1-e)/risk,"rr_tp2":abs(t2-e)/risk}
 
 TRENDLINE_VERSION="active-trendline-v2"
-TECHNICAL_VERSION="technical-breakout-retest-v3"
+TECHNICAL_VERSION="smart-technical-ai-v4"
 def engine_for(key):
     return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else CLASSIC_VERSION if key=="classic" else VERSION
 
@@ -901,6 +901,130 @@ def classic_trade(tf):
     raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart Classic AI · {event} · {score}/100 · AI tasdig‘i kutilmoqda")
     return raw,lv,m5
 
+def technical_momentum(data):
+    ind=technical_indicators(data)
+    if not ind:return {}
+    cl=[x["close"] for x in data]
+    mac=[technical_ema(cl[:i],12)-technical_ema(cl[:i],26) for i in range(26,len(cl)+1)]
+    sig=technical_ema(mac,9)
+    tr=plus=minus=0
+    for i,(a,b) in enumerate(zip(data,data[1:])):
+        u=b["high"]-a["high"];v=a["low"]-b["low"]
+        x=max(b["high"]-b["low"],abs(b["high"]-a["close"]),abs(b["low"]-a["close"]))
+        p=u if u>v and u>0 else 0;m=v if v>u and v>0 else 0
+        if i<14:tr+=x;plus+=p;minus+=m
+        else:tr+=x-tr/14;plus+=p-plus/14;minus+=m-minus/14
+    return dict(ind,plus_di=100*plus/tr if tr else 0,minus_di=100*minus/tr if tr else 0,macd=mac[-1],macd_signal=sig,macd_hist=mac[-1]-sig if sig is not None else None)
+
+def technical_channels(data):
+    if len(data)<20:return {}
+    c=[b["close"] for b in data[-20:]];mid=sum(c)/20;sd=math.sqrt(sum((v-mid)**2 for v in c)/20)
+    return {"bb_mid":mid,"bb_upper":mid+2*sd,"bb_lower":mid-2*sd,"bb_width":4*sd/mid if mid>0 else 0,
+            "dc_high":max(b["high"] for b in data[-20:]),"dc_low":min(b["low"] for b in data[-20:])}
+
+def technical_chart_context(rows,frame):
+    data=candles(rows,400);ctx={"frame":frame,"series":{},"zones":[],"squeezes":[],"events":[],"momentum":[]}
+    if len(data)<20:return ctx
+    cl=[x["close"] for x in data]
+    ctx.update(technical_channels(data),technical_momentum(data))
+    ctx.update({f"ema{n}":technical_ema(cl,n) for n in (20,50,200)})
+    widths=[];run=None
+    series={k:[] for k in ("bb_upper","bb_mid","bb_lower","dc_high","dc_low")}
+    for i in range(19,len(data)):
+        x=data[i];ch=technical_channels(data[:i+1])
+        for k in series:series[k].append([x["time"],ch[k]])
+        # Width percentile uses only preceding 100 completed widths.
+        prev=sorted(widths[-100:]);squeeze=len(prev)>=40 and ch["bb_width"]<=prev[int((len(prev)-1)*.2)]
+        if squeeze:
+            if run is None:run={"time":x["time"],"end":x["time"],"low":x["low"],"high":x["high"],"status":"ACTIVE"}
+            else:run.update(end=x["time"],low=min(run["low"],x["low"]),high=max(run["high"],x["high"]))
+        elif run:
+            run["status"]="ENDED";ctx["squeezes"].append(run);run=None
+        widths.append(ch["bb_width"])
+        if i>=29 and i>=len(data)-100:
+            m=technical_momentum(data[max(0,i-399):i+1])
+            ctx["momentum"].append({"time":x["time"],**m})
+        if i<30 or i<len(data)-120:continue
+        p=technical_channels(data[:i]);m=technical_indicators(data[:i]);at=m["atr"]
+        if at<=0:continue
+        side=1 if x["close"]>p["dc_high"]+.1*at else -1 if x["close"]<p["dc_low"]-.1*at else 0
+        if not side or (x["close"]-x["open"])*side<.5*at:continue
+        level=p["dc_high"] if side==1 else p["dc_low"];lo,hi=level-.2*at,level+.2*at
+        z={"side":"BUY" if side==1 else "SELL","low":lo,"high":hi,"price":level,"time":x["time"],"status":"FRESH"}
+        for y in data[i+1:]:
+            if (y["close"]-level)*side<-.2*at:z.update(status="INVALID",end=y["time"]);break
+            if z["status"]=="FRESH" and y["low"]<=hi and y["high"]>=lo:z.update(status="RETESTED",retest_time=y["time"])
+        ctx["events"].append(z)
+    if run:ctx["squeezes"].append(run)
+    ctx["series"]=series;ctx["squeezes"]=ctx["squeezes"][-8:];ctx["events"]=ctx["events"][-10:]
+    ctx["zones"]=snr_chart_context(rows,frame)["zones"]
+    return ctx
+
+def technical_v4(tf):
+    raw={"signal":"WAIT","reason":"Technical V4: yopilgan M5/M15/H1/H4 tarix yetarli emas","score":0,"checks":{}}
+    lv={};base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    ts=base[-1][0]+300
+    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],400) for f,sec in TECH_FRAMES.items()}
+    m5,m15=data["M5"],data["M15"]
+    if any(len(data[f])<(220 if f in ("H1","H4") else 60) for f in TECH_FRAMES):return raw,lv,m5
+    if any(ts-(data[f][-1]["time"]+sec)>=sec for f,sec in TECH_FRAMES.items()):
+        raw["reason"]="Technical V4: timeframe eskirgan";return raw,lv,m5
+    if any(y["time"]-x["time"]!=300 for x,y in zip(m5[-16:-1],m5[-15:])):
+        raw["reason"]="Technical V4: M5 history gap";return raw,lv,m5
+    biases=[]
+    for f in ("H4","H1"):
+        c=[x["close"] for x in data[f]];a,b=technical_ema(c,50),technical_ema(c,200)
+        biases.append(1 if c[-1]>a>b and a>technical_ema(c[:-5],50) else -1 if c[-1]<a<b and a<technical_ema(c[:-5],50) else 0)
+        lv.update({f.lower()+"_ema50":a,f.lower()+"_ema200":b})
+    d=biases[0];lv.update(h4_bias="BUY" if d==1 else "SELL" if d==-1 else "WAIT",h1_bias="BUY" if biases[1]==1 else "SELL" if biases[1]==-1 else "WAIT")
+    if not d or d!=biases[1]:raw["reason"]="Technical V4: H4/H1 trend mos emas";return raw,lv,m5
+    c=[x["close"] for x in m15];e20,e50=technical_ema(c,20),technical_ema(c,50)
+    mid=technical_momentum(m15);ind=technical_momentum(m5);a,ma=ind["atr"],mid["atr"];x=m5[-1];close=x["close"]
+    e5=technical_ema([y["close"] for y in m5],20)
+    lv.update(direction="BUY" if d==1 else "SELL",ema20=e20,ema50=e50,ema_low=min(e20,e50),ema_high=max(e20,e50),adx=mid["adx"],rsi=ind["rsi"],atr=a,plus_di=mid["plus_di"],minus_di=mid["minus_di"],macd_hist=ind["macd_hist"],quality_score=20)
+    if a<=0 or ma<=0:return raw,lv,m5
+    ema_ok=(e20-e50)*d>0 and (close-e5)*d>0
+    rsi_ok=52<=ind["rsi"]<=70 if d==1 else 30<=ind["rsi"]<=48
+    macd_ok=ind["macd_hist"] is not None and ind["macd_hist"]*d>0
+    adx_ok=mid["adx"]>=25 and (mid["plus_di"]-mid["minus_di"])*d>0
+    options=[]
+    for i in range(len(m15)-1,max(29,len(m15)-5),-1):
+        y=m15[i];prior=m15[i-20:i];p=technical_indicators(m15[:i]);ba=p["atr"]
+        if ba<=0:continue
+        level=max(z["high"] for z in prior) if d==1 else min(z["low"] for z in prior)
+        if (y["close"]-level)*d>=.1*ba and (y["close"]-y["open"])*d>=.5*ba and (prior[-1]["close"]-level)*d<=0:
+            options.append(("DONCHIAN_BREAKOUT",y["time"]+900,level-.2*ba,level+.2*ba,level))
+        # First pullback after a closed impulse leaves the EMA20/50 band.
+        cs=c[:i+1];ea,eb=technical_ema(cs,20),technical_ema(cs,50)
+        pa,pb=technical_ema(cs[:-1],20),technical_ema(cs[:-1],50)
+        if None in (ea,eb,pa,pb):continue
+        lo,hi=sorted((ea,eb));edge=hi if d==1 else lo;prev_edge=max(pa,pb) if d==1 else min(pa,pb)
+        if (ea-eb)*d>0 and (y["close"]-edge)*d>.2*ba and (prior[-1]["close"]-prev_edge)*d<=.2*ba and (y["close"]-y["open"])*d>=.4*ba:
+            options.append(("EMA_PULLBACK",y["time"]+900,lo,hi,edge))
+    candidates=[]
+    for event,known,lo,hi,level in options:
+        after=[y for y in m5 if y["time"]>=known]
+        if not after or after[0]["time"]!=known or len(after)>12:continue
+        touch=next((i for i,y in enumerate(after) if y["low"]<=hi and y["high"]>=lo),None)
+        invalid=any((y["close"]-(lo if d==1 else hi))*d<0 for y in after)
+        span=x["high"]-x["low"]
+        reject=span>0 and (close-x["open"])*d>=.25*a and (close-(x["low"] if d==1 else x["high"]))*d>=.65*span
+        # First touching bar must close back in the direction of the breakout.
+        confirmed=touch==len(after)-1 and not invalid and reject and (close-level)*d>0
+        sl=(min(x["low"],level) if d==1 else max(x["high"],level))-.2*a*d;risk=(close-sl)*d
+        vol=.5*a<=risk<=2.5*a and span<=2.5*a and abs(close-level)<=1.5*a
+        score=20+15*ema_ok+20+10*rsi_ok+10*macd_ok+10*adx_ok+5*vol+10*confirmed
+        candidates.append((confirmed,score,known,event,lo,hi,level,sl,risk,vol))
+    if not candidates:raw["reason"]="Technical V4: breakout yoki EMA pullback kutilmoqda";return raw,lv,m5
+    confirmed,score,known,event,lo,hi,level,sl,risk,vol=max(candidates,key=lambda z:z[:3])
+    lv.update(trade_event=event,setup_low=lo,setup_high=hi,breakout_level=level,breakout_time=known-900,quality_score=score)
+    raw.update(score=score,checks={"htf":True,"ema":ema_ok,"setup":True,"rsi":rsi_ok,"macd":macd_ok,"adx_di":adx_ok,"atr":vol,"first_retest":confirmed},reason=f"Technical V4 · {event} · {score}/100 · tasdiq kutilmoqda")
+    if not (confirmed and ema_ok and rsi_ok and adx_ok and vol and score>=84):return raw,lv,m5
+    lv["retest_time"]=x["time"]
+    raw.update(signal="BUY" if d==1 else "SELL",entry=close,stop_loss=sl,take_profit=[close+d*risk,close+2*d*risk],reason=f"Technical V4 · {event} · {score}/100 · AI tasdig‘i kutilmoqda")
+    return raw,lv,m5
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -927,7 +1051,7 @@ def evaluate(key,tf,frame):
         raw,lv,d=fibonacci_hybrid(tf)
         return result(raw,lv,d)
     if key=="technical":
-        raw,lv,d=technical_v3(tf)
+        raw,lv,d=technical_v4(tf)
         return result(raw,lv,d)
     if key=="ict":
         # The original PRO module is explicitly M30 -> M5, not arbitrary TF.
