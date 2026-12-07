@@ -326,7 +326,7 @@ def fibonacci_hybrid(tf):
     m5_source=tf.get("M5",[])
     if not m5_source:return raw,lv,[]
     ts=m5_source[-1][0]+300
-    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],400) for f,sec in FIB_FRAMES.items()}
+    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],2000) for f,sec in FIB_FRAMES.items()}
     m5,m15=data["M5"],data["M15"]
     if any(len(data[f])<60 for f in FIB_FRAMES):return raw,lv,m5
     if any(ts-(data[f][-1]["time"]+sec)>=sec for f,sec in FIB_FRAMES.items()):
@@ -515,17 +515,17 @@ def ob_trade(tf):
     base=tf.get("M5",[])
     if not base:return raw,lv,[]
     ts=base[-1][0]+300
-    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FIB_FRAMES.items()}
-    m5=candles(rows["M5"],400)
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-3000:] for f,sec in FIB_FRAMES.items()}
+    m5=candles(rows["M5"],3000)
     if any(len(rows[f])<60 for f in FIB_FRAMES):return raw,lv,m5
     if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in FIB_FRAMES.items()):
         raw["reason"]="Smart OB AI: timeframe ma’lumotlari eskirgan";return raw,lv,m5
-    b1,b4=(fib_bias(candles(rows[f],400)) for f in ("H1","H4"))
+    b1,b4=(fib_bias(candles(rows[f],3000)) for f in ("H1","H4"))
     lv.update(h1_bias="BUY" if b1==1 else "SELL" if b1==-1 else "WAIT",h4_bias="BUY" if b4==1 else "SELL" if b4==-1 else "WAIT")
     if not b1 or b1!=b4:
         raw["reason"]="Smart OB AI: H1/H4 strukturasi mos emas";return raw,lv,m5
     d=b1;side="BUY" if d==1 else "SELL"
-    candidates=[z for z in ob_zones(rows["M15"],"M15") if z["side"]==side and z["status"] in ("FRESH","MITIGATED")]
+    candidates=[z for z in ob_zones(rows["M15"],"M15",3000) if z["side"]==side and z["status"] in ("FRESH","MITIGATED")]
     if not candidates:
         raw["reason"]="Smart OB AI: trendga mos tasdiqlangan M15 OB yo‘q";return raw,lv,m5
     # Evaluate only zones whose full first-retest history is observable in M5.
@@ -639,17 +639,17 @@ def snr_trade(tf):
     lv={};base=tf.get("M5",[])
     if not base:return raw,lv,[]
     ts=base[-1][0]+300
-    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FIB_FRAMES.items()}
-    m5=candles(rows["M5"],400)
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-3000:] for f,sec in FIB_FRAMES.items()}
+    m5=candles(rows["M5"],3000)
     if any(len(rows[f])<60 for f in FIB_FRAMES):return raw,lv,m5
     if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in FIB_FRAMES.items()):
         raw["reason"]="Smart SNR AI: timeframe eskirgan";return raw,lv,m5
-    b1,b4=(fib_bias(candles(rows[f],400)) for f in ("H1","H4"))
+    b1,b4=(fib_bias(candles(rows[f],3000)) for f in ("H1","H4"))
     lv.update(h1_bias="BUY" if b1==1 else "SELL" if b1==-1 else "WAIT",h4_bias="BUY" if b4==1 else "SELL" if b4==-1 else "WAIT")
     if not b1 or b1!=b4:raw["reason"]="Smart SNR AI: H1/H4 trend mos emas";return raw,lv,m5
     d=b1;side="BUY" if d==1 else "SELL"
-    zones=snr_zones(rows["M15"],"M15")
-    ob=ob_zones(rows["M15"],"M15")
+    zones=snr_zones(rows["M15"],"M15",3000)
+    ob=ob_zones(rows["M15"],"M15",3000)
     fib=fibonacci_chart_context(rows["M15"],"M15")["levels"]
     options=[]
     for z in zones:
@@ -811,8 +811,8 @@ def classic_trade(tf):
     lv={};base=tf.get("M5",[])
     if not base:return raw,lv,[]
     ts=base[-1][0]+300
-    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in TECH_FRAMES.items()}
-    m5=candles(rows["M5"],400);m15=candles(rows["M15"],400)
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-2000:] for f,sec in TECH_FRAMES.items()}
+    m5=candles(rows["M5"],2000);m15=candles(rows["M15"],2000)
     if any(len(rows[f])<(220 if f in ("H1","H4") else 60) for f in TECH_FRAMES):return raw,lv,m5
     if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in TECH_FRAMES.items()):
         raw["reason"]="Smart Classic AI: timeframe eskirgan";return raw,lv,m5
@@ -970,7 +970,7 @@ def technical_v4(tf):
     lv={};base=tf.get("M5",[])
     if not base:return raw,lv,[]
     ts=base[-1][0]+300
-    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],400) for f,sec in TECH_FRAMES.items()}
+    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],2000) for f,sec in TECH_FRAMES.items()}
     m5,m15=data["M5"],data["M15"]
     if any(len(data[f])<(220 if f in ("H1","H4") else 60) for f in TECH_FRAMES):return raw,lv,m5
     if any(ts-(data[f][-1]["time"]+sec)>=sec for f,sec in TECH_FRAMES.items()):
