@@ -251,12 +251,12 @@ function draw(p,L){
        if(!classicOptions[f])continue;
        for(const k of ['P','R1','R2','R3','S1','S2','S3']){
          const color=k==='P'?chartColors.gold:k.startsWith('R')?chartColors.red:chartColors.green;
-         line(pv[k],f+' '+k,color);
+         line(pv[k],f+' '+k+' · '+new Date(pv.source_time*1000).toISOString().slice(0,10),color);
        }
      }
      if(classicOptions.ema&&finite(c.ema20)&&finite(c.ema50)){
        const color=c.ema20>=c.ema50?chartColors.green:chartColors.red;
-       zone(Math.min(c.ema20,c.ema50),Math.max(c.ema20,c.ema50),'EMA 20/50 · current band',color,c.ema20>=c.ema50?'#30d59a18':'#ed6a7018',latest);
+       zone(Math.min(c.ema20,c.ema50),Math.max(c.ema20,c.ema50),'EMA 20/50 · current band',color,c.ema20>=c.ema50?'#30d59a18':'#ed6a7018',bars.at(-2)?.time||latest);
      }
      if(classicOptions.zones){
        for(const z of c.zones||[]){

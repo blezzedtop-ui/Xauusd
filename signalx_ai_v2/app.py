@@ -2561,9 +2561,29 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         pivots={}
         for f in ("D1","W1","MN1"):
             source=feed if f==frame else display_source(symbol,f)
-            if not source.get("bars") and f!=frame:
-                source=await display_history(symbol,f)
+            if f!=frame and (not source.get("bars") or time.time()-source.get("close",0)>TIMEFRAMES[f][1]+3600):
+                source=await display_history(symbol,f) or source
             pivots[f]=source.get("bars",[])
+        # Coinbase daily UTC bars can construct complete weekly/monthly pivots.
+        # Missing days are never filled; only completed calendar periods qualify.
+        if symbol=="BTC/USD" and pivots.get("D1"):
+            today=dt.datetime.now(dt.timezone.utc).date()
+            grouped={}
+            for f in ("W1","MN1"):
+                if pivots.get(f):continue
+                grouped.clear()
+                for row in pivots["D1"]:
+                    date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
+                    start=date-dt.timedelta(days=date.weekday()) if f=="W1" else date.replace(day=1)
+                    grouped.setdefault(start,{})[date]=row
+                result=[]
+                for start,days in sorted(grouped.items()):
+                    end=start+dt.timedelta(days=7) if f=="W1" else start.replace(year=start.year+(start.month==12),month=start.month%12+1)
+                    expected=(end-start).days
+                    if end>today or len(days)!=expected:continue
+                    rr=[days[start+dt.timedelta(days=i)] for i in range(expected)]
+                    result.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
+                if result:pivots[f]=result
         classic_context=pro_strategy_engine.classic_chart_context(feed.get("bars",[]),frame,pivots)
     snr_context={}
     if strategy=="snr":
