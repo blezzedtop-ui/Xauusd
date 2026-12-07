@@ -104,7 +104,7 @@ IDS = {"XAU/USD": 1}
 LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
-TRENDLINE_HISTORY_LIMIT=2000
+TRENDLINE_HISTORY_LIMIT=5000
 TRENDLINE_HISTORY_RETRY={}
 BASE_CACHE = {}
 MARKET_RETRY_UNTIL=0.0
@@ -368,7 +368,7 @@ def schedule_research(symbol,tf,configured):
     old=RESEARCH_RESULTS.get(symbol,{})
     task=RESEARCH_TASKS.get(symbol)
     if task and not task.done():return
-    if old.get("config")==cfg and old.get("version")=="research-trendline-v5-v6" and now-old.get("generated_ts",0)<86400:return
+    if old.get("config")==cfg and old.get("version")=="research-expanded-history-v1" and now-old.get("generated_ts",0)<86400:return
     attempt=RESEARCH_ATTEMPTS.get(symbol)
     if attempt and attempt[0]==signature and now-attempt[1]<3600:return
     RESEARCH_ATTEMPTS[symbol]=(signature,now)
@@ -376,7 +376,7 @@ def schedule_research(symbol,tf,configured):
     async def run():
         try:
             result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set,trendline_v5)
-            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-trendline-v5-v6")
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-expanded-history-v1")
             await asyncio.to_thread(persist_research,symbol,result)
             RESEARCH_RESULTS[symbol]=result
         except Exception as exc:
@@ -536,8 +536,11 @@ async def candles(client,symbol):
 
 async def twelve_candles(client, symbol):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
+    previous=BASE_CACHE.get(symbol)
+    previous_rows=previous[1] if previous else []
+    incremental=len(previous_rows)>=4900 and 0<=time.time()-previous_rows[-1][0]<120*300
     r = await twelve_history(client,{
-        "symbol": symbol, "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
+        "symbol": symbol, "interval": "5min", "outputsize": 128 if incremental else 5000, "timezone": "UTC", "apikey": MARKET})
     d = r.json()
     if r.status_code != 200 or not isinstance(d.get("values"), list):
         print("MARKET_HISTORY "+symbol+" M5 HTTP="+str(r.status_code)+" code="+str(d.get("code","unknown"))[:12],flush=True)
@@ -555,7 +558,8 @@ async def twelve_candles(client, symbol):
     out = [rows[t] for t in sorted(rows)]
     if len(out) < 100:
         raise ValueError("Not enough closed market candles")
-    return out
+    if incremental and out[-1][0]<previous_rows[-1][0]:return previous_rows
+    return merge_trendline_history(previous_rows,out,5000) if incremental else out[-5000:]
 
 def aggregate(rows, sec):
     groups = {}
@@ -592,7 +596,8 @@ async def native_bars(client,symbol,frame,limit=400):
     key=(symbol,frame) if limit==400 else (symbol,frame,limit)
     old=TF_CACHE.get(key)
     if old and old[0]==bucket:return old[1:]
-    resp=await twelve_history(client,{"symbol":symbol,"interval":interval,"outputsize":limit,"timezone":"UTC","apikey":MARKET})
+    incremental=bool(old and len(old[1])>=max(128,limit-2) and 0<=now-old[2]<120*seconds)
+    resp=await twelve_history(client,{"symbol":symbol,"interval":interval,"outputsize":128 if incremental else limit,"timezone":"UTC","apikey":MARKET})
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
         print("MARKET_HISTORY "+symbol+" "+frame+" HTTP="+str(resp.status_code)+" code="+str(data.get("code","unknown"))[:12],flush=True)
@@ -626,6 +631,9 @@ async def native_bars(client,symbol,frame,limit=400):
     ordered=[by_time[t] for t in sorted(by_time)]
     if len(ordered)<24:raise ValueError("Not enough closed timeframe candles")
     rows=[x[0] for x in ordered];close_ts=ordered[-1][1]
+    if incremental:
+        if close_ts<old[2]:return old[1:]
+        rows=merge_trendline_history(old[1],rows,limit)
     TF_CACHE[key]=(bucket,rows,close_ts)
     return rows,close_ts
 
@@ -638,13 +646,19 @@ async def timeframe_data(client,symbol,base,frames):
     for frame in sorted(frames|{"M15","H1","H4"},key=lambda k:TIMEFRAMES[k][1]):
         if frame=="M5":continue
         seconds=TIMEFRAMES[frame][1]
-        # Reuse the existing M5 feed whenever it has enough complete bars.
+        # Shared history, large enough for every strategy; no duplicate strategy requests.
+        target={"M1":2000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000}.get(frame,400)
         agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
-        if len(agg)>= max(220 if frame in ("H1","H4") else 24,120 if frame=="M30" else 60 if frame=="M15" else 24):
-            tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
+        if len(agg)>=target:
+            tf[frame]=agg[-target:];ends[frame]=agg[-1][0]+seconds
         else:
-            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
-            except (ValueError,httpx.HTTPError,KeyError,TypeError):continue
+            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame,target)
+            except (ValueError,httpx.HTTPError,KeyError,TypeError):
+                cached=TF_CACHE.get((symbol,frame,target)) or TF_CACHE.get((symbol,frame))
+                if cached and cached[1] and (not agg or cached[2]>=agg[-1][0]+seconds):
+                    tf[frame],ends[frame]=cached[1],cached[2]
+                elif agg:tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
+                else:continue
     # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
     DISPLAY_CANDLE_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
     return tf,ends
@@ -668,7 +682,7 @@ async def refresh_trendline_history(client,symbol,state,tf,ends,configured):
     old=state.get("trendline_chart_feed",{})
     if old.get("frame")!=frame:old={}
     key=(symbol,frame);now=time.monotonic()
-    # The M5 direct market feed already contains up to 2400 observations.
+    # The M5 direct market feed requests up to 5000 observations.
     native=[];native_close=None
     if frame=="M5" and short:
         native,native_close=short,close
@@ -1309,7 +1323,7 @@ async def tick(symbol):
                 if cached and cached[0]==base_bucket:rows=cached[1]
                 else:
                     # Reuse the display history request if it has a genuinely recent official M5 close.
-                    shared=TF_CACHE.get((symbol,"M5",2400 if symbol=="XAU/USD" else 2000))
+                    shared=TF_CACHE.get((symbol,"M5",5000 if symbol=="XAU/USD" else 2000))
                     if shared and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
                     else:rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
@@ -1335,7 +1349,7 @@ async def tick(symbol):
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,closed_tf,closed_ends,cfg)
-                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg,symbol,trend_feed)
+                        STATE["strategies"]=await asyncio.to_thread(historical_strategies,closed_tf,closed_ends,cfg,symbol,trend_feed)
                         update_technical_views(STATE,closed_tf,closed_ends)
                         schedule_research(symbol,closed_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1357,7 +1371,7 @@ async def tick(symbol):
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,stale_tf,stale_ends,cfg)
-                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg,symbol,trend_feed)
+                        STATE["strategies"]=await asyncio.to_thread(historical_strategies,stale_tf,stale_ends,cfg,symbol,trend_feed)
                         update_technical_views(STATE,stale_tf,stale_ends)
                         schedule_research(symbol,stale_tf,cfg)
                         STATE["chart_stale_base"]=rows[-1][0]
@@ -1397,7 +1411,7 @@ async def tick(symbol):
                     long_history=key=="trendline" and trend_feed.get("frame")==frame and bool(trend_feed.get("bars"))
                     source_tf,source_ends=({**tf,frame:trend_feed["bars"]},{**ends,frame:trend_feed["close"]}) if long_history else (tf,ends)
                     # Never reissue an already scanned signal just because older history arrived.
-                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==source_ends.get(frame) else strategy_snapshot(key,frame,source_tf,source_ends,symbol)
+                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==source_ends.get(frame) else await asyncio.to_thread(strategy_snapshot,key,frame,source_tf,source_ends,symbol)
                     if (frame not in fs and not long_history) or frame not in source_ends:
                         strategies[key]=setup;continue
                     close_ts=source_ends[frame]
@@ -2339,7 +2353,8 @@ def trend_unit(rows):
     return sum(max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])) for a,b in zip(rows[-15:-1],rows[-14:]))/14
 
 def trend_visual_context(rows,symbol,frame):
-    rows=rows[-2000:]
+    limit={"M5":5000,"M15":3000,"M30":3000,"H1":1500,"H4":1500,"D1":1000}.get(frame,2000)
+    rows=rows[-limit:]
     if len(rows)<24:return {"frame":frame,"lines":[],"old":[],"count":len(rows)}
     # Cache exact closed history only. Do not call AI to draw chart geometry.
     key=(symbol,frame,rows[0][0],rows[-1][0],len(rows),tuple(rows[-1]))
@@ -2378,7 +2393,8 @@ def trendline_v5(tf,symbol):
     if not base:return result
     cutoff=base[-1][0]+300
     periods={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":90000}
-    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=cutoff][-2000 if f=="M5" else -400:] for f,sec in periods.items()}
+    limits={"M5":5000,"M15":3000,"M30":3000,"H1":1500,"H4":1500,"D1":1000}
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=cutoff][-limits[f]:] for f,sec in periods.items()}
     if any(len(rows[f])<(220 if f in ("H1","H4") else 50) for f in periods):return result
     if any(cutoff-(rows[f][-1][0]+sec)>=sec for f,sec in periods.items() if f!="D1") or cutoff-rows["D1"][-1][0]>4*86400:
         result["reason"]="Trendline V5: timeframe eskirgan";return result
@@ -2562,7 +2578,7 @@ def display_source(symbol,frame):
     if aggregate_source and 300<sec<=28800 and sec%300==0:
         rows=aggregate(aggregate_source,sec)
         if rows:choices.append({"bars":rows,"close":rows[-1][0]+sec,"source":"aggregate"})
-    for key in ((symbol,frame,2400 if symbol=="XAU/USD" else 2000),(symbol,frame)):
+    for key in ((symbol,frame,2400 if symbol=="XAU/USD" else 2000),(symbol,frame),*tuple(k for k in TF_CACHE if len(k)==3 and k[:2]==(symbol,frame))):
         native=TF_CACHE.get(key)
         if native and native[1]:choices.append({"bars":native[1],"close":native[2],"source":"native"})
     choices.append(DISPLAY_HISTORY.get((symbol,frame),{}))
@@ -2642,7 +2658,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     extended=s.get("trendline_chart_feed",{})
     feed=await display_history(symbol,frame) or feed
     if not analysis_enabled(symbol):
-        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),"bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),"history_key":feed.get("history_key"),"history_limit":2000,"history_source":feed.get("source"),"ema":{},"setup":{"candidate":"WAIT","signal":"WAIT","reason":"Analysis OFF","levels":{}},"history":[],"outcomes":[],"ict_context":{},"fib_context":{},"ob_context":{},"snr_context":{},"classic_context":{},"analysis_timeframe":analysis_frame,"halted":s.get("halted",False),"source":s.get("market_source","Twelve Data"),"note":"Analysis OFF","analysis_enabled":False},headers={"Cache-Control":"no-store"})
+        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),"bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),"history_key":feed.get("history_key"),"history_limit":5000 if strategy=="trendline" and frame=="M5" else 2000,"history_source":feed.get("source"),"ema":{},"setup":{"candidate":"WAIT","signal":"WAIT","reason":"Analysis OFF","levels":{}},"history":[],"outcomes":[],"ict_context":{},"fib_context":{},"ob_context":{},"snr_context":{},"classic_context":{},"analysis_timeframe":analysis_frame,"halted":s.get("halted",False),"source":s.get("market_source","Twelve Data"),"note":"Analysis OFF","analysis_enabled":False},headers={"Cache-Control":"no-store"})
     setup=s.get("strategies",{}).get(strategy,{})
     if strategy=="chart" or setup.get("timeframe")!=analysis_frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     if strategy=="classic" and not setup:
@@ -2701,7 +2717,7 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     outcomes=[{"time":e["candle_time"],"kind":e["kind"]+" HIT","side":e.get("side")} for e in s.get("journal",[]) if e.get("kind") in ("TP","SL") and isinstance(e.get("candle_time"),(int,float)) and (strategy=="chart" or (strategy in e.get("strategies",[]) and e.get("timeframes",{}).get(strategy)==analysis_frame))]
     return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
         "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
-        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
+        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":5000 if strategy=="trendline" and frame=="M5" else 2000,"history_source":feed.get("source"),
         "ema":({str(n):[[b[0],pro_strategy_engine.technical_ema([x[4] for x in feed["bars"][max(0,i-399):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n in (20,50,200)} if strategy in ("technical","classic") else {}),
         "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"fib_context":fib_context,"ob_context":ob_context,"snr_context":snr_context,"classic_context":classic_context,"technical_context":technical_context,"trend_context_v5":trend_context_v5,"analysis_timeframe":"M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") else frame,
         "halted":s.get("halted",False),"source":s.get("market_source","Twelve Data")+" closed OHLC","note":s.get("note","")},
