@@ -933,7 +933,7 @@ assert 'scans.get(key,{}).get("review_close")!=minute_close' in app_text
 assert 'if minute_ready and fresh and (is_new or changed):' in app_text
 assert 'frames={"M1"}' in app_text
 assert 'STATE.setdefault("minute_signal_ids",[])' in app_text
-assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5","ai_trade":"M5"}' in app_text
+assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5","ai_trade":"M5","master_trade":"M5"}' in app_text
 print("M1 AI review cadence with M5 entries and duplicate protection passed.")
 
 # Older pages must overlap and may never overwrite the newer observed prices.
@@ -988,3 +988,28 @@ with patch.dict(pro_pilot.os.environ,oneai_env,clear=True),patch.dict(pro_pilot.
     assert pro_pilot.control("oneai_qwen",True)
 assert '"disabled_experiential"' in app_text and '"external_enabled"' in app_text
 print("Per-model switches, alias deduplication, new free model discovery and status fixtures passed.")
+
+# Master Trade tests: real source final confirmations, model identity, no ninth source.
+master_names={"master_wait","master_trade_decision","ai_fusion_model_vote","trend_unit","strategy_consensus"}
+master_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in master_names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ("AI_FAMILIES","MASTER_TRADE_VERSION","MIN_AI_MODELS") for t in n.targets)]
+master_ns={"math":math}
+exec(compile(ast.Module(body=master_nodes,type_ignores=[]),"<master>","exec"),master_ns)
+bars=[[300*i,100,100.5,99.5,100] for i in range(1,31)]
+close=bars[-1][0]+300
+minute=close+60
+def master_source(side="BUY"):
+    return {"candle_close":close,"review_candle_close":minute,"ai_approved":True,"signal":side,"signal_origin":"TECHNICAL","ai_confirmations":4,"levels":{"entry":100,"sl":99 if side=="BUY" else 101,"tp1":101 if side=="BUY" else 99,"tp2":102 if side=="BUY" else 98}}
+vv=[{"model":str(i),"strategies":{"ict":"BUY","technical":"BUY"}} for i in range(4)]
+def decide(src,votes=vv,ready=True):
+    return master_ns["master_trade_decision"](src,votes,{"M5":bars},{"M5":close},minute,4,minute+1,ready)
+assert decide({"ict":master_source(),"technical":master_source()})["signal"]=="BUY"
+assert decide({"ict":master_source(),"ob":master_source(),"ai_trade":master_source()})["signal"]=="WAIT"
+assert decide({"ict":master_source(),"technical":master_source("SELL")})["signal"]=="WAIT"
+assert decide({"ict":master_source(),"technical":{**master_source(),"review_candle_close":minute-60}})["signal"]=="WAIT"
+assert decide({"ict":master_source(),"technical":master_source()},vv[:2])["signal"]=="WAIT"
+assert decide({"ict":master_source(),"technical":master_source()},ready=False)["signal"]=="WAIT"
+assert decide({"ict":master_source(),"technical":master_source()},vv+[{"model":"conflict","strategies":{"ict":"SELL","technical":"BUY"}}])["signal"]=="WAIT"
+sv=[{"model":str(i),"strategies":{"ict":"SELL","technical":"SELL"}} for i in range(4)]
+assert decide({"ict":master_source("SELL"),"technical":master_source("SELL")},sv)["signal"]=="SELL"
+assert "master_trade" not in master_ns["AI_FAMILIES"] and "ai_trade" not in master_ns["AI_FAMILIES"]
+print("Master Trade V1: mirrored final signals, source family, AI Trade exclusion, stale/conflict/low quorum and feed safety passed.")

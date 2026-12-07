@@ -233,6 +233,8 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn,
     start=base[0][0]+300;finish=base[-1][0]+300;split=int(start+(finish-start)*.6)
     output=[]
     for key,frame in configured.items():
+        if key=="master_trade":
+            output.append({"strategy":key,"timeframe":"M5","engine":"master-trade-v1","status":"insufficient","decision":"research_only","historical_ai":False,"reason":"Master Trade: tarixiy yakuniy AI manba ovozlari mavjud emas; faqat istiqboldagi paper natijalari"});continue
         if key=="ai_trade":
             output.append({"strategy":key,"timeframe":"M5","engine":"smart-ai-trade-v1","status":"insufficient","decision":"research_only","historical_ai":False,"reason":"AI Trade V1 uchun mustaqil causal multi-strategy replay va tarixiy AI ovozlari hali tasdiqlanmagan"});continue
         if key=="ict":
