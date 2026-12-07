@@ -935,3 +935,18 @@ assert 'frames={"M1"}' in app_text
 assert 'STATE.setdefault("minute_signal_ids",[])' in app_text
 assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5"}' in app_text
 print("M1 AI review cadence with M5 entries and duplicate protection passed.")
+
+# Older pages must overlap and may never overwrite the newer observed prices.
+archive_ns={"merge_trendline_history":merge_history}
+archive_node=next(n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name=="merge_older_page")
+exec(compile(ast.Module(body=[archive_node],type_ignores=[]),"archive_overlap","exec"),archive_ns)
+older_merge=archive_ns["merge_older_page"]
+current=[[t,10,12,9,11] for t in (300,600,900)]
+page=[[t,20,22,19,21] for t in (0,300)]
+assert older_merge(current,page,5)==[page[0]]+current
+assert older_merge(current,[[0,20,22,19,21]],5)==current
+assert older_merge(current,page,3)==current
+assert 'params["end_date"]=history_end' in app_text
+assert "signalx_history_archive" in app_text
+assert "HISTORY_BACKFILL_NEXT=now+120" in app_text
+print("Persistent analysis history and overlapping page safety passed.")
