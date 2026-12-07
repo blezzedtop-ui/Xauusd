@@ -951,7 +951,15 @@ assert 'minute_close=ends.get("M1")' in app_text
 assert 'scans.get(key,{}).get("review_close")!=minute_close' in app_text
 assert 'if minute_ready and fresh and (is_new or changed):' in app_text
 assert 'frames={"M1"}' in app_text
-assert 'STATE.setdefault("minute_signal_ids",[])' in app_text
+assert 'state.setdefault("minute_signal_ids",[])' in app_text
+emit_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="emit_strategy_signal")
+emissions=[]
+emit_ns={"PAPER_LOT":.01,"remember_strategy_signal":lambda *a:None,
+         "entry":lambda *a,**kw:emissions.append(kw["signal_id"]),"queue_paper_signal":lambda *a:None}
+exec(compile(ast.Module(body=[emit_node],type_ignores=[]),"<dedupe>","exec"),emit_ns)
+memo={}
+for _ in range(2):emit_ns["emit_strategy_signal"](memo,"ict",{"signal":"BUY","candle_close":900,"reason":"fixture"},"M5",1000)
+assert emissions==["ict:M5:900:BUY"]
 assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5","ai_trade":"M5","master_trade":"M5"}' in app_text
 print("M1 AI review cadence with M5 entries and duplicate protection passed.")
 
@@ -1069,3 +1077,22 @@ assert not queue(demo_state,"trendline",plan,"M5",now)
 assert not queue({},"trendline",plan,"M5",1100)
 assert queue({},"trendline",{**plan,"ai_approved":True,"signal_origin":"TECHNICAL"},"M5",1100)
 print("Temporary paper bypass: valid setup only, no synthetic AI confirmation, duplicate and expiry safety passed.")
+
+# Technical demo must publish while M1 or AI provider replies are unavailable.
+preview_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="publish_technical_demo"]
+demo_env["SIGNALX_PAPER_TECHNICAL_UNTIL"]="1100"
+emitted=[]
+demo_ns.update(paper_feed_ready=lambda symbol,now: True,TIMEFRAMES={"M5":("5min",300)},
+               emit_strategy_signal=lambda state,key,setup,frame,now:emitted.append((key,setup["signal"])))
+exec(compile(ast.Module(body=preview_nodes,type_ignores=[]),"<paper-preview>","exec"),demo_ns)
+preview=demo_ns["publish_technical_demo"]
+p=dict(plan,reason="fixture")
+assert preview({},{"trendline":p},{"trendline":"M5"},{"M5":900},"XAU/USD",1000)==["trendline"]
+assert emitted==[("trendline","BUY")] and p["ai_approved"] is False
+assert not preview({},{"trendline":p},{"trendline":"M5"},{"M5":100},"XAU/USD",1000)
+assert not preview({},{"trendline":p},{"trendline":"M5"},{"M5":900},"XAU/USD",1100)
+demo_ns["paper_feed_ready"]=lambda symbol,now:False
+assert not preview({},{"trendline":p},{"trendline":"M5"},{"M5":900},"XAU/USD",1000)
+assert len(emitted)==1
+assert app_text.index("demo_signals=publish_technical_demo") < app_text.index("votes=await ai_votes(client,vote_fs")
+print("Early technical demo publication: live M5, no M1 or model dependency, strict quote and expiry guards.")

@@ -768,7 +768,7 @@ def configured_technical_frame(symbol):
 async def timeframe_data(client,symbol,base,frames):
     tf={"M5":base}
     ends={"M5":base[-1][0]+300}
-    for frame in sorted(frames|{"M15","H1","H4"},key=lambda k:TIMEFRAMES[k][1]):
+    for frame in sorted(frames|{"M15","H1","H4"},key=lambda k:(k=="M1",TIMEFRAMES[k][1])):
         if frame=="M5":continue
         seconds=TIMEFRAMES[frame][1]
         # Shared history, large enough for every strategy; no duplicate strategy requests.
@@ -1731,6 +1731,39 @@ def cached_strategy_snapshot(key,frame,tf,ends,symbol):
     DETERMINISTIC_SCAN_CACHE[cache_key]=(signature,json.dumps(setup,allow_nan=False))
     return setup
 
+def emit_strategy_signal(state,key,setup,frame,now):
+    # Shared by early demo publication and final AI results.
+    sid=f"{key}:{frame}:{int(setup['candle_close'])}:{setup['signal']}"
+    seen=state.setdefault("minute_signal_ids",[])
+    if sid in seen:return
+    remember_strategy_signal(state,key,setup)
+    entry(state,"SIGNAL",side=setup["signal"],reason=setup["reason"],strategies=[key],timeframes={key:frame},lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),signal_id=sid)
+    seen.append(sid);del seen[:-4000]
+    queue_paper_signal(state,key,setup,frame,now)
+
+
+def publish_technical_demo(state,setups,frames,closes,symbol,now):
+    if not paper_technical_only(now):return []
+    m5=closes.get("M5")
+    fresh_m5=bool(m5 and 0<=now-m5<600)
+    feed_ready=fresh_m5 and paper_feed_ready(symbol,now)
+    signals=[]
+    for key,setup in setups.items():
+        if key not in AI_FAMILIES:continue
+        setup["ai_confirmation_optional"]=True
+        setup["technical_candidate"]=setup.get("candidate","WAIT")
+        setup.update(signal="WAIT",ai_approved=False)
+        close=setup.get("candle_close")
+        frame=frames[key]
+        if not (feed_ready and close and 0<=now-close<max(600,min(TIMEFRAMES[frame][1],7200))):continue
+        if not technical_demo_candidate(key,setup,now):continue
+        setup.update(signal=setup["technical_candidate"],signal_origin="TECHNICAL_DEMO")
+        setup["reason"]+=" | DEMO · AI tasdig‘isiz"
+        emit_strategy_signal(state,key,setup,frame,now)
+        signals.append(key)
+    return signals
+
+
 async def tick(symbol):
     global STORE_OK
     if symbol not in STATES:return
@@ -1893,6 +1926,19 @@ async def tick(symbol):
                 STATE["strategies"]=strategies
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
+                demo_at=time.time()
+                if paper_technical_only(demo_at):
+                    # Publish the latest deterministic analysis before spend, retries or AI quorum.
+                    for key,setup in deterministic.items():strategies[key]=setup
+                    demo_signals=publish_technical_demo(STATE,deterministic,configured,ends,symbol,demo_at)
+                    demo_directions={strategies[k]["signal"] for k in demo_signals}
+                    STATE["signal"]=next(iter(demo_directions)) if len(demo_directions)==1 else "WAIT"
+                    STATE["note"]="DEMO · texnik tahlil yangilandi · "+(", ".join(STRATEGIES[k] for k in demo_signals) if demo_signals else "WAIT: yaroqli signal yo‘q")
+                    STATE["updated"]=utcnow().isoformat()
+                    await asyncio.to_thread(persist,symbol)
+                    print("TECHNICAL_DEMO_DONE "+json.dumps({"symbol":symbol,"m5_close":ends.get("M5"),"m1_ready":minute_ready,"strategies":{k:{"candidate":s.get("candidate","WAIT"),"signal":s.get("signal","WAIT"),"reason":s.get("reason","")[:160]} for k,s in deterministic.items()},"signals":demo_signals},separators=(",",":")),flush=True)
+                else:
+                    demo_signals=[]
                 if due:
                     # Review the latest fresh M1 close on the quote-budget cadence; M5 entry rules stay unchanged.
                     # Quota and provider cooldowns remain enforced inside ai_votes.
@@ -1902,7 +1948,7 @@ async def tick(symbol):
                         if key!="ai_trade" and setup["technical_candidate"]=="WAIT":setup["independent_plans"]=plans
                     STATE["votes"]=[]
                     STATE["ai_review"]={"status":"RUNNING","started":utcnow().isoformat(),"candle_close":minute_close,"strategy_candle_close":ends.get("M5"),"interval_seconds":AI_REVIEW_INTERVAL_SECONDS,"strategies":list(due)}
-                    STATE["note"]="AI mustaqil M1 tahlil · 8 manba + AI Trade konsensus"
+                    if not paper_technical_only(time.time()):STATE["note"]="AI mustaqil M1 tahlil · 8 manba + AI Trade konsensus"
                     await asyncio.to_thread(persist,symbol)
                     # All newly closed strategy contexts, even WAIT, go to AI.
                     payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in AI_FAMILIES}
@@ -1928,7 +1974,7 @@ async def tick(symbol):
                     answered=sum(bool(v.get("strategies")) for v in votes)
                     STATE["ai_review"].update(status="DONE" if answered else "NO_REPLY",finished=review_end,answered=answered,attempted=len(votes),note=STATE.get("model_coverage",{}).get("note",""))
                     remember_ai_snapshot(STATE,votes,review_end,{k:configured[k] for k in due})
-                    approved=[]
+                    approved=[k for k in demo_signals if k not in due and paper_technical_only(time.time())]
                     total=len(enabled_model_ids())
                     for key,setup in due.items():
                         side=setup["candidate"]
@@ -1936,6 +1982,7 @@ async def tick(symbol):
                         replies=[v.get("strategies",{}).get(key) for v in panel]
                         demo_mode=key in AI_FAMILIES and paper_technical_only(time.time())
                         setup["ai_confirmation_optional"]=demo_mode
+                        setup["signal"]="WAIT"
                         independent_side=None if demo_mode else choose_independent_ai_signal(key,setup,replies,total)
                         if independent_side:
                             side=independent_side
@@ -1952,9 +1999,9 @@ async def tick(symbol):
                             setup["ai_approved"]=False;setup["signal"]="WAIT";setup["reason"]+=" | Jonli narx oqimi eskirgan yoki uzilgan"
                         elif setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
-                        elif demo_mode and checked_at-minute_close<180 and technical_demo_candidate(key,setup,checked_at):
+                        elif demo_mode and (key in demo_signals or checked_at-minute_close<180) and technical_demo_candidate(key,setup,checked_at):
                             setup.update(signal=side,signal_origin="TECHNICAL_DEMO")
-                            setup["reason"]+=" | DEMO · AI tasdig‘isiz"
+                            if key not in demo_signals:setup["reason"]+=" | DEMO · AI tasdig‘isiz"
                             approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
                         setup["ai_analyzed_at"]=review_end if setup["ai_answered"] else None
@@ -1981,17 +2028,11 @@ async def tick(symbol):
                     if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
                     for key in approved:
                         setup=strategies[key]
-                        # Reviewing the same M5 candle repeatedly must not duplicate trades or journal signals.
-                        sid=f"{key}:{configured[key]}:{int(setup['candle_close'])}:{setup['signal']}"
-                        seen=STATE.setdefault("minute_signal_ids",[])
-                        if sid not in seen:
-                            entry(STATE,"SIGNAL",side=setup["signal"],reason=setup["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),signal_id=sid)
-                            seen.append(sid);del seen[:-4000]
-                            queue_paper_signal(STATE,key,setup,configured[key],time.time())
+                        emit_strategy_signal(STATE,key,setup,configured[key],time.time())
                 elif not minute_ready:
-                    STATE["note"]="AI M1: yangi haqiqiy yopilgan M1 sham kutilmoqda"
+                    if not paper_technical_only(time.time()):STATE["note"]="AI M1: yangi haqiqiy yopilgan M1 sham kutilmoqda"
                     STATE["ai_review"]={**STATE.get("ai_review",{}),"status":"WAIT_M1","interval_seconds":AI_REVIEW_INTERVAL_SECONDS}
-                elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
+                elif not paper_technical_only(time.time()) and not any(v.get("signal")!="WAIT" for v in strategies.values()):
                     STATE["note"]="AI M1: yangi yopilgan sham kutilmoqda"
                 STATE["updated"]=utcnow().isoformat()
             await asyncio.to_thread(persist,symbol)
