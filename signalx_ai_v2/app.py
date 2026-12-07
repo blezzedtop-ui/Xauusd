@@ -1422,7 +1422,7 @@ async def tick(symbol):
                         selected={}
                         for setup in due.values():
                             setup["signal"]="WAIT";setup["reason"]+=" | Jonli sekundlik manba tasdiqlanmagan"
-                    if quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
+                    if selected and quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
                         # Reserve final 10% only when no external free route is currently usable.
                         counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
                         selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
@@ -1826,7 +1826,7 @@ def live_execution_ready(symbol,now):
     # Paper entries require a current second-precision provider timestamp.
     # Minute-granularity streams are display-only; never substitute arrival time.
     q=LIVE_QUOTES.get(symbol)
-    return bool(q and live_feed_status(symbol,q,now)=="LIVE" and not q.get("minute_precision") and 0<=now-q["timestamp"]<=5 and 0<=now-q.get("received_at",q["timestamp"])<=5)
+    return bool(q and live_feed_status(symbol,q,now)=="LIVE" and not q.get("minute_precision") and q["timestamp"]%60!=0 and 0<=now-q["timestamp"]<=5 and 0<=now-q.get("received_at",q["timestamp"])<=5)
 
 def live_chart_snapshot(symbol,frame,feed,now):
     result={"symbol":symbol,"timeframe":frame,"source":"Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
