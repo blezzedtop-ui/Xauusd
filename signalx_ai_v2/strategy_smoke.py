@@ -717,7 +717,9 @@ mirrored={f:[[b[0],250-b[1],250-b[3],250-b[2],250-b[4]] for b in rows] for f,row
 sell=ict_v5.evaluate(mirrored,ends,"BTC/USD",clear)
 assert sell["candidate"]=="SELL",sell
 assert sell["levels"]["tp2"]<=sell["levels"]["tp1"]<sell["levels"]["entry"]<sell["levels"]["sweep_extreme"]<sell["levels"]["sl"]
-assert ict_v5.evaluate(tf,ends,"BTC/USD",{"status":"BLOCKED","reason":"CPI"})["candidate"]=="WAIT"
+assert ict_v5.evaluate(tf,ends,"BTC/USD",{"status":"BLOCKED","reason":"CPI"})["candidate"]=="BUY"
+assert ict_v5.evaluate(tf,ends,"XAU/USD",{"status":"UNKNOWN"})["candidate"]=="BUY"
+assert ict_v5.evaluate(tf,ends,"XAU/USD")["candidate"]=="BUY"
 assert ict_v5.evaluate({**tf,"M5":m5[:-1]},{**ends,"M5":cutoff-300},"XAU/USD",clear)["candidate"]=="WAIT"
 assert ict_v5.evaluate({**tf,"H4":mirrored["H4"]},ends,"BTC/USD",clear)["candidate"]=="WAIT"
 assert ict_v5.evaluate(tf,{**ends,"H1":cutoff+3600},"BTC/USD",clear)["candidate"]=="WAIT"
@@ -730,7 +732,7 @@ sim_bars=[[cutoff,103.5,104,103,103.5],[cutoff+300,103.5,lv["tp1"]+.2,103,lv["tp
 sim=simulate_ict([(cutoff,"BUY",lv)],sim_bars,"XAU/USD",cutoff,cutoff+601)
 assert sim["trades"]==1 and sim["wins"]==1,sim
 assert '"paper_only":True,"research_locked":[]' in app_text
-print("ICT Smart V6: mirrored sweep/MSS/FVG, structural SL/TP, news blackout, causal replay and execution lock passed.")
+print("ICT Smart V6: mirrored sweep/MSS/FVG, structural SL/TP, news-independent signals, causal replay and execution lock passed.")
 
 # Independent ICT visual context: zones never become signals.
 visual=ict_v5.chart_context(m5,300)
@@ -898,3 +900,7 @@ assert len([j for j in paper_state["journal"] if j["kind"]=="SL"])==8
 paper_auto["enabled"]=False
 assert not queue(paper_state,"ict",{"signal":"BUY","ai_approved":True,"candle_close":10800,"levels":{"sl":90,"tp1":110,"tp2":120}},"M5",10801)
 print("Eight independent fixed 0.01 lot paper entries, mixed directions, duplicate and exit checks passed.")
+
+assert "ICT_NEWS_CACHE" not in app_text and "CLEAR news" not in app_text
+assert "technical_only_no_news_v1" in app_text
+print("News-independent technical signals: no calendar request or approval gate.")
