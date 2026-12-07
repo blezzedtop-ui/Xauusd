@@ -80,7 +80,9 @@ MIN_OWNER_TOKEN_LENGTH = 6
 AUTH_WINDOW_SECONDS = 1800
 AUTH_MAX_FAILURES = 5
 AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
-AUTO_SETTINGS = {"enabled":AUTO,"strategies":{k:k not in ("ob","views") for k in ("ict","technical","classic","trendline","fibonacci","snr","ob","views")}}
+PAPER_LOT = 0.01
+PAPER_XAU_CONTRACT_OZ = 100.0
+AUTO_SETTINGS = {"enabled":True,"strategies":{k:True for k in ("ict","technical","classic","trendline","fibonacci","snr","ob","views")},"independent_paper_v1":True}
 SESSION_COOKIE="signalx_session"
 SESSION_SECONDS=7*86400
 READY = bool(EXPLABS and MARKET and DB)
@@ -230,7 +232,10 @@ def init_store():
             AUTO_SETTINGS["enabled"]=auto[0].get("enabled") is True
             saved=auto[0].get("strategies",{})
             if isinstance(saved,dict):
-                for k in AUTO_SETTINGS["strategies"]:AUTO_SETTINGS["strategies"][k]=saved.get(k,k not in ("ob","views")) is True
+                for k in AUTO_SETTINGS["strategies"]:AUTO_SETTINGS["strategies"][k]=saved.get(k,True) is True
+        if not auto or not isinstance(auto[0],dict) or not auto[0].get("independent_paper_v1"):
+            AUTO_SETTINGS.update(enabled=True,strategies={k:True for k in AUTO_SETTINGS["strategies"]})
+            conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (3,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(AUTO_SETTINGS),))
         settings=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=0").fetchone()
         if settings and isinstance(settings[0],dict):
             for k in AI_SETTINGS:
@@ -349,6 +354,7 @@ def init_store():
                 state["last_poll"]=0
                 state.pop("chart_stale_base",None)
                 state["trendline_engine"]=LIVE_TRENDLINE_VERSION
+            paper_book(state)
         STORE_OK = True
 
 def persist(symbol):
@@ -408,8 +414,49 @@ def structural_exit(p,bar):
     if hit2:exits.append(("TP",p["tp2"],.5))
     return exits
 
+def paper_book(state):
+    # Migrate existing paper position/pending without resetting balance or history.
+    if "paper_positions" not in state:
+        state["paper_positions"]=[state["position"]] if state.get("position") else []
+    if "paper_pending" not in state:
+        state["paper_pending"]=[state["pending"]] if state.get("pending") else []
+    state["position"]=state["paper_positions"][0] if state["paper_positions"] else None
+    state["pending"]=state["paper_pending"][0] if state["paper_pending"] else None
+    return state["paper_positions"],state["paper_pending"]
+
+def cancel_paper_pending(state,reason,keep=None):
+    _,pending=paper_book(state)
+    remain=[]
+    for order in pending:
+        if keep and keep(order):remain.append(order)
+        else:entry(state,"CANCEL",reason=reason,strategies=order.get("strategies",[]),signal_id=order.get("signal_id"))
+    state["paper_pending"]=remain
+    paper_book(state)
+
+def queue_paper_signal(state,key,setup,frame,now):
+    # Different strategies may hold BUY and SELL concurrently in the simulator.
+    # The same strategy/candle/side may be queued only once, across restarts.
+    _,pending=paper_book(state)
+    side=setup.get("signal")
+    if not auto_allowed([key]) or side not in ("BUY","SELL") or not setup.get("ai_approved"):return False
+    close=setup.get("candle_close")
+    if not isinstance(close,(int,float)) or not math.isfinite(close):return False
+    sid=f"{key}:{frame}:{int(close)}:{side}"
+    seen=state.setdefault("paper_signal_ids",[])
+    if sid in seen:return False
+    levels=setup.get("levels") or {}
+    try:sl,t1,t2=(float(levels[k]) for k in ("sl","tp1","tp2"))
+    except (KeyError,TypeError,ValueError):entry(state,"CANCEL",reason="Signal SL/TP mavjud emas",strategies=[key],signal_id=sid);return False
+    if not all(math.isfinite(v) and v>0 for v in (sl,t1,t2)) or (side=="BUY" and not sl<t1<=t2) or (side=="SELL" and not sl>t1>=t2):
+        entry(state,"CANCEL",reason="Signal SL/TP noto‘g‘ri",strategies=[key],signal_id=sid);return False
+    pending.append({"side":side,"after":int(now),"strategies":[key],"timeframes":{key:frame},"structural_levels":{"sl":sl,"tp1":t1,"tp2":t2},"signal_id":sid,"lot":PAPER_LOT})
+    seen.append(sid);del seen[:-4000]
+    paper_book(state)
+    entry(state,"QUEUED",side=side,strategies=[key],signal_id=sid,lot=PAPER_LOT)
+    return True
+
 def autotrade_view():
-    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,"research_locked":[],
+    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,"research_locked":[],"lot":PAPER_LOT,"independent_signals":True,
             "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and analysis_enabled(k) and not v["halted"]) for k,v in STATES.items()}}
 
 def auto_allowed(keys):
@@ -1246,61 +1293,68 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     return votes
 
 def advance(bar, symbol):
-    STATE = STATES[symbol]
+    STATE=STATES[symbol]
     if analysis_enabled(symbol):advance_trials(STATE,bar,symbol)
     t,o,h,l,c=bar
     day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
-    if STATE["day"]!=day:
-        STATE.update(day=day,day_start=STATE["balance"],day_trades=0)
-    p=STATE["position"]
-    if p and t+300>p["entry_time"] and p.get("structural"):
-        for kind,price,fraction in structural_exit(p,bar):
-            cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
-            pnl=((price-p["entry"])*(1 if p["side"]=="BUY" else -1)-cost)*p["units"]*fraction
-            STATE["balance"]=round(STATE["balance"]+pnl,2)
-            p["realized_pnl"]=round(p.get("realized_pnl",0)+pnl,2)
-            entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p["strategies"],timeframes=p["timeframes"],candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2))
-            if kind=="TP1":p["partial_done"]=True
-            else:STATE["position"]=None
-    elif p and t+300>p["entry_time"]:
-        buy=p["side"]=="BUY"
-        hit_sl=l<=p["sl"] if buy else h>=p["sl"]
-        hit_tp=h>=p["tp"] if buy else l<=p["tp"]
-        if hit_sl or hit_tp:
-            # Stop wins an ambiguous bar; adverse opening gaps are included.
+    if STATE["day"]!=day:STATE.update(day=day,day_start=STATE["balance"],day_trades=0)
+    positions,pending=paper_book(STATE)
+    remaining=[]
+    for p in positions:
+        if t+300<=p["entry_time"]:
+            remaining.append(p);continue
+        if p.get("structural"):
+            closed=False
+            for kind,price,fraction in structural_exit(p,bar):
+                cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
+                pnl=((price-p["entry"])*(1 if p["side"]=="BUY" else -1)-cost)*p["units"]*fraction
+                STATE["balance"]=round(STATE["balance"]+pnl,2)
+                p["realized_pnl"]=round(p.get("realized_pnl",0)+pnl,2)
+                entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2),signal_id=p.get("signal_id"),lot=p.get("lot"))
+                if kind=="TP1":p["partial_done"]=True
+                else:closed=True
+            if not closed:remaining.append(p)
+        else:
+            buy=p["side"]=="BUY"
+            hit_sl=l<=p["sl"] if buy else h>=p["sl"]
+            hit_tp=h>=p["tp"] if buy else l<=p["tp"]
+            if not (hit_sl or hit_tp):
+                remaining.append(p);continue
             price=(min(o,p["sl"]) if buy else max(o,p["sl"])) if hit_sl else p["tp"]
-            cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
+            cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
             pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"])
-            STATE["position"]=None
-    pending=STATE["pending"]
-    if pending and t+300>pending["after"]:
-        STATE["pending"]=None
-        if not auto_allowed(pending.get("strategies",[])):
-            entry(STATE,"CANCEL",reason="AutoTrade o‘chirilgan")
-        elif not live_execution_ready(symbol,time.time()):
-            entry(STATE,"CANCEL",reason="Live feed delayed or second-level timestamp unverified")
-        elif time.time()-(t+300)>600 or t+300-pending["after"]>900:
-            entry(STATE,"CANCEL",reason="Entry expired")
-        elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and auto_allowed(pending.get("strategies",[])):
-            structural=pending.get("structural_levels")
-            if structural:
-                plan=structural_plan(pending["side"],structural,c,bar)
-                if not plan or (any(k in pending.get("strategies",[]) for k in ("ict","fibonacci","ob","snr","classic","technical","views","trendline")) and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR"):
-                    entry(STATE,"CANCEL",reason="Structural entry expired or news blocked")
-                    STATE["last_bar"]=t;return
-                d=plan["risk"]
-            else:d=max(pending["atr"]*1.5,0.50 if symbol == "XAU/USD" else c*0.001)
-            cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
-            qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
-            if not math.isfinite(qty) or round(qty,6)<=0:
-                entry(STATE,"CANCEL",reason="Invalid paper quantity");STATE["last_bar"]=t;return
-            buy=pending["side"]=="BUY"
-            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[]),"timeframes":pending.get("timeframes",{})}
-            if structural:STATE["position"].update(plan,structural=True)
-            STATE["day_trades"]+=1
-            entry(STATE,"OPEN",**STATE["position"])
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],signal_id=p.get("signal_id"),lot=p.get("lot"))
+    waiting=[]
+    for order in pending:
+        if t+300<=order["after"]:
+            waiting.append(order);continue
+        keys=order.get("strategies",[]);sid=order.get("signal_id")
+        reason=None
+        if not auto_allowed(keys) or not analysis_enabled(symbol):reason="AutoTrade yoki Analysis OFF"
+        elif not paper_feed_ready(symbol,time.time()):reason="Eskirgan yoki uzilgan narx oqimi"
+        elif time.time()-(t+300)>600 or t+300-order["after"]>900:reason="Entry expired"
+        elif STATE["halted"]:reason="Ijro to‘xtatilgan"
+        if reason:
+            entry(STATE,"CANCEL",reason=reason,strategies=keys,signal_id=sid);continue
+        side=order["side"];direction=1 if side=="BUY" else -1
+        levels=order.get("structural_levels")
+        if not levels:
+            entry(STATE,"CANCEL",reason="Tasdiqlangan SL/TP mavjud emas",strategies=keys,signal_id=sid);continue
+        try:sl,t1,t2=(float(levels[k]) for k in ("sl","tp1","tp2"))
+        except (KeyError,TypeError,ValueError):
+            entry(STATE,"CANCEL",reason="SL/TP noto‘g‘ri",strategies=keys,signal_id=sid);continue
+        # No additional RR, daily trade count, loss percentage or position-count cap.
+        # Still refuse an entry whose confirmed stop/target is already crossed.
+        if not all(math.isfinite(v) and v>0 for v in (c,sl,t1,t2)) or (c-sl)*direction<=0 or (t1-c)*direction<=0 or (t2-t1)*direction<0 or ((l<=sl or h>=t1) if direction==1 else (h>=sl or l<=t1)):
+            entry(STATE,"CANCEL",reason="Kirishdan oldin SL/TP buzilgan yoki narx rejadan chiqqan",strategies=keys,signal_id=sid);continue
+        position={"side":side,"entry":c,"sl":sl,"tp":t2,"tp1":t1,"tp2":t2,"risk":abs(c-sl),"partial_done":False,"structural":True,
+            "units":PAPER_LOT*PAPER_XAU_CONTRACT_OZ,"lot":PAPER_LOT,"entry_time":t+300,"strategies":keys,"timeframes":order.get("timeframes",{}),"signal_id":sid}
+        remaining.append(position);STATE["day_trades"]+=1
+        entry(STATE,"OPEN",**position)
+    STATE["paper_positions"]=remaining
+    STATE["paper_pending"]=waiting
+    paper_book(STATE)
     STATE["last_bar"]=t
 
 async def tick(symbol):
@@ -1357,7 +1411,7 @@ async def tick(symbol):
                     STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                     STATE["signal"]="WAIT"
                     STATE["votes"]=[]
-                    STATE["pending"]=None
+                    cancel_paper_pending(STATE,"Bozor yopiq")
                     for setup in STATE.get("strategies",{}).values():
                         setup["signal"]="WAIT";setup["candidate"]="WAIT";setup["ai_confirmations"]=0;setup["ai_votes"]=[]
                     STATE["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari"
@@ -1435,26 +1489,21 @@ async def tick(symbol):
                 STATE["signal"]="WAIT"
                 if due:
                     q=await refresh_free_quota(client) if AI_SETTINGS["free"] else dict(FREE_QUOTA)
-                    mode=ai_mode()
                     actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
                     # All modes skip WAIT; only actionable setups with verified live feed can spend tokens.
                     selected=actionable
-                    if not live_execution_ready(symbol,time.time()):
+                    if not paper_feed_ready(symbol,time.time()):
                         selected={}
                         for setup in due.values():
-                            setup["signal"]="WAIT";setup["reason"]+=" | Jonli sekundlik manba tasdiqlanmagan"
-                    if selected and quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
-                        # Reserve final 10% only when no external free route is currently usable.
-                        counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
-                        selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
+                            setup["signal"]="WAIT";setup["reason"]+=" | Jonli narx oqimi eskirgan yoki uzilgan"
                     if not selected:
-                        if not live_execution_ready(symbol,time.time()):
+                        if not paper_feed_ready(symbol,time.time()):
                             for key in due:scans.pop(key,None)
                         for key,setup in due.items():
                             setup["reason"]+=" | AI so‘rovi tejaldi"
                             setup.update(strategy_consensus(key,setup["candidate"],[],len(enabled_model_ids())))
                         STATE["votes"]=[]
-                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi" if live_execution_ready(symbol,time.time()) else "WAIT: sekundlik jonli manba tasdiqlanmagan; AI token sarflanmadi"
+                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi" if paper_feed_ready(symbol,time.time()) else "WAIT: jonli narx oqimi eskirgan yoki uzilgan; AI token sarflanmadi"
                         STATE["updated"]=utcnow().isoformat()
                         await asyncio.to_thread(persist,symbol)
                         return
@@ -1482,8 +1531,8 @@ async def tick(symbol):
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
                         if key in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR":
                             setup["ai_approved"]=False;setup["reason"]+=" · News filter blocked after AI review"
-                        if not live_execution_ready(symbol,time.time()):
-                            setup["ai_approved"]=False;setup["signal"]="WAIT";setup["reason"]+=" | Jonli sekundlik manba tasdiqlanmagan"
+                        if not paper_feed_ready(symbol,time.time()):
+                            setup["ai_approved"]=False;setup["signal"]="WAIT";setup["reason"]+=" | Jonli narx oqimi eskirgan yoki uzilgan"
                         if setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
@@ -1496,18 +1545,10 @@ async def tick(symbol):
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
                     STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: tanlangan timeframe shartlari yoki AI tasdig‘i yetarli emas"
-                    if len(directions)>1:STATE["note"]+=" | Qarama-qarshi signal bloklandi"
-                    chosen_frames={k:configured[k] for k in approved}
-                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved,timeframes=chosen_frames)
-                    auto_keys=[k for k in approved if AUTO_SETTINGS["strategies"].get(k,False)]
-                    auto_directions={strategies[k]["signal"] for k in auto_keys}
-                    if auto_allowed(auto_keys) and not changed and len(auto_directions)==1 and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
-                        auto_signal=next(iter(auto_directions))
-                        # Pick one structural plan; never combine incompatible SL/TP plans or attribute fills to unrelated strategies.
-                        structural_key=next((k for k in ("technical","ict","fibonacci","ob","snr","classic","views","trendline") if k in auto_keys),None)
-                        if structural_key:auto_keys=[structural_key]
-                        STATE["pending"]={"side":auto_signal,"atr":max(strategies[k]["atr"] for k in auto_keys),"after":int(time.time()),"strategies":auto_keys,"timeframes":{k:configured[k] for k in auto_keys}}
-                        if structural_key:STATE["pending"]["structural_levels"]={k:strategies[structural_key]["levels"].get(k) for k in ("sl","tp1","tp2")}
+                    if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
+                    for key in approved:
+                        entry(STATE,"SIGNAL",side=strategies[key]["signal"],reason=strategies[key]["reason"],strategies=[key],timeframes={key:configured[key]},lot=PAPER_LOT)
+                        queue_paper_signal(STATE,key,strategies[key],configured[key],time.time())
                 elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
                     STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
                 STATE["updated"]=utcnow().isoformat()
@@ -1522,7 +1563,7 @@ async def tick(symbol):
                 setup["signal"]="WAIT"
                 setup["ai_confirmations"]=0
                 setup["ai_votes"]=[]
-            STATE["pending"]=None
+            cancel_paper_pending(STATE,"Market data / AI xatosi")
             try:
                 await asyncio.to_thread(persist,symbol)
             except Exception:
@@ -1849,6 +1890,14 @@ def live_execution_ready(symbol,now):
     q=LIVE_QUOTES.get(symbol)
     return bool(q and live_feed_status(symbol,q,now)=="LIVE" and not q.get("minute_precision") and q["timestamp"]%60!=0 and 0<=now-q["timestamp"]<=5 and 0<=now-q.get("received_at",q["timestamp"])<=5)
 
+def paper_feed_ready(symbol,now):
+    # Paper-only execution may use the observed minute-labelled stream.
+    # Do not label it verified second-precision data or use it for real orders.
+    q=LIVE_QUOTES.get(symbol)
+    if not q:return False
+    status=live_feed_status(symbol,q,now)
+    return status in ("LIVE","STREAMING_MINUTE") and 0<=now-q.get("received_at",q["timestamp"])<=10 and 0<=now-q["timestamp"]<=65
+
 def live_chart_snapshot(symbol,frame,feed,now):
     result={"symbol":symbol,"timeframe":frame,"source":"Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
     if symbol=="XAU/USD" and not gold_session_open(now):
@@ -2120,7 +2169,7 @@ async def write_analysis_control(body:AnalysisControl):
         s=STATES[body.symbol]
         if analysis_enabled(body.symbol)==body.enabled:return {"symbols":analysis_controls()}
         before=dict(s)
-        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,last_poll=0,strategy_scans={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
+        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,paper_pending=[],last_poll=0,strategy_scans={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
         try:await asyncio.to_thread(persist,body.symbol)
         except Exception:
             s.clear();s.update(before);raise HTTPException(503,"Sozlama saqlanmadi")
@@ -2141,15 +2190,12 @@ async def write_autotrade(body:AutoControl):
         raise HTTPException(400,"Barcha 6 ta strategiya sozlamalari kerak")
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
-        updated={"enabled":body.enabled,"strategies":dict(body.strategies)}
+        updated={"enabled":body.enabled,"strategies":dict(body.strategies),"independent_paper_v1":True}
         await asyncio.to_thread(persist_auto,updated)
         AUTO_SETTINGS.update(updated)
         for symbol,state in STATES.items():
-            pending=state.get("pending")
-            if pending and not auto_allowed(pending.get("strategies",[])):
-                state["pending"]=None
-                entry(state,"CANCEL",reason="AutoTrade sozlamasi o‘zgardi")
-                await asyncio.to_thread(persist,symbol)
+            cancel_paper_pending(state,"AutoTrade sozlamasi o‘zgardi",lambda order:auto_allowed(order.get("strategies",[])))
+            await asyncio.to_thread(persist,symbol)
         return autotrade_view()
 
 @app.get("/api/state")
@@ -2160,6 +2206,8 @@ async def state(symbol:str="XAU/USD"):
     async with LOCK:
         s = STATES[symbol]
         view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
+        view["positions"]=s.get("paper_positions",[])
+        view["pending_orders"]=s.get("paper_pending",[])
         view["strategies"]=s.get("strategies",{})
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
@@ -2625,7 +2673,8 @@ async def live_market(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
     result=live_chart_snapshot(symbol,"M5",{},time.time())
     result["analysis_enabled"]=analysis_enabled(symbol)
-    result["execution_ready"]=live_execution_ready(symbol,time.time())
+    result["execution_ready"]=paper_feed_ready(symbol,time.time())
+    result["verified_second_timestamp"]=live_execution_ready(symbol,time.time())
     result["preview"]=live_preview(symbol,result.get("price"),result.get("timestamp"))
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
@@ -2756,8 +2805,7 @@ async def technical_views_report(symbol:str="XAU/USD",timeframe:str="M30"):
     if closed or s.get("halted") or time.time()-(setup.get("candle_close") or 0)>=600:setup={**setup,"signal":"WAIT","candidate":"WAIT"}
     hist=s.get("strategy_signal_history",{}).get("views",{}).get("M5",[]) if enabled else []
     journal=[x for x in s.get("journal",[]) if "views" in x.get("strategies",[]) and x.get("kind") in ("OPEN","TP1","TP","SL")] if enabled else []
-    position=s.get("position") if enabled else None
-    if not isinstance(position,dict) or "views" not in position.get("strategies",[]):position=None
+    position=next((p for p in s.get("paper_positions",[]) if "views" in p.get("strategies",[])),None) if enabled else None
     return JSONResponse({"symbol":symbol,"market_closed":closed,"report":report,"analysis_enabled":enabled,"chart_feed":feed,"chart_context":views_chart_context(feed.get("bars",[]),timeframe) if enabled else {},"chart_frame":timeframe,"setup":setup,"history":hist[-60:],"journal":journal[-60:],"position":position,"autotrade":autotrade_view(),"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
 
 @app.get("/assets/technical-views.js")
@@ -2808,8 +2856,7 @@ async def change_timeframe(body:TimeframeControl):
             state.setdefault("strategy_timeframes",{})[body.strategy]=body.timeframe
             state.setdefault("strategy_scans",{}).pop(body.strategy,None)
             state.get("strategies",{}).pop(body.strategy,None)
-            if state.get("pending") and body.strategy in state["pending"].get("strategies",[]):
-                state["pending"]=None
+            cancel_paper_pending(state,"Timeframe o‘zgardi",lambda order:body.strategy not in order.get("strategies",[]))
             state["signal"]="WAIT"
             state["last_poll"]=0
             state["note"]=STRATEGIES[body.strategy]+" "+body.timeframe+": yangi tahlil kutilmoqda"
@@ -2856,7 +2903,7 @@ async def write_ai_settings(body:AIControl):
         await asyncio.to_thread(persist_settings,updated)
         AI_SETTINGS.update(updated)
         for symbol,state in STATES.items():
-            state["pending"]=None
+            cancel_paper_pending(state,"AI sozlamalari o‘zgardi")
             state["signal"]="WAIT"
             state["votes"]=[]
             state["strategies"]={}
