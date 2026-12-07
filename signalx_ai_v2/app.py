@@ -1222,7 +1222,7 @@ def model_identity(mid):
 def external_vote_models():
     # Known One AI aliases are fallback routes for the same underlying model.
     # Generic free routers remain Q&A-only.
-    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova","oneai_deepseek","oneai_qwen"}] if AI_SETTINGS["free"] else []
+    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova","oneai_deepseek","oneai_qwen","oneai_glm","oneaiapikey"}] if AI_SETTINGS["free"] else []
 
 def enabled_model_ids():
     ids=unique_free() if AI_SETTINGS["free"] else []
@@ -1497,7 +1497,31 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         stop_reason=CATALOG.get("error") or ("Experiential bepul model katalogi bo‘sh" if not unique_free() else "Experiential bepul modellar cooldown/limitda")
     # Reserve time for a separate free-provider attempt without exceeding the M1 scan budget.
     external_window=(50 if paid_approved() else 24) if pro_pilot.available_routes(external_vote_models()) else 0
-    exp_deadline=deadline-external_window
+    async def ask_external(route):
+        pid=route["id"];mid=route["model"]
+        try:
+            raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=1500),timeout=min(35,max(1,deadline-time.monotonic())))
+            if not raw:return None
+            response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
+            result=parse(response,raw.get("model") or mid,"FREE")
+        except asyncio.TimeoutError:return None
+        except Exception:
+            pro_pilot.RESULTS[pid]={"status":"OFFLINE","reason":"Invalid strategy response"}
+            pro_pilot.route_outcome(pid,False,format_error=True)
+            return None
+        result.update(provider=pid,label=route["label"]+" · "+result["model"])
+        return result
+    # Launch distinct free models concurrently, but keep alias routes for fallback.
+    tried=set()
+    parallel_routes=[];parallel_lanes=set();parallel_ids={model_identity(m) for m in pool}
+    if not paid_approved():
+        for route in pro_pilot.available_routes(external_vote_models()):
+            pid=route["id"];identity=model_identity(route["model"]);lane=pro_pilot.provider_lane(pid)
+            if identity in parallel_ids or lane in parallel_lanes:continue
+            parallel_routes.append(route);parallel_lanes.add(lane);parallel_ids.add(identity);tried.add(pid)
+            if len(parallel_routes)>=3:break
+    parallel_task=asyncio.gather(*(ask_external(p) for p in parallel_routes)) if parallel_routes else None
+    exp_deadline=deadline-(0 if parallel_task or not paid_approved() else external_window)
     for i in range(0,len(pool),MODEL_BATCH):
         if time.monotonic()+5>exp_deadline:
             stop_reason="Experiential navbati; boshqa provayderlarga vaqt ajratildi"
@@ -1519,7 +1543,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
         await asyncio.to_thread(persist,symbol)
         async def bounded_ask(mid):
-            try:return await asyncio.wait_for(ask(mid),timeout=max(1,min(32,exp_deadline-time.monotonic())))
+            try:return await asyncio.wait_for(ask(mid),timeout=max(1,min(42 if "deepseek" in mid.lower() else 32,exp_deadline-time.monotonic())))
             except asyncio.TimeoutError:
                 exp_diag_result(mid,"REQUEST_DEADLINE")
                 return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"REQUEST_DEADLINE","billing":"FREE"}
@@ -1538,21 +1562,10 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     # Healthy direct models first; use independent lanes in bounded parallel waves.
     # Known aliases may substitute for failed direct routes, without double-voting.
     already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
-    tried=set()
-    async def ask_external(route):
-        pid=route["id"];mid=route["model"]
-        try:
-            raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=1500),timeout=min(20,max(1,deadline-time.monotonic())))
-            if not raw:return None
-            response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
-            result=parse(response,mid,"FREE")
-        except asyncio.TimeoutError:return None
-        except Exception:
-            pro_pilot.RESULTS[pid]={"status":"OFFLINE","reason":"Invalid strategy response"}
-            pro_pilot.route_outcome(pid,False,format_error=True)
-            return None
-        result.update(provider=pid,label=route["label"]+" · "+mid)
-        return result
+    if parallel_task:
+        for result in await parallel_task:
+            if result and model_identity(result["model"]) not in already_external:
+                votes.append(result);already_external.add(model_identity(result["model"]))
     while time.monotonic()+3<deadline and len(tried)<8:
         wave=[];lanes=set();identities=set()
         for route in pro_pilot.available_routes(external_vote_models()):
@@ -1566,6 +1579,11 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 votes.append(result);already_external.add(model_identity(result["model"]))
     state["model_coverage"]["external_attempted"]=len(tried)
     state["model_coverage"]["external_answered"]=sum(bool(v.get("provider")) for v in votes)
+    state["model_coverage"]["answered"]=sum(bool(v.get("strategies")) for v in votes)
+    state["model_coverage"]["attempted"]=len(votes)
+    state["model_coverage"]["route_status"]=[{"provider":p["id"],"state":p.get("fallback_state"),"status":p.get("display_status"),"reason":p.get("reason")} for p in pro_pilot.providers() if p.get("configured")]
+    if state["model_coverage"]["answered"]<3:
+        state["model_coverage"]["note"]=(state["model_coverage"].get("note") or "")+" · AI javobi "+str(state["model_coverage"]["answered"])+"/3; limit, cooldown yoki provayder xatosi. Signal xavfsizlik uchun WAIT."
     # Explicit owner-approved paid mode supplements free votes, or works alone.
     if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
         global PAID_MODELS, PAID_DISCOVERED
@@ -1667,6 +1685,17 @@ def advance(bar, symbol):
     STATE["paper_pending"]=waiting
     paper_book(STATE)
     STATE["last_bar"]=t
+
+DETERMINISTIC_SCAN_CACHE={}
+
+def cached_strategy_snapshot(key,frame,tf,ends,symbol):
+    signature=tuple((f,ends.get(f),len(rows),tuple(rows[-1]) if rows else ()) for f,rows in sorted(tf.items()) if f!="M1" or key=="ict")
+    cache_key=(symbol,key,frame,live_engine_for(key))
+    old=DETERMINISTIC_SCAN_CACHE.get(cache_key)
+    if old and old[0]==signature:return json.loads(old[1])
+    setup=strategy_snapshot(key,frame,tf,ends,symbol)
+    DETERMINISTIC_SCAN_CACHE[cache_key]=(signature,json.dumps(setup,allow_nan=False))
+    return setup
 
 async def tick(symbol):
     global STORE_OK
@@ -1785,7 +1814,7 @@ async def tick(symbol):
                     source_tf,source_ends=({**tf,frame:trend_feed["bars"]},{**ends,frame:trend_feed["close"]}) if long_history else (tf,ends)
                     # Never reissue an already scanned signal just because older history arrived.
                     # Rebuild the deterministic candidate for each M1 review; never reuse an AI-mutated candidate.
-                    setup=await asyncio.to_thread(strategy_snapshot,key,frame,source_tf,source_ends,symbol)
+                    setup=await asyncio.to_thread(cached_strategy_snapshot,key,frame,source_tf,source_ends,symbol)
                     deterministic[key]=setup
                     if (frame not in fs and not long_history) or frame not in source_ends:
                         strategies[key]=setup;continue
@@ -1893,7 +1922,8 @@ async def tick(symbol):
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas" if answered else "AI javobi olinmadi · "+(STATE.get("model_coverage",{}).get("note") or "provayder/limit holatini tekshiring")
+                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else ("WAIT: AI javobi "+str(answered)+"/3 · "+(STATE.get("model_coverage",{}).get("note") or "limit/cooldown yoki provayder xatosi")) if answered<3 else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas"
+                    print("AI_REVIEW_DONE "+json.dumps({"symbol":symbol,"answered":answered,"attempted":len(votes),"approved":approved,"review_close":minute_close,"status":STATE["ai_review"]["status"]},separators=(",",":")),flush=True)
                     if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
                     for key in approved:
                         setup=strategies[key]
@@ -3617,17 +3647,20 @@ async def write_ai_settings(body:AIControl):
             except Exception:
                 raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
         updated={**AI_SETTINGS,"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else [],"ai_mode":body.ai_mode}
+        if updated==AI_SETTINGS:return settings_view()
         await asyncio.to_thread(persist_settings,updated)
         AI_SETTINGS.update(updated)
         for symbol,state in STATES.items():
             cancel_paper_pending(state,"AI sozlamalari o‘zgardi")
             state["signal"]="WAIT"
             state["votes"]=[]
-            state["strategies"]={}
+            for setup in state.get("strategies",{}).values():
+                setup.update(signal="WAIT",ai_approved=False,ai_confirmations=0,ai_votes=[],ai_answered=0,ai_analyzed_at=None)
+                setup["reason"]="AI sozlamalari o‘zgardi · qayta tasdiq kutilmoqda"
             state["engine_version"]=""
             state["strategy_scans"]={}
             state["last_poll"]=0
-            state["note"]="AI sozlamalari yangilandi; keyingi tahlil kutilmoqda"
+            state["note"]="AI sozlamalari yangilandi; texnik analiz saqlandi, yangi tasdiq kutilmoqda"
             await asyncio.to_thread(persist,symbol)
     return settings_view()
 

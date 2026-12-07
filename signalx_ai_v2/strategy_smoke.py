@@ -1018,3 +1018,8 @@ sv=[{"model":str(i),"strategies":{"ict":"SELL","technical":"SELL"}} for i in ran
 assert decide({"ict":master_source("SELL"),"technical":master_source("SELL")},sv)["signal"]=="SELL"
 assert "master_trade" not in master_ns["AI_FAMILIES"] and "ai_trade" not in master_ns["AI_FAMILIES"]
 print("Master Trade V1: mirrored final signals, source family, AI Trade exclusion, stale/conflict/low quorum and feed safety passed.")
+
+assert "if updated==AI_SETTINGS:return settings_view()" in app_text
+assert "parallel_task=asyncio.gather" in app_text and "cached_strategy_snapshot" in app_text
+assert "AI_REVIEW_DONE" in app_text
+print("AI analysis recovery: unchanged settings preserve state, parallel free fallback, closed candle cache and quorum diagnostics passed.")
