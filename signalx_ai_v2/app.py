@@ -1779,7 +1779,7 @@ async def worker():
                 await refresh_free_quota(client)
         await asyncio.sleep(10)
 
-# Display-only stream. Never enters STATE, signal analysis or paper execution.
+# Shared real-market stream. Live preview is read-only; confirmed signals and paper execution still require closed candles.
 LIVE_QUOTES={}
 LIVE_MINUTES={s:{} for s in SYMBOLS}
 LIVE_STATUS={s:"CONNECTING" for s in SYMBOLS}
@@ -1824,23 +1824,31 @@ async def live_health_worker():
         print("LIVE_CHART_HEALTH "+json.dumps(live_health_window(time.time(),current-previous),separators=(",",":")),flush=True)
         previous=current
 
+def live_provider(symbol):
+    return "coinbase" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "twelve"
+
+
 def record_live_tick(event,now):
     if event.get("event")!="price":return False
     symbol=event.get("symbol")
     if symbol not in LIVE_MINUTES:return False
+    provider=event.get("provider","twelve")
+    if provider!=live_provider(symbol):return False
     try:t=int(event["timestamp"]);p=float(event["price"])
     except (ValueError,KeyError,TypeError,OverflowError):return False
     if not math.isfinite(p) or p<=0 or t>now+5 or t<now-86400:return False
     if symbol=="XAU/USD" and not gold_session_open(t):return False
     prev=LIVE_QUOTES.get(symbol)
+    if prev and prev.get("provider","twelve")!=provider:
+        LIVE_MINUTES[symbol].clear();LIVE_METRICS[symbol].clear();prev=None
     if prev and t<prev["timestamp"]:return False
     # The provider sometimes emits different prices at the same minute
     # timestamp. Preserve that timestamp; never replace it with server time.
     changed=not prev or t>prev["timestamp"] or p!=prev["price"]
-    minute_evidence=t%60==0 and bool(prev) and prev["timestamp"]%60==0 and (
+    minute_evidence=provider=="twelve" and t%60==0 and bool(prev) and prev["timestamp"]%60==0 and (
         (t==prev["timestamp"] and p!=prev["price"]) or
         (prev.get("minute_precision",False) and (t==prev["timestamp"] or t-prev["timestamp"]==60)))
-    LIVE_QUOTES[symbol]={"price":p,"timestamp":t,"received_at":now,
+    LIVE_QUOTES[symbol]={"price":p,"timestamp":t,"received_at":now,"provider":provider,
         "last_change_at":now if changed else prev.get("last_change_at",now),
         "minute_precision":minute_evidence}
     LIVE_STATUS[symbol]="STREAMING"
@@ -1855,6 +1863,7 @@ def record_live_tick(event,now):
 def live_feed_status(symbol,q,now):
     state=LIVE_STATUS.get(symbol,"CONNECTING")
     if symbol=="XAU/USD" and not gold_session_open(now):return "MARKET_CLOSED"
+    if q and q.get("provider","twelve")!=live_provider(symbol):return "CONNECTING"
     if state!="STREAMING" or not q:return state
     age=max(0,now-q["timestamp"])
     arrival_age=max(0,now-q.get("received_at",q["timestamp"]))
@@ -1867,11 +1876,13 @@ def live_feed_status(symbol,q,now):
     return "LIVE" if age<=30 else "DELAYED"
 
 def live_chart_snapshot(symbol,frame,feed,now):
-    result={"symbol":symbol,"timeframe":frame,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
+    result={"symbol":symbol,"timeframe":frame,"source":"Coinbase BTC-USD spot" if live_provider(symbol)=="coinbase" else "Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
     if symbol=="XAU/USD" and not gold_session_open(now):
         result["status"]="MARKET_CLOSED";return result
     q=LIVE_QUOTES.get(symbol)
     if not q:return result
+    if q.get("provider","twelve")!=live_provider(symbol):
+        result["status"]="CONNECTING";return result
     status=live_feed_status(symbol,q,now)
     result.update(status=status,timestamp=q["timestamp"],provider_age_seconds=round(max(0,now-q["timestamp"]),1),
                   arrival_age_seconds=round(max(0,now-q.get("received_at",q["timestamp"])),1))
@@ -1892,13 +1903,15 @@ def live_chart_snapshot(symbol,frame,feed,now):
 
 async def live_quote_worker():
     if not MARKET:
-        for s in SYMBOLS:LIVE_STATUS[s]="UNAVAILABLE"
+        for s in SYMBOLS:
+            if live_provider(s)=="twelve":LIVE_STATUS[s]="UNAVAILABLE"
         return
     from websockets.asyncio.client import connect
     delay=5
     while True:
         try:
-            for s in SYMBOLS:LIVE_STATUS[s]="CONNECTING"
+            for s in SYMBOLS:
+                if live_provider(s)=="twelve":LIVE_STATUS[s]="CONNECTING"
             async with connect("wss://ws.twelvedata.com/v1/quotes/price",additional_headers={"X-TD-APIKEY":MARKET},open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
                 await ws.send(json.dumps({"action":"subscribe","params":{"symbols":",".join(SYMBOLS)}}))
                 deadline=time.monotonic()+10
@@ -1912,7 +1925,8 @@ async def live_quote_worker():
                     if not isinstance(event,dict):continue
                     if event.get("event")=="subscribe-status":
                         success={x.get("symbol") for x in event.get("success",[]) if isinstance(x,dict)}
-                        for symbol in SYMBOLS:LIVE_STATUS[symbol]="WAITING_TICK" if symbol in success else "UNAVAILABLE"
+                        for symbol in SYMBOLS:
+                            if live_provider(symbol)=="twelve":LIVE_STATUS[symbol]="WAITING_TICK" if symbol in success else "UNAVAILABLE"
                         print("LIVE_CHART_SUBSCRIBE "+json.dumps({s:LIVE_STATUS[s] for s in SYMBOLS}),flush=True)
                         subscribed=bool(success)
                         if not subscribed:
@@ -1930,9 +1944,68 @@ async def live_quote_worker():
         except Exception as exc:
             # Never log provider messages/URLs containing credentials.
             print("LIVE_CHART_STREAM "+type(exc).__name__,flush=True)
-            for s in SYMBOLS:LIVE_STATUS[s]="RECONNECTING"
+            for s in SYMBOLS:
+                if live_provider(s)=="twelve":LIVE_STATUS[s]="RECONNECTING"
             delay=min(300,max(10,delay*2))
         await asyncio.sleep(delay)
+
+async def coinbase_live_worker():
+    # The BTC candle fallback is Coinbase. Never overlay Twelve Data quotes on that history.
+    from websockets.asyncio.client import connect
+    symbol="BTC/USD"
+    delay=5
+    while True:
+        if live_provider(symbol)!="coinbase":
+            await asyncio.sleep(2)
+            continue
+        try:
+            LIVE_STATUS[symbol]="CONNECTING"
+            async with connect("wss://ws-feed.exchange.coinbase.com",open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
+                await ws.send(json.dumps({"type":"subscribe","product_ids":["BTC-USD"],"channels":["ticker"]}))
+                LIVE_STATUS[symbol]="WAITING_TICK"
+                while live_provider(symbol)=="coinbase":
+                    event=json.loads(await asyncio.wait_for(ws.recv(),timeout=20))
+                    if not isinstance(event,dict):continue
+                    if event.get("type")=="error":raise ValueError("Coinbase subscription failed")
+                    if event.get("type")!="ticker" or event.get("product_id")!="BTC-USD":continue
+                    try:t=int(dt.datetime.fromisoformat(event["time"].replace("Z","+00:00")).timestamp())
+                    except (ValueError,KeyError,TypeError,OverflowError,AttributeError):continue
+                    if record_live_tick({"event":"price","symbol":symbol,"timestamp":t,"price":event.get("price"),"provider":"coinbase"},time.time()):
+                        observe_live_tick(symbol,LIVE_QUOTES[symbol],time.time())
+                        delay=5
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            print("COINBASE_LIVE_STREAM "+type(exc).__name__,flush=True)
+            if live_provider(symbol)=="coinbase":LIVE_STATUS[symbol]="RECONNECTING"
+            delay=min(120,max(5,delay*2))
+        await asyncio.sleep(delay)
+
+
+LIVE_PRICE_LEVELS={"entry","sl","tp1","tp2","tp3","ema20","ema50","ema200","support","resistance","sweep_price","mss","fvg_low","fvg_high","ob_low","ob_high","ote_low","ote_high","confluence_low","confluence_high","trendline_now","breakout_level","swing_start","swing_end"}
+LIVE_ZONE_PAIRS=(("fvg_low","fvg_high"),("ob_low","ob_high"),("ote_low","ote_high"),("confluence_low","confluence_high"),("support","resistance"))
+
+def live_preview(symbol,price,stamp):
+    # Local arithmetic only. No LLM call, REST market request, trade, or signal mutation.
+    if not analysis_enabled(symbol) or not isinstance(price,(int,float)) or not math.isfinite(price):return {}
+    output={}
+    for key,setup in STATES[symbol].get("strategies",{}).items():
+        if key not in STRATEGIES or not isinstance(setup,dict):continue
+        levels=setup.get("levels") or {}
+        if not isinstance(levels,dict):continue
+        values={k:v for k,v in levels.items() if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0 and (k in LIVE_PRICE_LEVELS or k.startswith("fib_") and k[4:].replace(".","",1).isdigit())}
+        if not values:continue
+        # Extrapolate confirmed trendline geometry at the actual provider timestamp.
+        a,b=levels.get("anchor1_time"),levels.get("anchor2_time")
+        x,y=levels.get("anchor1_price"),levels.get("anchor2_price")
+        if key=="trendline" and all(isinstance(v,(int,float)) and math.isfinite(v) for v in (a,b,x,y,stamp)) and b>a:
+            projected=y+(y-x)*(stamp-b)/(b-a)
+            if math.isfinite(projected) and projected>0:values["trendline_now"]=projected
+        nearest=min(values,key=lambda k:abs(price-values[k]))
+        zones=[]
+        for lo,hi in LIVE_ZONE_PAIRS:
+            if lo in values and hi in values and values[lo]<=values[hi] and values[lo]<=price<=values[hi]:zones.append(lo.replace("_low","")+" zone")
+        output[key]={"timeframe":setup.get("timeframe"),"candle_close":setup.get("candle_close"),"nearest":nearest,"level":values[nearest],"distance":round(price-values[nearest],4),"inside_zones":zones,"provisional":True}
+    return output
 
 @asynccontextmanager
 async def lifespan(app):
@@ -1948,13 +2021,14 @@ async def lifespan(app):
         except Exception:pass
     task=asyncio.create_task(worker())
     live_task=asyncio.create_task(live_quote_worker())
+    btc_live_task=asyncio.create_task(coinbase_live_worker())
     live_health_task=asyncio.create_task(live_health_worker())
     try:
         yield
     finally:
-        task.cancel();live_task.cancel();live_health_task.cancel()
+        task.cancel();live_task.cancel();btc_live_task.cancel();live_health_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        await asyncio.gather(task,live_task,btc_live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -2491,6 +2565,14 @@ async def display_history(symbol,frame):
             feed=display_source(symbol,frame)
     return feed
 
+@app.get("/api/live-market")
+async def live_market(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    result=live_chart_snapshot(symbol,"M5",{},time.time())
+    result["analysis_enabled"]=analysis_enabled(symbol)
+    result["preview"]=live_preview(symbol,result.get("price"),result.get("timestamp"))
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
+
 @app.get("/api/strategy-chart/live")
 async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:str="trendline"):
     if symbol not in STATES or timeframe not in TIMEFRAMES or (strategy not in STRATEGIES and strategy not in ("chart","views")):
@@ -2502,7 +2584,9 @@ async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:
         feed=state.get("trendline_chart_feed",{})
         if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
     else:feed=display_source(symbol,timeframe)
-    return JSONResponse(live_chart_snapshot(symbol,timeframe,feed,time.time()),headers={"Cache-Control":"no-store"})
+    result=live_chart_snapshot(symbol,timeframe,feed,time.time())
+    result["preview"]=live_preview(symbol,result.get("price"),result.get("timestamp")).get(strategy)
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 @app.get("/api/strategy-chart")
 async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|None=None):

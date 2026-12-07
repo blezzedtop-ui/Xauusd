@@ -47,7 +47,7 @@ function applyLive(p){
  if(!current){liveLabel('TARIXIY REJA',chartColors.muted);return;}
  if(fresh){const left=finite(v.ends_at)?Math.max(0,v.ends_at-v.server_time-Math.floor((Date.now()-v.receivedAt)/1000)):null;
    const countdown=left===null?'':' · '+String(Math.floor(left/3600)).padStart(2,'0')+':'+String(Math.floor(left/60)%60).padStart(2,'0')+':'+String(left%60).padStart(2,'0');
-   liveLabel((v.status==='STREAMING_MINUTE'?'STREAM · 1 min vaqt belgisi':'LIVE')+' · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown+(v.missing_bars>0?' · '+v.missing_bars+' yopilgan sham yetishmaydi':''),v.status==='STREAMING_MINUTE'?chartColors.gold:chartColors.green);return;}
+   liveLabel((v.status==='STREAMING_MINUTE'?'STREAM · 1 min vaqt belgisi':'LIVE')+' · '+(v.source||'bozor oqimi')+' · '+(valid?'joriy sham (tick qismi)':'jonli narx')+countdown+(v.preview?' · '+v.preview.nearest+' Δ '+Number(v.preview.distance).toFixed(2)+' (tasdiqlanmagan)':'')+(v.missing_bars>0?' · '+v.missing_bars+' yopilgan sham yetishmaydi':''),v.status==='STREAMING_MINUTE'?chartColors.gold:chartColors.green);return;}
  const label=v?.status==='UNAVAILABLE'?'WS RUXSAT YO‘Q':v?.status==='DELAYED'?'DELAYED':v?.status==='RECONNECTING'?'QAYTA ULANISH':v?.status==='MARKET_CLOSED'?'MARKET CLOSED':'TICK KUTILMOQDA';
  liveLabel(label+' · yopilgan sham narxi',chartColors.gold);
 }
