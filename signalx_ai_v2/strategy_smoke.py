@@ -931,7 +931,21 @@ assert 'view["ai_review"]' in app_text
 print("Independent M5 AI review: WAIT included, consensus and observed-plan safety passed.")
 
 # M1 review cadence does not change the eight M5 execution frames.
-assert "AI_REVIEW_INTERVAL_SECONDS = 60" in app_text
+market_budget_names={"AI_REVIEW_INTERVAL_SECONDS","MARKET_OPTIONAL_HOURLY","MARKET_OPTIONAL_REQUESTS"}
+market_budget_nodes=[n for n in tree.body if (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in market_budget_names for t in n.targets)) or (isinstance(n,ast.FunctionDef) and n.name=="take_optional_market_slot")]
+from collections import deque
+market_budget_ns={"deque":deque}
+exec(compile(ast.Module(body=market_budget_nodes,type_ignores=[]),"<market-budget>","exec"),market_budget_ns)
+cadence=market_budget_ns["AI_REVIEW_INTERVAL_SECONDS"]
+optional_per_hour=market_budget_ns["MARKET_OPTIONAL_HOURLY"]
+assert cadence==300
+assert 2*(86400//cadence)+24*optional_per_hour<=800
+take_slot=market_budget_ns["take_optional_market_slot"]
+assert all(take_slot(10000) for _ in range(optional_per_hour))
+assert not take_slot(13599)
+assert take_slot(13600)
+assert 'priority=frame=="M1"' in app_text
+assert 'optional=not priority' in app_text
 assert "poll_seconds=AI_REVIEW_INTERVAL_SECONDS" in app_text
 assert 'minute_close=ends.get("M1")' in app_text
 assert 'scans.get(key,{}).get("review_close")!=minute_close' in app_text
@@ -953,7 +967,7 @@ assert older_merge(current,[[0,20,22,19,21]],5)==current
 assert older_merge(current,page,3)==current
 assert 'params["end_date"]=history_end' in app_text
 assert "signalx_history_archive" in app_text
-assert "HISTORY_BACKFILL_NEXT=now+120" in app_text
+assert "HISTORY_BACKFILL_NEXT=now+900" in app_text
 print("Persistent analysis history and overlapping page safety passed.")
 
 # AI Trade reuses one observed model reply and does not count correlated strategies twice.
