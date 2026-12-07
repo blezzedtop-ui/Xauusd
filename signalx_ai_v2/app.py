@@ -483,7 +483,8 @@ def queue_paper_signal(state,key,setup,frame,now):
     # The same strategy/candle/side may be queued only once, across restarts.
     positions,pending=paper_book(state)
     side=setup.get("signal")
-    if not auto_allowed([key]) or side not in ("BUY","SELL") or not setup.get("ai_approved"):return False
+    if not auto_allowed([key]) or side not in ("BUY","SELL"):return False
+    if not setup.get("ai_approved") and not (setup.get("signal_origin")=="TECHNICAL_DEMO" and technical_demo_candidate(key,setup,now)):return False
     close=setup.get("candle_close")
     if not isinstance(close,(int,float)) or not math.isfinite(close):return False
     sid=f"{key}:{frame}:{int(close)}:{side}"
@@ -1256,6 +1257,24 @@ def selected_votes(state,key,votes):
     for v in ranked:unique.setdefault(model_identity(v["model"]),v)
     return list(unique.values())
 
+def paper_technical_only(now):
+    # Fail closed on missing/invalid configuration; no indefinite bypass.
+    try:until=int(os.getenv("SIGNALX_PAPER_TECHNICAL_UNTIL","0"))
+    except ValueError:return False
+    return 0<until-now<=86400
+
+
+def technical_demo_candidate(key,setup,now):
+    if key not in AI_FAMILIES or not paper_technical_only(now):return False
+    side=setup.get("technical_candidate")
+    if side not in ("BUY","SELL") or setup.get("candidate")!=side:return False
+    levels=setup.get("levels",{})
+    try:en,sl,t1,t2=(levels[k] for k in ("entry","sl","tp1","tp2"))
+    except (KeyError,TypeError):return False
+    if not all(type(p) in (float,int) and math.isfinite(p) and p>0 for p in (en,sl,t1,t2)):return False
+    return sl<en<t1<=t2 if side=="BUY" else sl>en>t1>=t2
+
+
 def strategy_consensus(key,side,replies,total):
     # Input has already been validated and deduplicated by model identity.
     valid=[v for v in replies if v in ("BUY","SELL","WAIT")]
@@ -1675,6 +1694,7 @@ def advance(bar, symbol):
         keys=order.get("strategies",[]);sid=order.get("signal_id")
         reason=None
         if not auto_allowed(keys) or not analysis_enabled(symbol):reason="AutoTrade yoki Analysis OFF"
+        elif order.get("signal_origin")=="TECHNICAL_DEMO" and not paper_technical_only(time.time()):reason="Vaqtinchalik texnik demo rejimi tugadi"
         elif not paper_feed_ready(symbol,time.time()):reason="Eskirgan yoki uzilgan narx oqimi"
         elif time.time()-(t+300)>600 or t+300-order["after"]>900:reason="Entry expired"
         elif STATE["halted"]:reason="Ijro to‘xtatilgan"
@@ -1852,7 +1872,7 @@ async def tick(symbol):
                         setup["review_candle_close"]=minute_close
                         due[key]=setup
                         scans[key]={"frame":frame,"close":close_ts,"review_close":minute_close}
-                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts:
+                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts and (old.get("signal_origin")!="TECHNICAL_DEMO" or paper_technical_only(now)):
                         setup=old
                     else:
                         setup["signal"]="WAIT";setup["reason"]="Yangi yopilgan "+frame+" sham kutilmoqda"
@@ -1914,7 +1934,9 @@ async def tick(symbol):
                         side=setup["candidate"]
                         panel=selected_votes(STATE,key,votes)
                         replies=[v.get("strategies",{}).get(key) for v in panel]
-                        independent_side=choose_independent_ai_signal(key,setup,replies,total)
+                        demo_mode=key in AI_FAMILIES and paper_technical_only(time.time())
+                        setup["ai_confirmation_optional"]=demo_mode
+                        independent_side=None if demo_mode else choose_independent_ai_signal(key,setup,replies,total)
                         if independent_side:
                             side=independent_side
                             setup["candidate"]=side
@@ -1925,10 +1947,15 @@ async def tick(symbol):
                             setup["signal_origin"]="TECHNICAL" if side in ("BUY","SELL") else "WAIT"
                         setup.update(strategy_consensus(key,side,replies,total))
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
-                        if not paper_feed_ready(symbol,time.time()):
+                        checked_at=time.time()
+                        if not paper_feed_ready(symbol,checked_at):
                             setup["ai_approved"]=False;setup["signal"]="WAIT";setup["reason"]+=" | Jonli narx oqimi eskirgan yoki uzilgan"
-                        if setup["ai_approved"]:
+                        elif setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
+                        elif demo_mode and checked_at-minute_close<180 and technical_demo_candidate(key,setup,checked_at):
+                            setup.update(signal=side,signal_origin="TECHNICAL_DEMO")
+                            setup["reason"]+=" | DEMO · AI tasdig‘isiz"
+                            approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
                         setup["ai_analyzed_at"]=review_end if setup["ai_answered"] else None
                         remember_strategy_signal(STATE,key,setup)
@@ -1945,8 +1972,12 @@ async def tick(symbol):
                     directions={strategies[k]["signal"] for k in approved}
                     signal=next(iter(directions)) if len(directions)==1 else "WAIT"
                     STATE["signal"]=signal
-                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else ("WAIT: AI javobi "+str(answered)+"/3 · "+(STATE.get("model_coverage",{}).get("note") or "limit/cooldown yoki provayder xatosi")) if answered<3 else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas"
-                    print("AI_REVIEW_DONE "+json.dumps({"symbol":symbol,"answered":answered,"attempted":len(votes),"approved":approved,"review_close":minute_close,"status":STATE["ai_review"]["status"]},separators=(",",":")),flush=True)
+                    technical_mode=paper_technical_only(time.time())
+                    if technical_mode:
+                        STATE["note"]="DEMO · texnik strategiyalarda AI tasdig‘i ixtiyoriy · "+(", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: yaroqli yangi signal yo‘q")
+                    else:
+                        STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else ("WAIT: AI javobi "+str(answered)+"/3 · "+(STATE.get("model_coverage",{}).get("note") or "limit/cooldown yoki provayder xatosi")) if answered<3 else "WAIT: mustaqil AI tasdig‘i yoki xavfsiz narx rejasi yetarli emas"
+                    print("AI_REVIEW_DONE "+json.dumps({"symbol":symbol,"answered":answered,"attempted":len(votes),"approved":approved,"technical_demo":technical_mode,"review_close":minute_close,"status":STATE["ai_review"]["status"]},separators=(",",":")),flush=True)
                     if len(directions)>1:STATE["note"]+=" | BUY/SELL mustaqil virtual bitimlar"
                     for key in approved:
                         setup=strategies[key]
@@ -2732,7 +2763,7 @@ async def chart_shared_ai(body:ChartAIInput):
 @app.get("/api/health")
 def health():
     view=autotrade_view()
-    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view,"analysis_enabled":analysis_controls()}
+    return {"ok":True,"mode":"PAPER_ONLY","technical_demo":paper_technical_only(time.time()),"configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view,"analysis_enabled":analysis_controls()}
 
 class AutoControl(BaseModel):
     enabled:StrictBool

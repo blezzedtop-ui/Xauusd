@@ -1037,3 +1037,35 @@ assert "if updated==AI_SETTINGS:return settings_view()" in app_text
 assert "parallel_task=asyncio.gather" in app_text and "cached_strategy_snapshot" in app_text
 assert "AI_REVIEW_DONE" in app_text
 print("AI analysis recovery: unchanged settings preserve state, parallel free fallback, closed candle cache and quorum diagnostics passed.")
+
+# Temporary technical confirmation bypass is explicit, fail-closed and paper-only.
+demo_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in {"paper_technical_only","technical_demo_candidate","queue_paper_signal"}]
+from types import SimpleNamespace
+demo_env={}
+demo_entries=[]
+demo_ns={"os":SimpleNamespace(getenv=lambda k,default:demo_env.get(k,default)), "math":math,
+    "AI_FAMILIES":{"trendline":"trend"}, "paper_book":lambda s:([],s.setdefault("orders",[])),
+    "auto_allowed":lambda keys:True, "PAPER_LOT":.01, "entry":lambda *a,**kw:demo_entries.append((a,kw))}
+exec(compile(ast.Module(body=demo_nodes,type_ignores=[]),"<paper-technical>","exec"),demo_ns)
+now=1000
+plan={"candidate":"BUY","technical_candidate":"BUY","candle_close":900,"signal":"BUY","ai_approved":False,
+    "signal_origin":"TECHNICAL_DEMO","levels":{"entry":100,"sl":99,"tp1":101,"tp2":102}}
+queue=demo_ns["queue_paper_signal"]
+allowed=demo_ns["technical_demo_candidate"]
+assert not allowed("trendline",plan,now) and not queue({},"trendline",plan,"M5",now)
+demo_env["SIGNALX_PAPER_TECHNICAL_UNTIL"]="invalid"
+assert not allowed("trendline",plan,now)
+demo_env["SIGNALX_PAPER_TECHNICAL_UNTIL"]="90000"
+assert not allowed("trendline",plan,now)
+demo_env["SIGNALX_PAPER_TECHNICAL_UNTIL"]="1100"
+assert not allowed("ai_trade",plan,now) and not allowed("master_trade",plan,now)
+assert not allowed("trendline",{**plan,"technical_candidate":"WAIT"},now)
+assert not allowed("trendline",{**plan,"levels":{**plan["levels"],"sl":101}},now)
+assert not allowed("trendline",{**plan,"levels":{**plan["levels"],"entry":float("nan")}},now)
+demo_state={}
+assert allowed("trendline",plan,now) and queue(demo_state,"trendline",plan,"M5",now)
+assert demo_state["orders"][0]["signal_origin"]=="TECHNICAL_DEMO" and not plan["ai_approved"]
+assert not queue(demo_state,"trendline",plan,"M5",now)
+assert not queue({},"trendline",plan,"M5",1100)
+assert queue({},"trendline",{**plan,"ai_approved":True,"signal_origin":"TECHNICAL"},"M5",1100)
+print("Temporary paper bypass: valid setup only, no synthetic AI confirmation, duplicate and expiry safety passed.")
