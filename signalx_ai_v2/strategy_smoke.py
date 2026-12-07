@@ -763,10 +763,8 @@ print("Technical V3 causal BUY/SELL, first retest, EMA, structural 1R/2R and par
 
 # Market failover and structural paper execution fixtures; no external calls or orders.
 recovery_ns={"math":math}
-recovery_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("coinbase_rows","structural_plan","structural_exit")]
+recovery_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("structural_plan","structural_exit")]
 exec(compile(ast.Module(body=recovery_nodes,type_ignores=[]),"recovery-fixtures","exec"),recovery_ns)
-parse=recovery_ns["coinbase_rows"]
-assert parse([[300,99,102,100,101,10],[600,100,103,101,102,20],[900,1,2,1,2,1],[0,10,9,10,10,1]],300,0,900)=={300:[300,100.,102.,99.,101.],600:[600,101.,103.,100.,102.]}
 plan=recovery_ns["structural_plan"]
 assert plan("BUY",{"sl":99,"tp1":101,"tp2":102},100,[0,100,100.5,99.5,100])["risk"]==1
 assert plan("SELL",{"sl":101,"tp1":99,"tp2":98},100,[0,100,100.5,99.5,100])["risk"]==1
@@ -780,7 +778,7 @@ assert exit_({**p,"partial_done":True},[0,98,100,97,98])==[("SL",98,.5)]
 assert exit_({**p,"partial_done":True},[0,101,102.5,100,102])==[("TP",102,.5)]
 assert exit_({"side":"SELL","sl":101,"tp1":99,"tp2":98,"partial_done":False},[0,100,100.5,97.5,98])==[("TP1",99,.5),("TP",98,.5)]
 assert "MARKET_QUOTA_COOLDOWN" in app_text and "async def coinbase_bars" not in app_text
-print("Market recovery and structural PAPER ONLY: closed Coinbase candles, valid next-bar entry, stop-first, both target halves and risk checks passed.")
+print("Structural PAPER ONLY: valid next-bar entry, stop-first, both target halves and risk checks passed.")
 
 # Disabled instruments never enter provider or scan work, even from a direct call.
 control_tree=ast.parse(app_text)

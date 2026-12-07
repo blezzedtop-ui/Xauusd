@@ -524,17 +524,6 @@ async def twelve_history(client,params):
             print("MARKET_QUOTA_COOLDOWN Twelve Data HTTP 429; 900 seconds",flush=True)
         return response
 
-def coinbase_rows(payload,seconds,start,end):
-    if not isinstance(payload,list):raise ValueError("Coinbase candle response invalid")
-    out={}
-    for x in payload:
-        try:
-            t,l,h,o,c=int(x[0]),float(x[1]),float(x[2]),float(x[3]),float(x[4])
-            if start<=t and t+seconds<=end and t%seconds==0 and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
-                out[t]=[t,o,h,l,c]
-        except (ValueError,TypeError,IndexError,OverflowError):continue
-    return out
-
 async def candles(client,symbol):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
     return await twelve_candles(client,symbol)
@@ -1495,7 +1484,7 @@ async def tick(symbol):
         except Exception as exc:
             print("MARKET_WORKER "+symbol+" "+type(exc).__name__,flush=True)
             STATE["signal"]="WAIT"
-            STATE["note"]=("XAU/USD bozori yopiq · tarixiy API limitda" if symbol=="XAU/USD" and not gold_session_open(time.time()) else "Market data / AI: "+("Twelve Data limit · cooldown" if time.monotonic()<MARKET_RETRY_UNTIL and (symbol!="BTC/USD" or BTC_SOURCE!="coinbase") else type(exc).__name__))
+            STATE["note"]=("XAU/USD bozori yopiq · tarixiy API limitda" if symbol=="XAU/USD" and not gold_session_open(time.time()) else "Market data / AI: "+("Twelve Data limit · cooldown" if time.monotonic()<MARKET_RETRY_UNTIL else type(exc).__name__))
             STATE["updated"]=utcnow().isoformat()
             STATE["votes"]=[]
             for setup in STATE.get("strategies",{}).values():
@@ -1846,7 +1835,7 @@ def live_chart_snapshot(symbol,frame,feed,now):
     bins=LIVE_MINUTES[symbol]
     obs=[bins[k] for k in sorted(bins) if start<=k<start+sec]
     if not obs:return result
-    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True,missing_bars=max(0,(start-closed)//sec) if symbol=="BTC/USD" else 0)
+    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True,missing_bars=max(0,(start-closed)//sec) if symbol!="XAU/USD" else 0)
     return result
 
 async def live_quote_worker():
