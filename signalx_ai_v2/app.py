@@ -1,5 +1,6 @@
 """SignalX AI v2 - isolated, paper-only research terminal."""
 import asyncio, datetime as dt, json, math, os, secrets, time, hashlib, hmac
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from technical_views import build_views, chart_context as views_chart_context, VERSION as VIEWS_VERSION
@@ -100,7 +101,9 @@ def live_engine_for(key):
 MIN_AI_MODELS = 2
 MODEL_BATCH = 4
 MODEL_SCAN_SECONDS = 50
-AI_REVIEW_INTERVAL_SECONDS = 60
+# Two core history requests per cycle (M5 and M1) fit within a
+# Basic-sized quota when combined with the optional request allowance.
+AI_REVIEW_INTERVAL_SECONDS = 300
 MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
 EXPLABS_RETRY_UNTIL=0.0
@@ -121,6 +124,8 @@ BASE_CACHE = {}
 MARKET_RETRY_UNTIL=0.0
 MARKET_REQUEST_LOCK=asyncio.Lock()
 MARKET_NEXT=0.0
+MARKET_OPTIONAL_HOURLY=8
+MARKET_OPTIONAL_REQUESTS=deque()
 DISPLAY_CANDLE_CACHE = {}
 AI_MODES = ("ECO","SMART","MAX_POWER")
 FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
@@ -606,10 +611,19 @@ async def guard(auth):
 def entry(STATE, kind, **fields):
     STATE["journal"] = ([{"time": utcnow().isoformat(), "kind": kind, **fields}] + STATE["journal"])[:150]
 
-async def twelve_history(client,params):
+def take_optional_market_slot(now):
+    while MARKET_OPTIONAL_REQUESTS and now-MARKET_OPTIONAL_REQUESTS[0]>=3600:
+        MARKET_OPTIONAL_REQUESTS.popleft()
+    if len(MARKET_OPTIONAL_REQUESTS)>=MARKET_OPTIONAL_HOURLY:return False
+    MARKET_OPTIONAL_REQUESTS.append(now)
+    return True
+
+async def twelve_history(client,params,*,optional=False):
     global MARKET_RETRY_UNTIL,MARKET_NEXT
     async with MARKET_REQUEST_LOCK:
         if time.monotonic()<MARKET_RETRY_UNTIL:raise ValueError("Twelve Data quota cooldown")
+        if optional and not take_optional_market_slot(time.monotonic()):
+            raise ValueError("Optional market history allowance exhausted")
         delay=MARKET_NEXT-time.monotonic()
         if delay>0:await asyncio.sleep(delay)
         MARKET_NEXT=time.monotonic()+8
@@ -685,7 +699,7 @@ def trend_context(frame):
     if frame=="W1":return ("W1","MN1")
     return ("MN1","MN1")
 
-async def native_bars(client,symbol,frame,limit=400,history_end=None):
+async def native_bars(client,symbol,frame,limit=400,history_end=None,*,priority=False):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
@@ -700,7 +714,7 @@ async def native_bars(client,symbol,frame,limit=400,history_end=None):
     incremental=bool(history_end is None and len(previous)>=100 and 0<=now-previous[-1][0]<120*seconds)
     params={"symbol":symbol,"interval":interval,"outputsize":128 if incremental else limit,"timezone":"UTC","apikey":MARKET}
     if history_end is not None:params["end_date"]=history_end
-    resp=await twelve_history(client,params)
+    resp=await twelve_history(client,params,optional=not priority)
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
         print("MARKET_HISTORY "+symbol+" "+frame+" HTTP="+str(resp.status_code)+" code="+str(data.get("code","unknown"))[:12],flush=True)
@@ -762,7 +776,7 @@ async def timeframe_data(client,symbol,base,frames):
         if len(agg)>=target:
             tf[frame]=agg[-target:];ends[frame]=agg[-1][0]+seconds
         else:
-            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame,target)
+            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame,target,priority=frame=="M1")
             except (ValueError,httpx.HTTPError,KeyError,TypeError):
                 cached=TF_CACHE.get((symbol,frame,target)) or TF_CACHE.get((symbol,frame))
                 if cached and cached[1] and (not agg or cached[2]>=agg[-1][0]+seconds):
@@ -1400,7 +1414,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
     headers={"Authorization":"Bearer "+EXPLABS}
     base="https://api.experientiallabs.ai/v1"
     payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","review_candle_close","trendline_market_features","independent_plans")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
-    system=("Review all eight XAU/USD paper-trading strategies on each new closed M1 candle, using the existing M5 entry rules and higher-timeframe evidence. "
+    system=("Review all eight XAU/USD paper-trading strategies using the latest supplied closed M1 candle, existing M5 entry rules and higher-timeframe evidence. "
         "Use only supplied observed prices and technical evidence; economic news is not a criterion. "
         "The deterministic candidate is one source, not the only source. If candidate is BUY/SELL, confirm only that direction if its strategy evidence and plan are valid. "
         "If candidate is WAIT, independently look for BUY/SELL using that strategy's technical lens; select a direction only when the supplied independent_plans contains that direction and the closed candle evidence supports it. "
@@ -1705,7 +1719,10 @@ async def tick(symbol):
         if not READY or not STORE_OK or STATE["halted"]:
             return
         paused=not analysis_enabled(symbol)
-        if paused and not STATE.get("position"):return
+        if paused and not (STATE.get("position") or STATE.get("paper_positions")):return
+        # Cached charts and the quote stream remain independently available.
+        if symbol=="XAU/USD" and not gold_session_open(time.time()) and time.monotonic()<MARKET_RETRY_UNTIL:
+            return
         poll_seconds=AI_REVIEW_INTERVAL_SECONDS
         bucket=int(time.time())//poll_seconds
         if STATE["last_poll"]==bucket:
@@ -1720,7 +1737,13 @@ async def tick(symbol):
                     # Reuse the display history request if it has a genuinely recent official M5 close.
                     shared=TF_CACHE.get((symbol,"M5",5000 if symbol=="XAU/USD" else 2000))
                     if shared and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
-                    else:rows=await candles(client,symbol)
+                    else:
+                        try:rows=await candles(client,symbol)
+                        except (ValueError,httpx.HTTPError):
+                            # A fetch error is not a new candle. Reuse only recent,
+                            # already validated M5 history; freshness checks still run.
+                            rows=cached[1] if cached and cached[1] else HISTORY_ARCHIVE.get((symbol,"M5"),[])
+                            if len(rows)<100 or not 0<=time.time()-(rows[-1][0]+300)<600:raise
                     archive=HISTORY_ARCHIVE.get((symbol,"M5"),[])
                     rows=merge_trendline_history(archive,rows,5000)
                     HISTORY_ARCHIVE[(symbol,"M5")]=rows
@@ -1851,7 +1874,7 @@ async def tick(symbol):
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
                 if due:
-                    # Every fresh M1 close is reviewed, including WAIT, with M5 entry rules unchanged.
+                    # Review the latest fresh M1 close on the quote-budget cadence; M5 entry rules stay unchanged.
                     # Quota and provider cooldowns remain enforced inside ai_votes.
                     plans=independent_ai_plans(tf,ends)
                     for key,setup in due.items():
@@ -2164,7 +2187,7 @@ async def history_backfill_step():
         HISTORY_ARCHIVE_NEXT_SAVE=now+900
         try:await asyncio.to_thread(history_archive_save,dict(HISTORY_ARCHIVE))
         except Exception as exc:print("HISTORY_ARCHIVE_SAVE "+type(exc).__name__,flush=True)
-    # At most one older-page request per 120 seconds, only with spare time.
+    # At most one older-page request per 15 minutes, only with spare time.
     # Normal M1 analysis, market rate limit and 429 cooldown take precedence.
     if now<HISTORY_BACKFILL_NEXT or now<MARKET_RETRY_UNTIL or MARKET_REQUEST_LOCK.locked() or time.time()%60>32:return
     candidates=[(symbol,frame,rows,ANALYSIS_HISTORY_TARGETS[frame]) for (symbol,frame),rows in HISTORY_ARCHIVE.items()
@@ -2172,7 +2195,7 @@ async def history_backfill_step():
     if not candidates:return
     symbol,frame,rows,target=max(candidates,key=lambda x:1-len(x[2])/x[3])
     key=(symbol,frame)
-    HISTORY_BACKFILL_NEXT=now+120
+    HISTORY_BACKFILL_NEXT=now+900
     HISTORY_BACKFILL_RETRY[key]=now+600
     try:
         end=historical_page_end(rows,frame)
@@ -2749,7 +2772,7 @@ def read_autotrade():
 @app.post("/api/autotrade")
 async def write_autotrade(body:AutoControl):
     if set(body.strategies)!=set(STRATEGIES):
-        raise HTTPException(400,"Barcha 6 ta strategiya sozlamalari kerak")
+        raise HTTPException(400,f"Barcha {len(STRATEGIES)} ta strategiya sozlamalari kerak")
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
     async with LOCK:
         updated={"enabled":body.enabled,"strategies":dict(body.strategies),"independent_paper_v1":True}
