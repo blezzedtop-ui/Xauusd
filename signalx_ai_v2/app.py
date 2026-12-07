@@ -108,7 +108,7 @@ LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
 TRENDLINE_HISTORY_LIMIT=5000
-ANALYSIS_HISTORY_TARGETS={"M1":2000,"M5":5000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000}
+ANALYSIS_HISTORY_TARGETS={"M5":5000,"M1":2000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000}
 HISTORY_ARCHIVE={}
 HISTORY_BACKFILL_RETRY={}
 HISTORY_BACKFILL_NEXT=0.0
@@ -634,10 +634,12 @@ async def twelve_candles(client, symbol):
         if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now and valid_market_bar(symbol,t,t+300):
             rows[t] = [t,o,h,l,c]
     out = [rows[t] for t in sorted(rows)]
-    if len(out) < 100:
+    if len(out) < (1 if incremental else 100):
+        if incremental and previous_rows:return previous_rows
         raise ValueError("Not enough closed market candles")
     if incremental and out[-1][0]<previous_rows[-1][0]:return previous_rows
     result=merge_trendline_history(previous_rows,out,5000)
+    if len(result)<100:raise ValueError("Insufficient overlapping M5 history")
     HISTORY_ARCHIVE[(symbol,"M5")]=result
     return result
 
@@ -714,12 +716,17 @@ async def native_bars(client,symbol,frame,limit=400,history_end=None):
                 by_time[t]=([t,o,h,l,c],end_ts)
         except (ValueError,KeyError,TypeError,OverflowError):continue
     ordered=[by_time[t] for t in sorted(by_time)]
-    if len(ordered)<24:raise ValueError("Not enough closed timeframe candles")
+    if len(ordered)<(1 if incremental else 24):
+        if incremental and old:return old[1:]
+        raise ValueError("Not enough closed timeframe candles")
     rows=[x[0] for x in ordered];close_ts=ordered[-1][1]
     if history_end is not None:return rows,close_ts
     if previous and rows[-1][0]<previous[-1][0]:
-        return old[1:] if old else (previous,previous[-1][0]+seconds)
+        # Never replace a newer cached feed with an older vendor response.
+        if old and old[1][-1][0]>=previous[-1][0]:return old[1:]
+        raise ValueError("Provider history is older than archive")
     rows=merge_trendline_history(previous,rows,limit)
+    if len(rows)<24:raise ValueError("Insufficient overlapping timeframe history")
     if limit==ANALYSIS_HISTORY_TARGETS.get(frame):HISTORY_ARCHIVE[(symbol,frame)]=rows
     TF_CACHE[key]=(bucket,rows,close_ts)
     return rows,close_ts
