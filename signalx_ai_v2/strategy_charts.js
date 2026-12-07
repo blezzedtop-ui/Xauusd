@@ -14,6 +14,7 @@ let liveTimer=null,liveRequest=null,liveSnapshot=null,liveBarTime=null;
 let trendStructure=[],trendAutoFit=true;
 const ictOptions={liquidity:true,levels:true,asia:true,structure:true,fvg:true,ob:true,range:true,sessions:false,historical:false};
 const technicalOptions={ema:true,bb:true,dc:true,snr:true,squeeze:true,events:true,historical:false,rsi:true,macd:true,adx:true};
+const trendOptions={GLOBAL_ASC:true,GLOBAL_DESC:true,LOCAL_ASC:true,LOCAL_DESC:true,globalZones:true,localZones:true,confluence:true,higher:false,historical:false,ai:false};
 const obOptions={higher:false,historical:false},snrOptions={higher:false,historical:false},classicOptions={D1:true,W1:false,MN1:false,zones:true,patterns:true,trendlines:true,ema:true};
 function trendRange(bars,lines,group=null){
  const indices=new Map(bars.map((b,i)=>[b.time,i]));
@@ -64,7 +65,7 @@ function startLive(p,fetcher,g){
  };loop();
 }
 function refreshAITrend(p,L,fetcher,g){
- if(p.strategy!=='trendline'||!p.bars?.length||!p.candle_close)return;
+ if(p.strategy!=='trendline'||!trendOptions.ai||p.analysis_enabled===false||!p.bars?.length||!p.candle_close)return;
  if(aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&['AI_OK','NO_STRUCTURE'].includes(aiTrend.status))return;
  if(aiRequest||Date.now()-aiRequestedAt<20000)return;
  aiRequestedAt=Date.now();const controller=new AbortController();aiRequest=controller;
@@ -100,6 +101,7 @@ function registerAnalysisOverlays(L){
   if(![x1,x2,y1,y2].every(finite))return [];
   const left=Math.min(x1,x2),right=Math.max(x1,x2);if(right<0||left>b.width)return [];
   const result=[];
+  if(it.kind==='slope'&&it.band){const a=c[2],z=c[3];if(a&&z)result.push({type:'polygon',attrs:{coordinates:[c[0],c[1],z,a]},styles:{style:'fill',color:it.fill},ignoreEvent:true});}
   if(it.kind==='zone'){
    const x=Math.max(0,left),top=Math.min(y1,y2),w=Math.max(1,Math.min(b.width,right)-x);
    result.push({type:'rect',attrs:{x,y:top,width:w,height:Math.max(1,Math.abs(y2-y1))},styles:{style:'stroke_fill',color:it.fill||'#e7c27018',borderColor:it.color,borderSize:1},ignoreEvent:true});
@@ -110,6 +112,7 @@ function registerAnalysisOverlays(L){
   }
   return result;
  }});
+ L.registerOverlay({name:'signalx_trend_band',totalStep:5,lock:true,needDefaultPointFigure:false,needDefaultXAxisFigure:false,needDefaultYAxisFigure:false,createPointFigures:({coordinates:c,overlay:o})=>c.length===4?[{type:'polygon',attrs:{coordinates:[c[0],c[1],c[3],c[2]]},styles:{style:'fill',color:o.extendData.fill},ignoreEvent:true}]:[]});
  L.registerOverlay({name:'signalx_marker',totalStep:2,lock:true,needDefaultPointFigure:false,needDefaultXAxisFigure:false,needDefaultYAxisFigure:false,
  createPointFigures:({coordinates:c,overlay:o})=>{
   if(!c.length||!o.extendData)return [];const a=c[0],m=o.extendData,below=m.position==='belowBar',dy=below?1:-1;
@@ -139,7 +142,7 @@ function makeKlineAdapter(L,node){
    const start=it.start??first,end=it.end??last;
    if(!finite(it.price)||!timeToIndex.has(start)||!timeToIndex.has(end))continue;
    const endPrice=it.kind==='line'?it.price:it.price2;if(!finite(endPrice))continue;
-   add('signalx_level','signalx-levels',[point(start,it.price),point(end,endPrice)],it,it.kind==='zone'?-1:1);
+   const pts=[point(start,it.price),point(end,endPrice)];if(it.band&&finite(it.band))pts.push(point(start,it.price+it.band),point(end,endPrice+it.band));add(it.band?'signalx_trend_band':'signalx_level','signalx-levels',pts,it,it.kind==='zone'||it.band?-1:1);
   }
  }
  function rebuildMarkers(){
@@ -210,7 +213,7 @@ function renderTechnicalPanels(p,historical){
 }
 function draw(p,L){
  if(!chart)create(L);
- const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(['ict','fibonacci','ob','snr','classic','technical'].includes(p.strategy)&&x.timeframe==='M5')));
+ const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(['ict','fibonacci','ob','snr','classic','technical','trendline'].includes(p.strategy)&&x.timeframe==='M5')));
  const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
@@ -226,13 +229,13 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v6')||(p.strategy==='technical'&&h.engine!=='smart-technical-ai-v4')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')||(p.strategy==='snr'&&h.engine!=='smart-snr-ai-v1')||(p.strategy==='classic'&&h.engine!=='smart-classic-ai-v1')?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='smart-trendline-global-local-v5')||(p.strategy==='ict'&&h.engine!=='ict-smart-v6')||(p.strategy==='technical'&&h.engine!=='smart-technical-ai-v4')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')||(p.strategy==='snr'&&h.engine!=='smart-snr-ai-v1')||(p.strategy==='classic'&&h.engine!=='smart-classic-ai-v1')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  // Cross-timeframe Fibonacci overlays preserve prices and map timestamps only to real displayed candles.
  const anchor=t=>{
    if(times.has(t))return t;
-   if(!['ict','fibonacci','ob','snr','classic','technical'].includes(p.strategy)||!finite(t))return null;
+   if(!['ict','fibonacci','ob','snr','classic','technical','trendline'].includes(p.strategy)||!finite(t))return null;
    let lo=0,hi=bars.length-1,ix=-1;
    while(lo<=hi){const m=(lo+hi)>>1;if(bars[m].time<=t){ix=m;lo=m+1;}else hi=m-1;}
    if(ix<0)return null;
@@ -314,7 +317,7 @@ function draw(p,L){
    if(historical){line(levels.support,'OLD SUPPORT',chartColors.green);line(levels.resistance,'OLD RESISTANCE',chartColors.red);}
  }
  let activeTrendDrawn=false,activeTrendUp=null,structure=[];
- if(p.strategy==='trendline'&&historical&&historical.engine!=='strict-ai-trendline-v4'){
+ if(p.strategy==='trendline'&&historical&&historical.engine!=='smart-trendline-global-local-v5'){
    const a=anchor(levels.anchor1_time),b=anchor(levels.anchor2_time),current=historical?anchor(historical.time):anchor(st.candle_open)||latest;
    const color=levels.anchor2_price>levels.anchor1_price?chartColors.green:chartColors.red;
    if(a!==null&&b!==null&&finite(levels.anchor1_price)&&finite(levels.anchor2_price)){
@@ -324,8 +327,8 @@ function draw(p,L){
    }
  }
  // The exact geometrically validated line behind the worker's AI signal.
- if(p.strategy==='trendline'&&active.engine==='strict-ai-trendline-v4'&&levels.body_crosses===0&&
-    (historical||(!p.market_closed&&!p.halted&&st.candle_close===p.candle_close&&['BUY','SELL'].includes(st.signal)))){
+ if(p.strategy==='trendline'&&active.engine==='smart-trendline-global-local-v5'&&levels.body_crosses===0&&
+    (historical||(!p.market_closed&&!p.halted&&['BUY','SELL'].includes(st.signal)))){
    const a=anchor(levels.anchor1_time),end=anchor(levels.line_end_time);
    if(a!==null&&end!==null&&finite(levels.anchor1_price)&&finite(levels.line_end_price)){
      items.push({kind:'slope',start:a,end,price:levels.anchor1_price,price2:levels.line_end_price,color:'#e7c270',width:3,dash:levels.line_status==='BROKEN',label:'AI '+(historical?historical.side:st.signal)+' · '+(levels.trade_event||'TRENDLINE')});
@@ -333,11 +336,23 @@ function draw(p,L){
  }
  // Structural overlays are not signals and remain available in WAIT.
  if(p.strategy==='trendline'&&!historical){
-   structure=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close&&aiTrend.status==='AI_OK'?(aiTrend.lines||[]).filter(t=>times.has(t.start)&&times.has(t.end)&&finite(t.price)&&finite(t.price2)):[];
-   for(const t of structure){
-     const color=t.up?'#32e7a7':'#ff6377';
-     items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,trendGroup:t.group,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')+(t.historical_only?' · OLD':'')});
-   }
+   const c=p.trend_context_v5||{},chosen=trendOptions.ai&&aiTrend?.history_key===p.history_key&&aiTrend?.status==='AI_OK'?(aiTrend.lines||[]):null;
+   const local=c.lines||[];
+   structure=local.map(t=>{const q=chosen?.find(x=>x.group===t.group&&x.status==='ACTIVE'&&x.touches>=3);return q?{...q,frame:p.timeframe,zone_width:t.zone_width,ai_selected:true}:t;});
+   if(trendOptions.historical)structure.push(...(c.old||[]));
+   const palette={GLOBAL_ASC:'#30d59a',GLOBAL_DESC:'#f27886',LOCAL_ASC:'#72a5ff',LOCAL_DESC:'#e7c270'};
+   const paint=(t,higher=false)=>{
+     if(!trendOptions[t.group]||!trendOptions.historical&&(t.status==='BROKEN'||t.historical_only))return;
+     const a=anchor(t.start),b=anchor(t.end);
+     if(a===null||b===null||a===b||!finite(t.price)||!finite(t.price2))return;
+     const color=palette[t.group]||chartColors.muted,old=t.status==='BROKEN'||t.historical_only,global=t.group.startsWith('GLOBAL'),label=(t.ai_selected?'AI ':'')+t.group.replace('_',' ')+' · '+(t.frame||p.timeframe)+' · '+t.touches+'T'+(old?' · OLD':t.touches<3?' · CANDIDATE':'');
+     const w=t.zone_width;
+     if(!old&&t.touches>=3&&finite(w)&&w>0&&(global?trendOptions.globalZones:trendOptions.localZones))items.push({kind:'slope',start:a,end:b,price:t.price-w,price2:t.price2-w,band:2*w,fill:global?(t.up?'#30d59a18':'#f2788618'):(t.up?'#72a5ff20':'#e7c27020'),color});
+     items.push({kind:'slope',start:a,end:b,price:t.price,price2:t.price2,trendGroup:higher?null:t.group,color,width:global?3:2,dash:higher||!global||old||t.touches<3,label});
+   };
+   structure.forEach(t=>paint(t));
+   if(trendOptions.higher)for(const h of c.higher||[])for(const t of h.lines||[])if(t.scope==='GLOBAL')paint(t,true);
+   if(trendOptions.confluence)for(const z of c.confluence||[])zone(z.low,z.high,'GLOBAL + LOCAL '+z.side,chartColors.gold,'#e7c27030',anchor(z.time));
  }
  if(p.strategy==='ob'){
    if(!historical){
@@ -421,7 +436,7 @@ function draw(p,L){
  if(p.strategy==='snr')for(const [key,label,color] of [['breakout_time','BREAK',chartColors.purple],['retest_time','RETEST',chartColors.gold],['sweep_time','SWEEP',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='fibonacci')for(const [key,label,color] of [['bos_time','BOS',chartColors.purple],['sweep_time','SWEEP',chartColors.gold],['retest_time','OTE RETEST',chartColors.green]])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='classic')for(const [key,label] of [['breakout_time','SETUP'],['retest_time','RETEST']])if(anchor(levels[key])!==null)marks.push({time:anchor(levels[key]),position:'inBar',color:chartColors.gold,shape:'circle',text:label});
- if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
+ if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:anchor(levels.breakout_time),position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(confirmed&&!historical&&anchor(st.candle_open)!==null&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:anchor(st.candle_open),position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
  // Map real paper exit events to their enclosing displayed candle; never infer old exit times from journal wall time.
  for(const e of p.outcomes||[]){if(!finite(e.time)||!['TP HIT','SL HIT'].includes(e.kind))continue;let a=0,b=bars.length-1,ix=-1;while(a<=b){const m=(a+b)>>1;if(bars[m].time<=e.time){ix=m;a=m+1;}else b=m-1;}
@@ -444,8 +459,8 @@ function draw(p,L){
  if(p.strategy==='trendline'&&!historical){
    const result=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close?aiTrend:null;
    const tradeText=confirmed?'AI '+st.signal+' · '+(levels.trade_event||'TRENDLINE')+' · AutoTrade virtual':(['BUY','SELL'].includes(st.candidate)?'Texnik '+st.candidate+' · AI tasdig‘i kutilmoqda':'Savdo signali WAIT');
-   const visualText=result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
-   $('lw-legend').textContent=visualText+' · '+tradeText+'. Grafik liniyasi alohida tahlil.';
+   const visualText=!trendOptions.ai?'V5 · mustaqil geometriya · '+structure.length+' chiziq · AI chart selection OFF':result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
+   $('lw-legend').textContent=visualText+' · '+tradeText+' · M5 quality '+fmt(levels.quality_score)+' · NEWS '+(st.news?.status||'UNKNOWN')+' · PAPER ONLY';
    const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');
    if(panel&&source&&cards){panel.hidden=false;source.textContent=visualText+(result?.provider?' · Provider: '+result.provider:'');cards.replaceChildren();
      for(const group of ['GLOBAL_DESC','GLOBAL_ASC','LOCAL_DESC','LOCAL_ASC']){
@@ -499,5 +514,5 @@ function init(){
  $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.klinecharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
-window.SignalXStrategyChart={technicalOption:key=>!!technicalOptions[key],toggleTechnical:key=>{if(Object.hasOwn(technicalOptions,key)){technicalOptions[key]=!technicalOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='technical')draw(lastPayload,L);}).catch(()=>{});}}},ictOption:key=>!!ictOptions[key],toggleICT:key=>{if(Object.hasOwn(ictOptions,key)){ictOptions[key]=!ictOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ict')draw(lastPayload,L);}).catch(()=>{});}}},classicOption:key=>!!classicOptions[key],toggleClassic:key=>{if(Object.hasOwn(classicOptions,key)){classicOptions[key]=!classicOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='classic')draw(lastPayload,L);}).catch(()=>{});}}},snrOption:key=>!!snrOptions[key],toggleSNR:key=>{if(Object.hasOwn(snrOptions,key)){snrOptions[key]=!snrOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='snr')draw(lastPayload,L);}).catch(()=>{});}}},obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ob')draw(lastPayload,L);}).catch(()=>{});}}},render,leave};
+window.SignalXStrategyChart={trendOption:key=>!!trendOptions[key],toggleTrend:key=>{if(Object.hasOwn(trendOptions,key)){trendOptions[key]=!trendOptions[key];if(key==='ai'&&!trendOptions.ai){aiRequest?.abort();aiTrend=null;}if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='trendline')draw(lastPayload,L);}).catch(()=>{});}}},technicalOption:key=>!!technicalOptions[key],toggleTechnical:key=>{if(Object.hasOwn(technicalOptions,key)){technicalOptions[key]=!technicalOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='technical')draw(lastPayload,L);}).catch(()=>{});}}},ictOption:key=>!!ictOptions[key],toggleICT:key=>{if(Object.hasOwn(ictOptions,key)){ictOptions[key]=!ictOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ict')draw(lastPayload,L);}).catch(()=>{});}}},classicOption:key=>!!classicOptions[key],toggleClassic:key=>{if(Object.hasOwn(classicOptions,key)){classicOptions[key]=!classicOptions[key];if(lastPayload&&library){const g=generation;lastBarsKey='';libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='classic')draw(lastPayload,L);}).catch(()=>{});}}},snrOption:key=>!!snrOptions[key],toggleSNR:key=>{if(Object.hasOwn(snrOptions,key)){snrOptions[key]=!snrOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='snr')draw(lastPayload,L);}).catch(()=>{});}}},obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ob')draw(lastPayload,L);}).catch(()=>{});}}},render,leave};
 })();

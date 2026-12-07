@@ -222,7 +222,7 @@ def replay_technical(symbol,ordered,ends,base,start,finish,key="technical"):
     modes={("smart_ob_v1" if key=="ob" else "smart_snr_v1" if key=="snr" else "smart_classic_v1" if key=="classic" else "smart_views_v3" if key=="views" else "technical_v4"):{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
     return {**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,"modes":modes,"qualified":[],"reason":"Structural SL; 50% TP1 / 50% TP2; no historical AI; no auto promotion"}
 
-def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn):
+def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn,trendline_fn=None):
     """Replay PRO candidate engine only; paper ATR execution model is unchanged."""
     from pro_strategy_engine import evaluate, VERSION
     base=tf.get("M5",[])
@@ -239,7 +239,23 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
         # New strict AI trendline is not the retired PRO V2 strategy. Do not
         # present V2 replay statistics as evidence for the new live engine.
         if key=="trendline":
-            output.append({"strategy":key,"timeframe":frame,"status":"insufficient","reason":"Strict AI V4: yangi strategiya hali tarixiy backtest qilinmagan; eski V2 natijalari qo‘llanmaydi"});continue
+            result={"strategy":key,"timeframe":"M5","engine":"smart-trendline-global-local-v5","status":"insufficient","decision":"research_only","historical_ai":False}
+            if not trendline_fn or not {"M5","M15","M30","H1","H4","D1"}.issubset(ordered):
+                output.append({**result,"reason":"V5 history missing"});continue
+            # Bounded causal evaluation; don't label legacy replay as V5.
+            eligible=[];signals=[]
+            for i in range(max(59,len(base)-60),len(base)-1):
+                ts=base[i][0]+300;local={}
+                for f in ("M5","M15","M30","H1","H4","D1"):
+                    n=bisect_right(ends[f],ts)
+                    if n<(220 if f in ("H1","H4") else 50):break
+                    local[f]=ordered[f][max(0,n-(2000 if f=="M5" else 400)):n]
+                if len(local)!=6:continue
+                v=trendline_fn(local,symbol);eligible.append(ts)
+                if v["candidate"] in ("BUY","SELL"):signals.append((ts,v["candidate"],v["levels"]))
+            if len(eligible)<30:output.append({**result,"reason":"V5 causal warmup/history insufficient","evaluations":len(eligible)});continue
+            boundary=eligible[int(len(eligible)*.6)]
+            output.append({**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,"qualified":[],"modes":{"smart_trendline_v5":{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}},"reason":"Bounded structural replay; no historical AI/news; not a validated win rate"});continue
         needed={"M5","M30"} if key=="ict" else {frame}
         minimum={"ict":80,"technical":40,"classic":60,"trendline":40,"fibonacci":40,"snr":35}[key]
         if not needed.issubset(ordered) or frame not in ordered:

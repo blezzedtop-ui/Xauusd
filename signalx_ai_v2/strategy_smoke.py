@@ -483,9 +483,20 @@ try:
     assert chart_ns["trendline_trade_setup"](fixture()[0],"BTC/USD",1.0)["candidate"]=="WAIT"
 finally:
     chart_ns["chart_line_candidates"]=real_candidates
-assert 'trendline_trade_setup(rows[-2000:],symbol,atr)' in app_text
+assert 'result=trendline_v5(tf,symbol)' in app_text
 assert 'count>=required and not conflict' in app_text
-print("Strict AI V4 trade candidates: BUY/SELL bounce, confirmed break-retest, insufficient touches and WAIT-only before AI approval passed.")
+print("Strict geometry legacy event regression passed.")
+assert ns["configured_timeframes"]({"strategy_timeframes":{"trendline":"H4"}})["trendline"]=="M5"
+v5names={"trendline_v5","trend_unit","trend_visual_context","chart_display_candidates"}
+v5nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in v5names]
+v5ns={**chart_ns,"TREND_V5_VISUAL_CACHE":{},"LIVE_TRENDLINE_VERSION":"smart-trendline-global-local-v5","pro_strategy_engine":pro_strategy_engine,"momentum_indicators":ns["momentum_indicators"],"confirmed_pivots":ns["confirmed_pivots"]}
+exec(compile(ast.Module(body=v5nodes,type_ignores=[]),"<trendline-v5>","exec"),v5ns)
+assert v5ns["trendline_v5"]({"M5":fixture()[0]},"XAU/USD")["candidate"]=="WAIT"
+assert v5ns["trend_visual_context"]([],"XAU/USD","M15")["lines"]==[]
+ctx=v5ns["trend_visual_context"](fixture()[0],"XAU/USD","M5")
+assert all(z["body_crosses"]==0 and z["zone_width"]>0 for z in ctx["lines"])
+assert "candidate" not in ctx
+print("Trendline V5: fixed M5, missing HTF safety, independent geometry and ATR zones passed.")
 
 # Exact documented free GLM identifier is distinct from its priced sibling.
 glm=pro_pilot.ONEAI_MODELS["oneai_glm"]
@@ -729,8 +740,8 @@ assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
 assert all(z["low"]<z["high"] for z in visual["gaps"]+visual["blocks"])
 assert "liquidity" in visual and "sessions" in visual
 assert "toggleICT" in model_html
-assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical","views") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views") else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic","technical","views","trendline") else frame' in app_text
 assert 'fibChartFrames' in model_html and 'technicalChartFrames' in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1
