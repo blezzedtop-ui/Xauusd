@@ -924,3 +924,14 @@ assert 'setup["technical_candidate"]=setup.get("candidate","WAIT")' in app_text
 assert 'setup["signal_origin"]="AI_INDEPENDENT"' in app_text
 assert 'view["ai_review"]' in app_text
 print("Independent M5 AI review: WAIT included, consensus and observed-plan safety passed.")
+
+# M1 review cadence does not change the eight M5 execution frames.
+assert "AI_REVIEW_INTERVAL_SECONDS = 60" in app_text
+assert "poll_seconds=AI_REVIEW_INTERVAL_SECONDS" in app_text
+assert 'minute_close=ends.get("M1")' in app_text
+assert 'scans.get(key,{}).get("review_close")!=minute_close' in app_text
+assert 'if minute_ready and fresh and (is_new or changed):' in app_text
+assert 'frames={"M1"}' in app_text
+assert 'STATE.setdefault("minute_signal_ids",[])' in app_text
+assert 'STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5","views":"M5"}' in app_text
+print("M1 AI review cadence with M5 entries and duplicate protection passed.")
