@@ -649,7 +649,7 @@ print("Minute-stamped live stream: changing quotes remain visible; stale, frozen
 display_source_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="display_source")
 shared_rows=[[1700000000+i*300,100,101,99,100] for i in range(2100)]
 short={"bars":shared_rows[-400:],"close":shared_rows[-1][0]+300}
-shared_ns={"TIMEFRAMES":{"M5":("5min",300),"H1":("1h",3600)},"aggregate":lambda rows,sec:[],"STATES":{"BTC/USD":{"strategy_chart_feed":{"M5":short}},"XAU/USD":{}},"LEGACY_MARKET_CACHE":{},"BASE_CACHE":{"BTC/USD":(1,shared_rows)},"TF_CACHE":{},"DISPLAY_HISTORY":{},"merge_trendline_history":merge_history}
+shared_ns={"TIMEFRAMES":{"M5":("5min",300),"H1":("1h",3600)},"aggregate":lambda rows,sec:[],"STATES":{"BTC/USD":{"strategy_chart_feed":{"M5":short}},"XAU/USD":{}},"DISPLAY_CANDLE_CACHE":{},"BASE_CACHE":{"BTC/USD":(1,shared_rows)},"TF_CACHE":{},"DISPLAY_HISTORY":{},"merge_trendline_history":merge_history}
 exec(compile(ast.Module(body=[display_source_node],type_ignores=[]),"shared_display","exec"),shared_ns)
 shared=shared_ns["display_source"]("BTC/USD","M5")
 assert len(shared["bars"])==2000 and shared["bars"]==shared_rows[-2000:]
@@ -773,3 +773,18 @@ assert exit_({**p,"partial_done":True},[0,101,102.5,100,102])==[("TP",102,.5)]
 assert exit_({"side":"SELL","sl":101,"tp1":99,"tp2":98,"partial_done":False},[0,100,100.5,97.5,98])==[("TP1",99,.5),("TP",98,.5)]
 assert "MARKET_QUOTA_COOLDOWN" in app_text and "MARKET_FALLBACK BTC/USD Coinbase" in app_text
 print("Market recovery and structural PAPER ONLY: closed Coinbase candles, valid next-bar entry, stop-first, both target halves and risk checks passed.")
+
+# Disabled instruments never enter provider or scan work, even from a direct call.
+control_tree=ast.parse(app_text)
+control_names={"analysis_enabled","analysis_controls","tick","ai_votes"}
+control_nodes=[n for n in control_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in control_names]
+control_ns={"SYMBOLS":("XAU/USD","BTC/USD"),"STATES":{"XAU/USD":{"analysis_enabled":False,"halted":False,"position":None},"BTC/USD":{"halted":False,"position":None}},"READY":True,"STORE_OK":True,"LOCK":asyncio.Lock(),"asyncio":asyncio}
+exec(compile(ast.Module(body=control_nodes,type_ignores=[]),"<analysis-controls>","exec"),control_ns)
+assert control_ns["analysis_controls"]()=={"XAU/USD":False,"BTC/USD":True}
+assert asyncio.run(control_ns["tick"]("XAU/USD")) is None
+assert asyncio.run(control_ns["ai_votes"](None,{},"WAIT","XAU/USD",{}))==[]
+control_ns["STATES"]["BTC/USD"]["analysis_enabled"]=False
+assert not any(control_ns["analysis_controls"]().values())
+assert asyncio.run(control_ns["tick"]("BTC/USD")) is None
+assert asyncio.run(control_ns["ai_votes"](None,{},"WAIT","BTC/USD",{}))==[]
+print("Disabled-symbol worker and provider paths block analysis; controls independent.")

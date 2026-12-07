@@ -2106,7 +2106,7 @@ async def write_analysis_control(body:AnalysisControl):
         s=STATES[body.symbol]
         if analysis_enabled(body.symbol)==body.enabled:return {"symbols":analysis_controls()}
         before=dict(s)
-        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,last_poll=0,strategy_scans={},last_ai_snapshot=None,strategy_ai_history={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
+        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,last_poll=0,strategy_scans={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
         try:await asyncio.to_thread(persist,body.symbol)
         except Exception:
             s.clear();s.update(before);raise HTTPException(503,"Sozlama saqlanmadi")
