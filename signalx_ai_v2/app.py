@@ -1752,7 +1752,7 @@ def local_strategy_setups(tf,ends,symbol,now):
     periods={"M1":60,"M5":300,"M15":900}
     rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=cutoff][-400:] for f,sec in periods.items()}
     if any(len(rows[f])<60 for f in periods):return out
-    if any(not rows[f] or cutoff-(rows[f][-1][0]+sec)>=sec or any(y[0]-x[0]!=sec for x,y in zip(rows[f][-8:-1],rows[f][-7:])) for f,sec in periods.items()):return out
+    if any(not rows[f] or cutoff-(rows[f][-1][0]+sec)>=(120 if f=="M1" else sec) or any(y[0]-x[0]!=sec for x,y in zip(rows[f][-8:-1],rows[f][-7:])) for f,sec in periods.items()):return out
     m1,m5,m15=(rows[f] for f in ("M1","M5","M15"))
     t,o,h,l,price=m5[-1]
     at=trend_unit(m5)
@@ -1863,6 +1863,7 @@ def publish_local_demo(state,setups,symbol,now):
             v.update(signal=v["candidate"],signal_origin="TECHNICAL_DEMO")
             emit_strategy_signal(state,key,v,"M5",now)
     state["local_strategies"]=setups
+    state["local_active_signals"]=[{"strategy":key,"signal":v["signal"],"candle_close":v.get("candle_close"),"levels":dict(v.get("levels",{}))} for key,v in setups.items() if v["signal"] in ("BUY","SELL")]
 
 def publish_technical_demo(state,setups,frames,closes,symbol,now):
     if not paper_technical_only(now):return []
@@ -2991,6 +2992,7 @@ async def state(symbol:str="XAU/USD"):
         view["pending_orders"]=s.get("paper_pending",[])
         view["strategies"]=s.get("strategies",{})
         view["local_strategies"]=s.get("local_strategies",{}) if analysis_enabled(symbol) else {}
+        view["local_active_signals"]=s.get("local_active_signals",[]) if analysis_enabled(symbol) and paper_technical_only(time.time()) else []
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
         view["last_ai_snapshot"]=s.get("last_ai_snapshot")
