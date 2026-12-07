@@ -31,7 +31,7 @@ VERSION="smart-technical-views-v3"
 FRAMES={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":90000}
 
 def closed_rows(tf,ts):
-    return {f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FRAMES.items()}
+    return {f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-2000:] for f,sec in FRAMES.items()}
 
 def indicators_v3(rows):
     out=indicators(rows);ema=None;pos=neg=0;dx=[];adx=None
@@ -129,7 +129,7 @@ def evaluate_views(tf):
     lv={};base=tf.get("M5",[])
     if not base:return raw,lv,[]
     from pro_strategy_engine import candles
-    ts=base[-1][0]+300;data=closed_rows(tf,ts);m5=data["M5"];out=candles(m5,400)
+    ts=base[-1][0]+300;data=closed_rows(tf,ts);m5=data["M5"];out=candles(m5,2000)
     if any(len(data[f])<(220 if f in ("H1","H4") else 50 if f=="D1" else 60) for f in FRAMES):return raw,lv,out
     if any(ts-(data[f][-1][0]+sec)>=sec for f,sec in FRAMES.items() if f!="D1") or ts-data["D1"][-1][0]>4*86400:
         raw["reason"]="Technical Views V3: timeframe eskirgan";return raw,lv,out
