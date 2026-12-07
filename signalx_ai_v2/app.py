@@ -99,8 +99,8 @@ MIN_RANK_SAMPLES = 30
 COOLDOWN = {}
 EXPLABS_RETRY_UNTIL=0.0
 EXPLABS_PROBE_HISTORY={}
-SYMBOLS = ("XAU/USD", "BTC/USD")
-IDS = {"XAU/USD": 1, "BTC/USD": 2}
+SYMBOLS = ("XAU/USD",)
+IDS = {"XAU/USD": 1}
 LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
@@ -110,9 +110,6 @@ BASE_CACHE = {}
 MARKET_RETRY_UNTIL=0.0
 MARKET_REQUEST_LOCK=asyncio.Lock()
 MARKET_NEXT=0.0
-BTC_SOURCE="twelve"
-COINBASE_CACHE={}
-COINBASE_LOCK=asyncio.Lock()
 DISPLAY_CANDLE_CACHE = {}
 AI_MODES = ("ECO","SMART","MAX_POWER")
 FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
@@ -125,7 +122,7 @@ def new_state():
 STATES = {symbol: new_state() for symbol in SYMBOLS}
 
 def analysis_enabled(symbol):
-    return STATES[symbol].get("analysis_enabled", True) is True
+    return symbol in STATES and STATES[symbol].get("analysis_enabled", True) is True
 
 def analysis_controls():
     return {symbol: analysis_enabled(symbol) for symbol in SYMBOLS}
@@ -218,7 +215,6 @@ def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
                                "answered":len(valid),"attempted":len(votes),"timeframes":dict(timeframes or {})}
 
 def init_store():
-    global BTC_SOURCE
     global STORE_OK
     if not DB:
         return
@@ -347,7 +343,6 @@ def init_store():
                 state["last_poll"]=0
                 state.pop("chart_stale_base",None)
                 state["trendline_engine"]=LIVE_TRENDLINE_VERSION
-        if STATES["BTC/USD"].get("market_source")=="Coinbase BTC-USD spot":BTC_SOURCE="coinbase"
         STORE_OK = True
 
 def persist(symbol):
@@ -540,80 +535,12 @@ def coinbase_rows(payload,seconds,start,end):
         except (ValueError,TypeError,IndexError,OverflowError):continue
     return out
 
-async def coinbase_bars(client,frame,limit=400):
-    # Only BTC-USD spot, never a USDT or tokenized gold substitute.
-    seconds=TIMEFRAMES[frame][1]
-    if frame in ("W1","MN1"):raise ValueError("Coinbase weekly/monthly candles unsupported")
-    gran=next((x for x in (86400,21600,3600,900,300,60) if x<=seconds and seconds%x==0),None)
-    if not gran:raise ValueError("Coinbase interval unsupported")
-    ratio=seconds//gran
-    # Bound costly weekly history; no synthetic gap filling.
-    wanted=min(limit*ratio+ratio,12000)
-    now=int(time.time());end=now//seconds*seconds;start=end-wanted*gran
-    async with COINBASE_LOCK:
-        cache=COINBASE_CACHE.get(gran,{})
-        if cache:
-            oldest=min(cache);newest=max(cache)
-            if oldest<=start+gran and newest+gran>=end:
-                pass
-            elif oldest<=start+gran and newest+gran>=start:
-                start_fetch=max(start,newest-2*gran)
-                for a in range(start_fetch,end,299*gran):
-                    b=min(end,a+299*gran)
-                    resp=await client.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",params={"granularity":gran,"start":dt.datetime.fromtimestamp(a,dt.timezone.utc).isoformat(),"end":dt.datetime.fromtimestamp(b,dt.timezone.utc).isoformat()},timeout=10)
-                    resp.raise_for_status();cache.update(coinbase_rows(resp.json(),gran,a,b))
-                    await asyncio.sleep(.15)
-            else:cache={}
-        if not cache or min(cache)>start+gran:
-            # Preserve the already fetched recent window; fill only missing prefix.
-            finish=min(cache) if cache else end
-            for a in range(start,finish,299*gran):
-                b=min(finish,a+299*gran)
-                resp=await client.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",params={"granularity":gran,"start":dt.datetime.fromtimestamp(a,dt.timezone.utc).isoformat(),"end":dt.datetime.fromtimestamp(b,dt.timezone.utc).isoformat()},timeout=10)
-                resp.raise_for_status();cache.update(coinbase_rows(resp.json(),gran,a,b))
-                await asyncio.sleep(.15)
-        if not cache:raise ValueError("Coinbase candles empty")
-        COINBASE_CACHE[gran]={t:cache[t] for t in sorted(cache)[-12000:]}
-        grouped={}
-        for t,row in sorted(cache.items()):
-            if t>=start and t+gran<=end:grouped.setdefault(t//seconds*seconds,[]).append(row)
-        rows=[]
-        for t,g in sorted(grouped.items()):
-            if len(g)==ratio and g[0][0]==t and g[-1][0]==t+seconds-gran:
-                rows.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
-        if len(rows)<24 or rows[-1][0]+seconds<end:raise ValueError("Coinbase history incomplete or stale")
-        return rows[-limit:],rows[-1][0]+seconds
-
-async def candles(client, symbol):
-    global BTC_SOURCE
-    if symbol=="BTC/USD" and BTC_SOURCE=="coinbase":
-        return (await coinbase_bars(client,"M5",2400))[0]
-    try:return await twelve_candles(client,symbol)
-    except (ValueError,httpx.HTTPError,KeyError,TypeError):
-        if symbol!="BTC/USD":raise
-        # Do not switch a live paper position or pending plan between feeds.
-        state=STATES[symbol]
-        if state.get("position") or state.get("pending"):raise
-        rows,_=await coinbase_bars(client,"M5",2400)
-        BTC_SOURCE="coinbase"
-        for key in list(TF_CACHE):
-            if key[0]==symbol:TF_CACHE.pop(key,None)
-        state.pop("trendline_chart_feed",None)
-        state.pop("strategy_chart_feed",None)
-        state.pop("chart_stale_base",None)
-        for key in list(DISPLAY_HISTORY):
-            if key[0]==symbol:DISPLAY_HISTORY.pop(key,None)
-        DISPLAY_CANDLE_CACHE.pop(symbol,None)
-        state["strategy_scans"]={}
-        state["strategy_ai_history"]={}
-        state["model_trials"]=[]
-        state["strategies"]={}
-        state["market_source"]="Coinbase BTC-USD spot"
-        state["last_bar"]=rows[-1][0]
-        print("MARKET_FALLBACK BTC/USD Coinbase closed candles "+str(len(rows)),flush=True)
-        return rows
+async def candles(client,symbol):
+    if symbol not in STATES:raise ValueError("Unsupported symbol")
+    return await twelve_candles(client,symbol)
 
 async def twelve_candles(client, symbol):
+    if symbol not in STATES:raise ValueError("Unsupported symbol")
     r = await twelve_history(client,{
         "symbol": symbol, "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
     d = r.json()
@@ -662,7 +589,7 @@ def trend_context(frame):
     return ("MN1","MN1")
 
 async def native_bars(client,symbol,frame,limit=400):
-    if symbol=="BTC/USD" and BTC_SOURCE=="coinbase":return await coinbase_bars(client,frame,limit)
+    if symbol not in STATES:raise ValueError("Unsupported symbol")
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
     # Cache by interval. Market worker still polls at most every five minutes.
@@ -1365,9 +1292,9 @@ def advance(bar, symbol):
     STATE["last_bar"]=t
 
 async def tick(symbol):
-    global STORE_OK,BTC_SOURCE
+    global STORE_OK
+    if symbol not in STATES:return
     STATE = STATES[symbol]
-    if symbol=="BTC/USD" and STATE.get("market_source")=="Coinbase BTC-USD spot":BTC_SOURCE="coinbase"
     async with LOCK:
         if not READY or not STORE_OK or STATE["halted"]:
             return
@@ -1386,10 +1313,10 @@ async def tick(symbol):
                 else:
                     # Reuse the display history request if it has a genuinely recent official M5 close.
                     shared=TF_CACHE.get((symbol,"M5",2400 if symbol=="XAU/USD" else 2000))
-                    if shared and not (symbol=="BTC/USD" and BTC_SOURCE=="coinbase") and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
+                    if shared and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
                     else:rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
-                STATE["market_source"]="Coinbase BTC-USD spot" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "Twelve Data"
+                STATE["market_source"]="Twelve Data"
                 if paused:
                     # Preserve risk management for already open paper positions; no new analyses or entries.
                     if (symbol!="XAU/USD" or gold_session_open(time.time())) and time.time()-(rows[-1][0]+300)<=600:
@@ -1827,7 +1754,7 @@ async def live_health_worker():
         previous=current
 
 def live_provider(symbol):
-    return "coinbase" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "twelve"
+    return "twelve"
 
 
 def record_live_second(symbol,price,now,provider):
@@ -1897,7 +1824,7 @@ def live_feed_status(symbol,q,now):
     return "LIVE" if age<=30 else "DELAYED"
 
 def live_chart_snapshot(symbol,frame,feed,now):
-    result={"symbol":symbol,"timeframe":frame,"source":"Coinbase BTC-USD spot" if live_provider(symbol)=="coinbase" else "Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
+    result={"symbol":symbol,"timeframe":frame,"source":"Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
     if symbol=="XAU/USD" and not gold_session_open(now):
         result["status"]="MARKET_CLOSED";return result
     q=LIVE_QUOTES.get(symbol)
@@ -1969,37 +1896,6 @@ async def live_quote_worker():
             delay=min(300,max(10,delay*2))
         await asyncio.sleep(delay)
 
-async def coinbase_live_worker():
-    # The BTC candle fallback is Coinbase. Never overlay Twelve Data quotes on that history.
-    symbol="BTC/USD"
-    delay=5
-    while True:
-        if live_provider(symbol)!="coinbase":
-            await asyncio.sleep(2)
-            continue
-        try:
-            LIVE_STATUS[symbol]="CONNECTING"
-            async with connect("wss://ws-feed.exchange.coinbase.com",open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
-                await ws.send(json.dumps({"type":"subscribe","product_ids":["BTC-USD"],"channels":["ticker"]}))
-                LIVE_STATUS[symbol]="WAITING_TICK"
-                while live_provider(symbol)=="coinbase":
-                    event=json.loads(await asyncio.wait_for(ws.recv(),timeout=20))
-                    if not isinstance(event,dict):continue
-                    if event.get("type")=="error":raise ValueError("Coinbase subscription failed")
-                    if event.get("type")!="ticker" or event.get("product_id")!="BTC-USD":continue
-                    try:t=int(dt.datetime.fromisoformat(event["time"].replace("Z","+00:00")).timestamp())
-                    except (ValueError,KeyError,TypeError,OverflowError,AttributeError):continue
-                    if record_live_tick({"event":"price","symbol":symbol,"timestamp":t,"price":event.get("price"),"provider":"coinbase"},time.time()):
-                        observe_live_tick(symbol,LIVE_QUOTES[symbol],time.time())
-                        delay=5
-        except asyncio.CancelledError:raise
-        except Exception as exc:
-            print("COINBASE_LIVE_STREAM "+type(exc).__name__,flush=True)
-            if live_provider(symbol)=="coinbase":LIVE_STATUS[symbol]="RECONNECTING"
-            delay=min(120,max(5,delay*2))
-        await asyncio.sleep(delay)
-
-
 LIVE_PRICE_LEVELS={"entry","sl","tp1","tp2","tp3","ema20","ema50","ema200","support","resistance","sweep_price","mss","fvg_low","fvg_high","ob_low","ob_high","ote_low","ote_high","confluence_low","confluence_high","trendline_now","breakout_level","swing_start","swing_end"}
 LIVE_ZONE_PAIRS=(("fvg_low","fvg_high"),("ob_low","ob_high"),("ote_low","ote_high"),("confluence_low","confluence_high"))
 
@@ -2040,14 +1936,13 @@ async def lifespan(app):
         except Exception:pass
     task=asyncio.create_task(worker())
     live_task=asyncio.create_task(live_quote_worker())
-    btc_live_task=asyncio.create_task(coinbase_live_worker())
     live_health_task=asyncio.create_task(live_health_worker())
     try:
         yield
     finally:
-        task.cancel();live_task.cancel();btc_live_task.cancel();live_health_task.cancel()
+        task.cancel();live_task.cancel();live_health_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,live_task,btc_live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -2644,26 +2539,6 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
             if f!=frame and (not source.get("bars") or time.time()-source.get("close",0)>TIMEFRAMES[f][1]+3600):
                 source=await display_history(symbol,f) or source
             pivots[f]=source.get("bars",[])
-        # Coinbase daily UTC bars can construct complete weekly/monthly pivots.
-        # Missing days are never filled; only completed calendar periods qualify.
-        if symbol=="BTC/USD" and pivots.get("D1"):
-            today=dt.datetime.now(dt.timezone.utc).date()
-            grouped={}
-            for f in ("W1","MN1"):
-                if pivots.get(f):continue
-                grouped.clear()
-                for row in pivots["D1"]:
-                    date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
-                    start=date-dt.timedelta(days=date.weekday()) if f=="W1" else date.replace(day=1)
-                    grouped.setdefault(start,{})[date]=row
-                result=[]
-                for start,days in sorted(grouped.items()):
-                    end=start+dt.timedelta(days=7) if f=="W1" else start.replace(year=start.year+(start.month==12),month=start.month%12+1)
-                    expected=(end-start).days
-                    if end>today or len(days)!=expected:continue
-                    rr=[days[start+dt.timedelta(days=i)] for i in range(expected)]
-                    result.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
-                if result:pivots[f]=result
         classic_context=pro_strategy_engine.classic_chart_context(feed.get("bars",[]),frame,pivots)
     snr_context={}
     if strategy=="snr":
@@ -2679,15 +2554,6 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         day=display_source(symbol,"D1").get("bars",[])
         week=display_source(symbol,"W1").get("bars",[])
         if not week and symbol=="XAU/USD":week=(await display_history(symbol,"W1")).get("bars",[])
-        if not week and symbol=="BTC/USD" and day:
-            grouped={}
-            for row in day:
-                date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
-                start=date-dt.timedelta(days=date.weekday());grouped.setdefault(start,{})[date]=row
-            for start,days in sorted(grouped.items()):
-                if len(days)!=7 or start+dt.timedelta(days=7)>dt.datetime.now(dt.timezone.utc).date():continue
-                rr=[days[start+dt.timedelta(days=i)] for i in range(7)]
-                week.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
         ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1],frame,day,week,display_source(symbol,"M15").get("bars",[]))
     if strategy=="ict" and not setup:
         setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V6 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V6 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":"M5","research_only":True}

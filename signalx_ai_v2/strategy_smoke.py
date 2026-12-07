@@ -334,7 +334,7 @@ print("Experiential one-shot probe selection check passed.")
 assert 'id="legacy-toggle"' not in model_html and 'id="pro-section"' not in model_html
 assert '/api/internal/legacy-ai' not in app_text and 'legacy_host.supervise' not in app_text
 assert '/api/analysis-control' in app_text and 'if not analysis_enabled(symbol):return []' in app_text
-assert model_html.count('data-analysis-symbol="XAU/USD"')==1 and model_html.count('data-analysis-symbol="BTC/USD"')==1
+assert model_html.count('data-analysis-symbol="XAU/USD"')==1 and model_html.count('data-analysis-symbol="BTC/USD"')==0
 print('PRO website removed; independent analysis controls present.')
 
 # All eligible models are tested once, including siblings sharing a provider lane.
@@ -779,7 +779,7 @@ assert exit_(p,[0,100,102.1,99.5,102])==[("TP1",101,.5),("TP",102,.5)]
 assert exit_({**p,"partial_done":True},[0,98,100,97,98])==[("SL",98,.5)]
 assert exit_({**p,"partial_done":True},[0,101,102.5,100,102])==[("TP",102,.5)]
 assert exit_({"side":"SELL","sl":101,"tp1":99,"tp2":98,"partial_done":False},[0,100,100.5,97.5,98])==[("TP1",99,.5),("TP",98,.5)]
-assert "MARKET_QUOTA_COOLDOWN" in app_text and "MARKET_FALLBACK BTC/USD Coinbase" in app_text
+assert "MARKET_QUOTA_COOLDOWN" in app_text and "async def coinbase_bars" not in app_text
 print("Market recovery and structural PAPER ONLY: closed Coinbase candles, valid next-bar entry, stop-first, both target halves and risk checks passed.")
 
 # Disabled instruments never enter provider or scan work, even from a direct call.
@@ -807,3 +807,14 @@ assert hist("BTC/USD",1003)==[[1000,100,103,100,103],[1003,101,101,101,101]]
 assert hist("XAU/USD",1003)==[] and hist("BTC/USD",1200)==[]
 rec("BTC/USD",105,1004,"coinbase");assert hist("BTC/USD",1004)==[]
 print("1-second observed tick OHLC, gaps, source isolation and retention passed.")
+
+# Production instrument allowlist must reject disabled instruments before any AI or market work.
+assert 'SYMBOLS = ("XAU/USD",)' in app_text and 'IDS = {"XAU/USD": 1}' in app_text
+assert "async def coinbase_live_worker" not in app_text and "async def coinbase_bars" not in app_text
+assert "BTC" not in model_html and "btc" not in model_html
+control_ns["STATES"].pop("BTC/USD",None);control_ns["SYMBOLS"]=("XAU/USD",)
+assert control_ns["analysis_controls"]()=={"XAU/USD":False}
+assert not control_ns["analysis_enabled"]("BTC/USD")
+assert asyncio.run(control_ns["ai_votes"](None,{},"WAIT","BTC/USD",{}))==[]
+assert asyncio.run(control_ns["tick"]("BTC/USD")) is None
+print("XAU-only production allowlist: retired instrument rejected before any AI, market or background analysis; UI removed.")
