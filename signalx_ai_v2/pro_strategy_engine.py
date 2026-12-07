@@ -16,7 +16,7 @@ _trendline_point_value _trendline_analysis _snr_zone_analysis
 _ict_swings _ict_fvg _ict_displacement _ict_mss _ict_liquidity_sweep
 _ict_premium_discount _ict_order_block _ict_target_liquidity build_ict_m30_m5
 _target_candidates_from_item _structural_target_ladder _normalize_auto_trade_levels""".split())
-_source=Path(__file__).with_name("legacy").joinpath("main.py")
+_source=Path(__file__).with_name("shared_indicator_source.py")
 _tree=ast.parse(_source.read_text(encoding="utf-8"))
 _nodes=[n for n in _tree.body if isinstance(n,ast.FunctionDef) and n.name in _NAMES]
 if {n.name for n in _nodes} != _NAMES:
