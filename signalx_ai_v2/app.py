@@ -2570,7 +2570,7 @@ CHART_AI_RETRY={}
 
 CHART_LINE_GROUPS=("GLOBAL_DESC","GLOBAL_ASC","LOCAL_DESC","LOCAL_ASC")
 
-def chart_line_candidates(rows,symbol):
+def chart_line_candidates(rows,symbol,visual=False):
     """Four independent directional groups; confirmed anchors only.
     A historical broken structure is drawn only up to its actual break,
     not rejected simply because current price moved far away.
@@ -2663,7 +2663,14 @@ def chart_line_candidates(rows,symbol):
                         "break_time":rows[breach][0] if breach is not None else None,"break_reason":break_reason}
                     key=(i,j)
                     if key not in candidates or candidates[key]["score"]<score:candidates[key]=candidate
-        ranked=sorted(candidates.values(),key=lambda c:c["score"],reverse=True)[:5]
+        ranked=sorted(candidates.values(),key=lambda c:c["score"],reverse=True)
+        if visual:
+            # Reserve independent pools so old or two-touch lines cannot crowd out live lines.
+            active=[c for c in ranked if c["status"]=="ACTIVE"]
+            broken=[c for c in ranked if c["status"]=="BROKEN"]
+            ranked=active+broken
+        else:
+            ranked=ranked[:5]
         for k,c in enumerate(ranked,1):
             c["id"]=group+str(k);output.append(c)
     return output
@@ -2773,6 +2780,92 @@ def trend_visual_context(rows,symbol,frame):
     return value
 
 TREND_V5_VISUAL_CACHE={}
+
+# V5.1 is a display-only engine; the trade worker continues to use V5.
+TREND_MULTI_VISUAL_CACHE={}
+
+def trend_multi_visual_context(rows,symbol,frame):
+    limit={"M5":5000,"M15":3000,"M30":3000,"H1":1500,"H4":1500,"D1":1000}.get(frame,2000)
+    rows=rows[-limit:]
+    n=len(rows)
+    empty={"frame":frame,"lines":[],"old":[],"confluence":[],"events":[],"count":n,"visual_version":"5.1"}
+    if n<24:return empty
+    key=(symbol,frame,rows[0][0],rows[-1][0],n,tuple(rows[-1]))
+    cache=TREND_MULTI_VISUAL_CACHE
+    if key in cache:return cache[key]
+    unit=trend_unit(rows)
+    if not math.isfinite(unit) or unit<=0:return empty
+    idx={b[0]:i for i,b in enumerate(rows)}
+    # Strict confirmed swing geometry, with a recent pass to preserve current
+    # structures alongside the full-history global anchors.
+    full=chart_line_candidates(rows,symbol,visual=True)
+    recent=chart_line_candidates(rows[-400:],symbol,visual=True) if n>400 else []
+    distinct={}
+    for c in full+recent:
+        k=(c["group"],c["start"],c["anchor2"])
+        if k not in distinct or c["score"]>distinct[k]["score"]:distinct[k]=c
+    lines=[];old=[];events=[]
+    def decorate(c,i):
+        z=dict(c);z["id"]=c["group"]+str(i);z["frame"]=frame
+        z["zone_width"]=unit*(.25 if c["scope"]=="GLOBAL" else .15)
+        z["status"]="CANDIDATE" if c["status"]=="ACTIVE" and c["touches"]<3 else c["status"]
+        return z
+    def slope(c):
+        return (c["anchor2_price"]-c["price"])/max(1,idx[c["anchor2"]]-idx[c["start"]])
+    def at(c,k):
+        return c["price"]+slope(c)*(k-idx[c["start"]])
+    def duplicates(c,d):
+        a,b=idx[c["start"]],idx[c["anchor2"]]
+        x,y=idx[d["start"]],idx[d["anchor2"]]
+        left=max(a,x);right=min(idx[c["end"]],idx[d["end"]])
+        if right-left<max(3,min(b-a,y-x)*.55):return False
+        tol=unit*.20
+        return abs(at(c,left)-at(d,left))<=tol and abs(at(c,right)-at(d,right))<=tol
+    def diverse(pool,cap):
+        chosen=[]
+        for c in pool:
+            if any(duplicates(c,d) for d in chosen):continue
+            chosen.append(c)
+            if len(chosen)>=cap:break
+        return chosen
+    for group in CHART_LINE_GROUPS:
+        pool=[c for c in distinct.values() if c["group"]==group]
+        active=[c for c in pool if c["status"]=="ACTIVE"]
+        retired=[c for c in pool if c["status"]=="BROKEN"]
+        active.sort(key=lambda c:(c["touches"]>=3,idx[c["touch_times"][-1]]>=n-100,c["score"],idx[c["touch_times"][-1]]),reverse=True)
+        retired.sort(key=lambda c:(c["touches"]>=3,idx[c["end"]],c["score"]),reverse=True)
+        current=diverse(active,12)
+        historical=diverse(retired,12)
+        lines.extend(decorate(c,i) for i,c in enumerate(current,1))
+        for i,c in enumerate(historical,1):
+            z=decorate(c,12+i);old.append(z)
+            k=idx.get(c.get("break_time"))
+            if k is None or c["touches"]<3:continue
+            direction=1 if c["up"] else -1
+            # A visual invalidation alone is not a confirmed close breakout.
+            br=next((q for q in range(k,min(n,k+4)) if (rows[q][4]-at(c,q))*direction<-.15*unit),None)
+            if br is None:continue
+            events.append({"id":z["id"],"group":group,"kind":"BREAKOUT","time":rows[br][0],"price":at(c,br)})
+            for q in range(br+1,min(n,br+13)):
+                level=at(c,q)
+                if (rows[q][4]-level)*direction>.15*unit:break
+                if rows[q][3]-.25*unit<=level<=rows[q][2]+.25*unit and (rows[q][4]-level)*direction<-.10*unit:
+                    events.append({"id":z["id"],"group":group,"kind":"RETEST","time":rows[q][0],"price":level})
+                    break
+    confluence=[]
+    for direction in (True,False):
+        gs=[c for c in lines if c["scope"]=="GLOBAL" and c["up"]==direction and c["status"]=="ACTIVE"]
+        ls=[c for c in lines if c["scope"]=="LOCAL" and c["up"]==direction and c["status"]=="ACTIVE"]
+        for g in gs:
+            for l in ls:
+                lo=max(g["price2"]-g["zone_width"],l["price2"]-l["zone_width"])
+                hi=min(g["price2"]+g["zone_width"],l["price2"]+l["zone_width"])
+                if lo<=hi and not any(z["side"]==("BUY" if direction else "SELL") and lo<=z["high"] and hi>=z["low"] for z in confluence):
+                    confluence.append({"side":"BUY" if direction else "SELL","low":lo,"high":hi,"time":rows[-1][0],"groups":[g["group"],l["group"]]})
+    value={**empty,"lines":lines,"old":old,"confluence":confluence,"events":events}
+    if len(cache)>=24:cache.pop(next(iter(cache)),None)
+    cache[key]=value
+    return value
 
 def trendline_v5(tf,symbol):
     base=tf.get("M5",[])
@@ -2912,7 +3005,12 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     if not analysis_enabled(symbol):return {"status":"ANALYSIS_OFF","lines":[]}
     key=(symbol,timeframe)
     state=STATES[symbol]
-    feed=display_source(symbol,timeframe)
+    def trend_feed():
+        feed=display_source(symbol,timeframe)
+        extended=state.get("trendline_chart_feed",{})
+        if timeframe=="M5" and extended.get("frame")==timeframe and extended.get("bars") and extended.get("close",0)>=feed.get("close",0):return extended
+        return feed
+    feed=trend_feed()
     rows=feed.get("bars",[]);close=feed.get("close")
     if not rows or not close:return {"status":"NO_DATA","lines":[]}
     history_key=feed.get("history_key") or f"{close}:{rows[0][0]}:{len(rows)}"
@@ -2923,7 +3021,8 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     CHART_AI_PENDING.add(key)
     CHART_AI_RETRY[key]=time.monotonic()+90
     try:
-        candidates=await asyncio.to_thread(chart_display_candidates,rows,symbol)
+        visual=await asyncio.to_thread(trend_multi_visual_context,rows,symbol,timeframe)
+        candidates=[c for g in CHART_LINE_GROUPS for c in [x for x in visual["lines"] if x["group"]==g][:5]]
         if not candidates:
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
         else:
@@ -2931,7 +3030,7 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
             raw=await chart_shared_ai(ChartAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
-        current=display_source(symbol,timeframe)
+        current=trend_feed()
         current_rows=current.get("bars",[])
         current_key=current.get("history_key") or (f"{current.get('close')}:{current_rows[0][0]}:{len(current_rows)}" if current_rows else None)
         if current_key!=history_key:return {"status":"AI_WAIT","candle_close":close,"lines":[]}
@@ -3070,12 +3169,12 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         if not setup:setup=ai_trade_wait("AI Trade: manba tahlili kutilmoqda")
     trend_context_v5={}
     if strategy=="trendline":
-        trend_context_v5=await asyncio.to_thread(trend_visual_context,feed.get("bars",[]),symbol,frame)
+        trend_context_v5=await asyncio.to_thread(trend_multi_visual_context,feed.get("bars",[]),symbol,frame)
         trend_context_v5["higher"]=[]
         for f in ("H1","H4"):
             if f==frame or TIMEFRAMES[f][1]<=TIMEFRAMES[frame][1]:continue
             higher=display_source(symbol,f).get("bars",[])
-            if higher:trend_context_v5["higher"].append(await asyncio.to_thread(trend_visual_context,higher,symbol,f))
+            if higher:trend_context_v5["higher"].append(await asyncio.to_thread(trend_multi_visual_context,higher,symbol,f))
         if not setup:setup={"candidate":"WAIT","signal":"WAIT","reason":"Trendline V5 · M5 tahlili kutilmoqda","levels":{},"engine":LIVE_TRENDLINE_VERSION,"timeframe":"M5"}
     technical_context=pro_strategy_engine.technical_chart_context(feed.get("bars",[]),frame) if strategy=="technical" else {}
     if strategy=="technical" and not setup:setup={"candidate":"WAIT","signal":"WAIT","reason":"Technical V4 · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.TECHNICAL_VERSION,"timeframe":"M5"}
