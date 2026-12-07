@@ -1,5 +1,7 @@
 """Shared SignalX AI free-provider routing, quota and model safety."""
 import os, json, math, time, asyncio, datetime as dt
+import httpx
+from email.utils import parsedate_to_datetime
 
 # Credentials never returned or persisted. External providers are opt-in
 # because a key alone cannot prove that its account is on a free tier.
@@ -113,7 +115,32 @@ def route_block(pid,now=None):
     if NEXT_CALL.get(lane,0)>now or ROUTE_RETRY.get(pid,0)>now:return "COOLDOWN"
     return local_quota_block(pid,now)
 
-def route_outcome(pid,ok,status=0,format_error=False):
+def diagnostic_reason(status=0,exc=None):
+    if status==401:return "INVALID_API_KEY"
+    if status==403:return "ACCESS_DENIED"
+    if status==404:return "MODEL_OR_ENDPOINT_NOT_FOUND"
+    if status==429:return "RATE_LIMIT"
+    if status==402:return "PAYMENT_OR_QUOTA_REQUIRED"
+    if status in (400,422):return "REQUEST_REJECTED"
+    if status>=500:return "UPSTREAM_SERVER_ERROR"
+    if isinstance(exc,(asyncio.TimeoutError,httpx.TimeoutException)):return "TIMEOUT"
+    if isinstance(exc,httpx.RequestError):return "NETWORK_ERROR"
+    if isinstance(exc,json.JSONDecodeError):return "INVALID_JSON"
+    if isinstance(exc,ValueError) and str(exc)=="empty response":return "EMPTY_RESPONSE"
+    if isinstance(exc,(KeyError,IndexError,TypeError,ValueError,AttributeError)):return "INVALID_RESPONSE_FORMAT"
+    if status and status!=200:return "HTTP_ERROR"
+    return "UNEXPECTED_ERROR"
+
+def retry_after_seconds(response):
+    value=response.headers.get("Retry-After")
+    if not value:return 0
+    try:delay=float(value)
+    except (ValueError,TypeError):
+        try:delay=parsedate_to_datetime(value).timestamp()-time.time()
+        except (ValueError,TypeError,OverflowError):return 0
+    return max(0,math.ceil(delay)) if math.isfinite(delay) else 0
+
+def route_outcome(pid,ok,status=0,format_error=False,retry_after=0):
     now=time.monotonic()
     h=ROUTE_HEALTH.setdefault(pid,{"failures":0,"last_attempt":0,"last_success":0})
     h["last_attempt"]=now
@@ -122,8 +149,8 @@ def route_outcome(pid,ok,status=0,format_error=False):
         ROUTE_RETRY.pop(pid,None)
         return
     h["failures"]=min(8,h["failures"]+1)
-    base=300 if status==429 else 900 if status in (401,403) else 120 if format_error else 60
-    delay=min(3600,base*2**(h["failures"]-1))
+    base=300 if status in (429,402) else 900 if status in (401,403,404) else 120 if format_error else 60
+    delay=max(retry_after,min(3600,base*2**(h["failures"]-1)))
     ROUTE_RETRY[pid]=now+delay
     # Only shared rate or authentication failures block sibling models.
     if status in (401,403,429):
@@ -225,7 +252,7 @@ def select_free_glm(rows,preferred):
     candidates=list(dict.fromkeys([preferred,*GLM_FREE_CANDIDATES]))
     return next((m for m in candidates if not oneai_catalog_block("oneai_glm",m,rows)),None)
 
-async def external_raw(client,pid,messages,max_tokens=1500):
+async def external_raw(client,pid,messages,max_tokens=1500,timeout=15):
     global GLM_RESOLVED
     st=next((p for p in providers() if p["id"]==pid),None)
     if not st or st["status"]!="READY":return None
@@ -235,11 +262,15 @@ async def external_raw(client,pid,messages,max_tokens=1500):
     if route_block(pid):return None
     IN_FLIGHT.add(lane)
     NEXT_CALL[lane]=time.monotonic()+15
-    attempted=False;status=0;tokens=None;day=usage_day()
+    attempted=False;status=0;tokens=None;day=usage_day();started=time.monotonic()
     try:
         if pid in ONEAI_IDS:
             catalog=await client.get(url+"/models",headers={"Authorization":"Bearer "+key},timeout=10)
-            catalog.raise_for_status()
+            if catalog.status_code!=200:
+                status=catalog.status_code
+                RESULTS[pid]={"status":"LIMITED" if status==429 else "OFFLINE","http_status":status,"reason":diagnostic_reason(status)}
+                route_outcome(pid,False,status,retry_after=retry_after_seconds(catalog))
+                return None
             rows=catalog.json().get("data",[])
             if pid=="oneai_glm":
                 selected=select_free_glm(rows,model)
@@ -257,34 +288,38 @@ async def external_raw(client,pid,messages,max_tokens=1500):
         attempted=True
         if pid=="gemini":
             from urllib.parse import quote
-            response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+quote(model,safe="")+":generateContent",headers={"x-goog-api-key":key},json={"contents":[{"parts":[{"text":"\n".join(x["content"] for x in messages)}]}],"generationConfig":{"maxOutputTokens":max_tokens}},timeout=15)
+            response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+quote(model,safe="")+":generateContent",headers={"x-goog-api-key":key},json={"contents":[{"parts":[{"text":"\n".join(x["content"] for x in messages)}]}],"generationConfig":{"maxOutputTokens":max_tokens}},timeout=timeout)
         else:
-            response=await client.post(url+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":messages,"max_tokens":max_tokens},timeout=15)
+            response=await client.post(url+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":messages,"max_tokens":max_tokens},timeout=timeout)
         status=response.status_code
         if response.status_code!=200:
-            RESULTS[pid]={"status":"LIMITED" if response.status_code==429 else "OFFLINE","http_status":response.status_code}
-            route_outcome(pid,False,status)
+            RESULTS[pid]={"status":"LIMITED" if status==429 else "OFFLINE","http_status":status,"reason":diagnostic_reason(status)}
+            route_outcome(pid,False,status,retry_after=retry_after_seconds(response))
             return None
         body=response.json()
         tokens=response_tokens(body)
         answer="".join(x.get("text","") for x in body["candidates"][0]["content"]["parts"]) if pid=="gemini" else body["choices"][0]["message"]["content"]
+        if isinstance(answer,list):answer="".join(x.get("text","") for x in answer if isinstance(x,dict) and isinstance(x.get("text"),str))
         if not isinstance(answer,str) or not answer.strip():raise ValueError("empty response")
-        RESULTS[pid]={"status":"ONLINE","model":model}
+        RESULTS[pid]={"status":"ONLINE","model":model,"http_status":200}
         route_outcome(pid,True)
         return {"provider":pid,"model":model,"text":answer}
     except asyncio.CancelledError:
-        RESULTS[pid]={"status":"OFFLINE","reason":"Request deadline"}
+        RESULTS[pid]={"status":"OFFLINE","reason":"REQUEST_DEADLINE"}
         route_outcome(pid,False)
         raise
-    except Exception:
-        RESULTS[pid]={"status":"OFFLINE","reason":"Network or response format error"}
-        route_outcome(pid,False,status,format_error=True)
+    except Exception as exc:
+        reason=diagnostic_reason(status,exc)
+        RESULTS[pid]={"status":"OFFLINE","reason":reason,**({"http_status":status} if status else {})}
+        route_outcome(pid,False,status,format_error=reason in ("INVALID_JSON","INVALID_RESPONSE_FORMAT","EMPTY_RESPONSE"))
         return None
     finally:
         IN_FLIGHT.discard(lane)
         if pid in RESULTS:
             RESULTS[pid].setdefault("model",model)
             RESULTS[pid]["checked_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
+            RESULTS[pid]["latency_ms"]=round((time.monotonic()-started)*1000)
+            RESULTS[pid]["failures"]=ROUTE_HEALTH.get(pid,{}).get("failures",0)
         if attempted:await record_usage(pid,day,status,tokens)
 
 async def first_external(client,messages,max_tokens=1500,max_attempts=4,deadline=None):

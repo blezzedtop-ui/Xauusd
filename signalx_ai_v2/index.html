@@ -407,6 +407,23 @@ $('ai-discover-now').onclick=async()=>{
  try{const r=await apiFetch('/api/ai-settings/discover',{method:'POST'});const d=await r.json();if(!r.ok||!d.ok)throw Error('Katalog yangilanmadi.');await loadCatalog();$('ai-control-status').textContent='Katalog yangilandi: '+d.count+' ta API modeli.';}catch(e){$('ai-control-status').textContent=e.message;}finally{$('ai-discover-now').disabled=false;}
 };
 let externalModelBusy=false, experientialModelBusy=false;
+const diagnosticBusy=new Set();
+function diagnosticButton(td,provider,model,enabled,d){
+ if(!enabled||catalog.settings?.free===false)return;
+ const key=provider+':'+model,btn=document.createElement('button');btn.type='button';
+ btn.style.marginTop='5px';btn.textContent=d?.testing?'TESTING…':d?.queued?'NAVBATDA':'Test / Reconnect';
+ btn.disabled=diagnosticBusy.has(key)||!!d?.testing||!!d?.queued;
+ btn.onclick=async()=>{
+  if(diagnosticBusy.has(key))return;diagnosticBusy.add(key);btn.disabled=true;
+  const note=provider==='experiential'?$('catalog-status'):$('external-model-note');
+  try{const r=await apiFetch('/api/ai-models/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider,model})});const x=await r.json();if(!r.ok)throw Error(x.detail||'Test rad etildi');await loadCatalog();note.textContent=x.status==='TESTING'?'Test bajarilmoqda.':'Test navbatga qo‘shildi'+(x.block?' · '+x.block:'')+'; bepul limit va cooldown saqlanadi.';}
+  catch(e){note.textContent=e.message;}finally{diagnosticBusy.delete(key);btn.disabled=false;}
+ };
+ td.append(document.createElement('br'),btn);
+}
+function diagnosticText(d,last){
+ return (d?.testing?' · TESTING':d?.queued?' · TEST QUEUED':'')+(Number.isFinite(last?.latency_ms)?' · '+last.latency_ms+' ms':'')+(Number.isFinite(last?.failures)?' · '+last.failures+' xato':'')+(d?.auto_recovery?' · AUTO RECOVERY':'');
+}
 function paintExternalModels(){
  if(externalModelBusy)return;
  const host=$('external-model-rows'),rows=catalog.external_providers;
@@ -426,6 +443,7 @@ function paintExternalModels(){
    catch(e){$('external-model-note').textContent=e.message;}
    finally{externalModelBusy=false;paintExternalModels();}
   };td.append(btn);}else{td.textContent=x.configured?'Bepul tarif / model tasdig‘i kerak':'API key kerak';}
+  diagnosticButton(td,x.id,x.model,x.enabled,x.diagnostics);tr.children[3].textContent+=diagnosticText(x.diagnostics,x.last_test);
   tr.append(td);host.append(tr);
  }
 }
@@ -461,6 +479,7 @@ function paintCatalog(){
      finally{experientialModelBusy=false;btn.disabled=false;}
     };td.append(btn);
    }else td.textContent="Free policy";
+   diagnosticButton(td,"experiential",m.id,m.enabled,m.diagnostics);tr.children[3].textContent+=diagnosticText(m.diagnostics,m.last_test);
    tr.append(td);$("catalog-rows").append(tr);
  }
 }

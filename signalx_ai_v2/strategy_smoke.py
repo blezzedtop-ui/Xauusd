@@ -252,6 +252,11 @@ print("Active trendline V2: near support/resistance, stale, far BTC, body crossi
 
 import pro_pilot
 assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
+assert pro_pilot.diagnostic_reason(401)=="INVALID_API_KEY"
+assert pro_pilot.diagnostic_reason(429)=="RATE_LIMIT"
+assert pro_pilot.diagnostic_reason(503)=="UPSTREAM_SERVER_ERROR"
+assert pro_pilot.diagnostic_reason(200,ValueError("empty response"))=="EMPTY_RESPONSE"
+assert pro_pilot.retry_after_seconds(pro_pilot.httpx.Response(429,headers={"Retry-After":"120"}))==120
 assert all("key" not in row for row in pro_pilot.providers())
 # Four free models share one credential and one in-flight request lane.
 from unittest.mock import patch

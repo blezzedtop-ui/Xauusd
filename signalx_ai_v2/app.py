@@ -1454,6 +1454,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         # Missing answers are never imputed as BUY, SELL or WAIT.
         return {"label":mid,"model":mid,"side":normalize(overall) if normalize(overall) in ("BUY","SELL","WAIT") else "WAIT","reason":reason,"billing":billing,"strategies":valid,"strategy_reasons":strategy_reasons}
     async def ask(mid):
+        started=time.monotonic();status=0
         try:
             if decision_model(mid):
                 questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only supplied closed candles and strategy context. If rule candidate is BUY/SELL confirm that side only. If rule candidate is WAIT independently assess the technical lens; BUY/SELL is allowed only if the corresponding independent_plans side exists and evidence supports it. Choose WAIT if unclear or invalid. Paper only; do not invent prices.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(AI_FAMILIES)+["overall"]]
@@ -1464,24 +1465,29 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
                 if deepseek:
                     request.update(max_tokens=8192 if ai_mode()=="MAX_POWER" else 4096,reasoning_effort="high" if ai_mode()=="MAX_POWER" else "low")
                 r=await client.post(base+"/chat/completions",headers=headers,json=request,timeout=40 if deepseek else 25)
-            if r.status_code==200:
-                try:return parse(r,mid,"FREE")
+            status=r.status_code
+            if status==200:
+                try:
+                    result=parse(r,mid,"FREE")
+                    exp_diag_result(mid,None,200,round((time.monotonic()-started)*1000))
+                    return result
                 except (ValueError,TypeError,KeyError,IndexError,AttributeError) as exc:
-                    COOLDOWN[mid]=time.time()+300
+                    exp_diag_result(mid,"INVALID_STRATEGY_RESPONSE",200,round((time.monotonic()-started)*1000))
                     return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi: "+str(exc)[:100] if isinstance(exc,ValueError) and str(exc) in ("empty final content","missing strategy JSON","no valid strategy votes") else "AI javob formati mos emas","billing":"FREE"}
             try:
                 error=r.json().get("error",{})
                 code=error.get("code","") if isinstance(error,dict) else ""
             except ValueError:code=""
             if code in FREE_EXHAUSTED:
-                COOLDOWN[mid]=time.time()+300
+                exp_diag_result(mid,"FREE_QUOTA_EXHAUSTED",status,retry_after=pro_pilot.retry_after_seconds(r))
                 return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Bepul limit tugadi","billing":"APPROVAL_REQUIRED","error_code":code}
-            COOLDOWN[mid]=time.time()+300
+            exp_diag_result(mid,pro_pilot.diagnostic_reason(status),status,round((time.monotonic()-started)*1000),pro_pilot.retry_after_seconds(r))
             safe_code=code if isinstance(code,str) and len(code)<80 and all(c.isalnum() or c in "_-" for c in code) else ""
             return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code)+(" ("+safe_code+")" if safe_code else ""),"billing":"FREE","http_status":r.status_code}
-        except (httpx.HTTPError,ValueError,TypeError,KeyError,IndexError,AttributeError):
-            COOLDOWN[mid]=time.time()+300
-            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI ulanishi yoki javob formati xatosi","billing":"FREE"}
+        except (httpx.HTTPError,ValueError,TypeError,KeyError,IndexError,AttributeError) as exc:
+            reason=pro_pilot.diagnostic_reason(status,exc)
+            exp_diag_result(mid,reason,status,round((time.monotonic()-started)*1000))
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":reason,"billing":"FREE"}
     pool=choose_models(state,strategies)
     votes=[]
     attempted=state.setdefault("model_attempts",{})
@@ -1515,7 +1521,8 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         async def bounded_ask(mid):
             try:return await asyncio.wait_for(ask(mid),timeout=max(1,min(32,exp_deadline-time.monotonic())))
             except asyncio.TimeoutError:
-                return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi uchun ajratilgan vaqt tugadi","billing":"FREE"}
+                exp_diag_result(mid,"REQUEST_DEADLINE")
+                return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"REQUEST_DEADLINE","billing":"FREE"}
         results=await asyncio.gather(*(bounded_ask(m) for m in batch))
         votes.extend(results)
         for v in results:
@@ -1523,7 +1530,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
             rec.update(status="OK" if v.get("strategies") else v.get("billing") if v.get("billing")=="APPROVAL_REQUIRED" else "UNAVAILABLE",reason=v.get("reason",""),successes=rec.get("successes",0)+int(bool(v.get("strategies"))))
             if not v.get("strategies"):COOLDOWN[v["model"]]=max(COOLDOWN.get(v["model"],0),time.time()+120)
         if any(v.get("billing")=="APPROVAL_REQUIRED" or v.get("http_status")==429 for v in results):
-            EXPLABS_RETRY_UNTIL=time.time()+300
+            EXPLABS_RETRY_UNTIL=max(EXPLABS_RETRY_UNTIL,time.time()+300)
             stop_reason="Experiential limitiga yetildi; boshqa provayderlarga o‘tildi"
             break
         if len(batch)<min(MODEL_BATCH,len(pool)-i):break
@@ -2158,6 +2165,111 @@ async def history_backfill_step():
     except Exception as exc:
         print("HISTORY_BACKFILL "+symbol+" "+frame+" "+type(exc).__name__,flush=True)
 
+# Smart Diagnostics: free-only probes, no signal or position changes.
+DIAG_QUEUE={}
+DIAG_ACTIVE=set()
+DIAG_LAST={}
+DIAG_FAILURES={}
+DIAG_AUTO_NEXT=0.0
+
+def exp_diag_result(model,reason=None,status=0,latency_ms=None,retry_after=0):
+    global EXPLABS_RETRY_UNTIL
+    ok=reason is None
+    failures=0 if ok else min(8,DIAG_FAILURES.get(model,0)+1)
+    DIAG_FAILURES[model]=failures
+    if ok:COOLDOWN.pop(model,None)
+    else:
+        base=900 if status in (401,403,404) else 300 if status in (402,429) or reason=="FREE_QUOTA_EXHAUSTED" else 120 if reason in ("INVALID_JSON","INVALID_RESPONSE_FORMAT","EMPTY_RESPONSE","INVALID_STRATEGY_RESPONSE") else 60
+        delay=max(retry_after,min(3600,base*2**(failures-1)))
+        COOLDOWN[model]=max(COOLDOWN.get(model,0),time.time()+delay)
+        if status in (401,403,429,402) or reason=="FREE_QUOTA_EXHAUSTED":EXPLABS_RETRY_UNTIL=max(EXPLABS_RETRY_UNTIL,time.time()+delay)
+    result={"model":model,"status":"ONLINE" if ok else "LIMITED" if status==429 or reason=="FREE_QUOTA_EXHAUSTED" else "OFFLINE","reason":reason,"checked_at":utcnow().isoformat(),"failures":failures}
+    if status:result["http_status"]=status
+    if latency_ms is not None:result["latency_ms"]=latency_ms
+    EXPLABS_PROBE_HISTORY[model]=result
+    return result
+
+def diagnostic_targets():
+    targets={(p["id"],p["model"]):p for p in pro_pilot.providers() if p["enabled"]}
+    if EXPLABS:
+        targets.update({("experiential",r["id"]):r for r in CATALOG["models"] if r["free"] and r["text"] and exp_model_enabled(r["id"])})
+    return targets
+
+def diag_block(key):
+    provider,model=key
+    if not AI_SETTINGS["free"]:return "FREE_OFF"
+    if key not in diagnostic_targets():return "OFF_OR_FREE_POLICY"
+    if provider=="experiential":
+        if LOCK.locked():return "BUSY"
+        if max(COOLDOWN.get(model,0),EXPLABS_RETRY_UNTIL)>time.time():return "COOLDOWN"
+        if FREE_QUOTA.get("available") and FREE_QUOTA.get("remaining",0)<8192:return "FREE_QUOTA_LOW"
+        return None
+    return pro_pilot.route_block(provider)
+
+def diag_info(provider,model):
+    k=(provider,model)
+    return {"queued":k in DIAG_QUEUE,"testing":k in DIAG_ACTIVE,"auto_recovery":True,"test_timeout":45 if provider!="experiential" else 15,"block":diag_block(k)}
+
+async def run_diagnostic(key):
+    provider,model=key
+    started=time.monotonic();result=None
+    if provider=="experiential":
+        if LOCK.locked():return
+        async with LOCK:
+            if not AI_SETTINGS["free"] or key not in diagnostic_targets() or max(COOLDOWN.get(model,0),EXPLABS_RETRY_UNTIL)>time.time():return
+            async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+                q=await refresh_free_quota(client,force=True)
+                if not q.get("available") or q.get("remaining",0)<8192:return
+                status=0
+                try:
+                    decision=exp_model_key(model) in ("gpt-6-luna-decisions","gemini-decision-1")
+                    request={"model":model,"input":"Choose OK.","questions":[{"type":"choice","name":"check","instructions":"Choose OK.","choices":[{"value":"OK"},{"value":"WAIT"}]}]} if decision else {"model":model,"messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":512}
+                    r=await client.post("https://api.experientiallabs.ai/v1/"+("decisions" if decision else "chat/completions"),headers={"Authorization":"Bearer "+EXPLABS},json=request,timeout=15)
+                    status=r.status_code
+                    if status!=200:result=exp_diag_result(model,pro_pilot.diagnostic_reason(status),status,round((time.monotonic()-started)*1000),pro_pilot.retry_after_seconds(r))
+                    else:
+                        body=r.json()
+                        answer=body.get("answers",[]) if decision else body["choices"][0]["message"]["content"]
+                        if isinstance(answer,list) and not decision:answer="".join(x.get("text","") for x in answer if isinstance(x,dict) and isinstance(x.get("text"),str))
+                        valid=any(isinstance(x,dict) and x.get("name")=="check" and x.get("choice") in ("OK","WAIT") for x in answer) if decision and isinstance(answer,list) else isinstance(answer,str) and bool(answer.strip()) if not decision else False
+                        result=exp_diag_result(model,None if valid else "EMPTY_RESPONSE",status,round((time.monotonic()-started)*1000))
+                except Exception as exc:result=exp_diag_result(model,pro_pilot.diagnostic_reason(status,exc),status,round((time.monotonic()-started)*1000))
+    else:
+        if diag_block(key):return
+        async with httpx.AsyncClient(timeout=45,follow_redirects=False) as client:
+            try:await asyncio.wait_for(pro_pilot.external_raw(client,provider,[{"role":"user","content":"Reply with OK only."}],max_tokens=512,timeout=45),timeout=45)
+            except asyncio.TimeoutError:pass
+        result=pro_pilot.RESULTS.get(provider)
+        if result:pro_pilot.PROBE_HISTORY[provider]=dict(result)
+    if result and STORE_OK:
+        try:await asyncio.to_thread(persist_probe_result,provider,result.get("model") or model,result)
+        except Exception:pass
+
+async def diagnostic_worker():
+    global DIAG_AUTO_NEXT
+    while True:
+        try:
+            if STORE_OK and AI_SETTINGS["free"]:
+                targets=diagnostic_targets();now=time.monotonic()
+                for key in list(DIAG_QUEUE):
+                    if key not in targets or now-DIAG_QUEUE[key]>7200:DIAG_QUEUE.pop(key,None)
+                ready=[k for k in DIAG_QUEUE if not diag_block(k) and now-DIAG_LAST.get(k,-1e9)>=60]
+                if not ready and now>=DIAG_AUTO_NEXT:
+                    for key in targets:
+                        provider,model=key
+                        last=EXPLABS_PROBE_HISTORY.get(model,{}) if provider=="experiential" else pro_pilot.last_test_for(provider,model) or {}
+                        if last.get("status") in ("OFFLINE","LIMITED","ERROR","EMPTY","UNAVAILABLE","BLOCKED_FREE_POLICY","APPROVAL_REQUIRED") and not diag_block(key) and now-DIAG_LAST.get(key,-1e9)>=600:ready.append(key)
+                    ready.sort(key=lambda k:DIAG_LAST.get(k,0))
+                if ready:
+                    key=ready[0]
+                    DIAG_QUEUE.pop(key,None);DIAG_ACTIVE.add(key);DIAG_LAST[key]=now
+                    DIAG_AUTO_NEXT=now+90
+                    try:await run_diagnostic(key)
+                    finally:DIAG_ACTIVE.discard(key)
+        except asyncio.CancelledError:raise
+        except Exception as exc:print("SMART_DIAGNOSTICS "+type(exc).__name__,flush=True)
+        await asyncio.sleep(5)
+
 async def worker():
     async with LOCK:
         if any(analysis_controls().values()):
@@ -2421,12 +2533,13 @@ async def lifespan(app):
     task=asyncio.create_task(worker())
     live_task=asyncio.create_task(live_quote_worker())
     live_health_task=asyncio.create_task(live_health_worker())
+    diagnostic_task=asyncio.create_task(diagnostic_worker())
     try:
         yield
     finally:
-        task.cancel();live_task.cancel();live_health_task.cancel()
+        task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        await asyncio.gather(task,live_task,live_health_task,diagnostic_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -2539,22 +2652,20 @@ async def chart_shared_ai(body:ChartAIInput):
                             if resp.status_code==200:
                                 answer=resp.json()["choices"][0]["message"]["content"]
                                 if isinstance(answer,str) and answer.strip():
-                                    EXPLABS_PROBE_HISTORY[model]={"status":"ONLINE","checked_at":utcnow().isoformat(),"http_status":200}
+                                    exp_diag_result(model,None,200)
                                     return {"text":answer,"model":model,"provider":"experiential","historical":historical}
-                            EXPLABS_PROBE_HISTORY[model]={"status":"OFFLINE","checked_at":utcnow().isoformat(),"http_status":resp.status_code,"reason":"API javobi yaroqsiz" if resp.status_code==200 else "API xatosi"}
-                            COOLDOWN[model]=time.time()+300
+                            exp_diag_result(model,"EMPTY_RESPONSE" if resp.status_code==200 else pro_pilot.diagnostic_reason(resp.status_code),resp.status_code,retry_after=pro_pilot.retry_after_seconds(resp))
                             if resp.status_code in (401,403,429):
-                                EXPLABS_RETRY_UNTIL=time.time()+300
+                                EXPLABS_RETRY_UNTIL=max(EXPLABS_RETRY_UNTIL,time.time()+300)
                                 break
-                        except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError):
-                            COOLDOWN[model]=time.time()+120
-                            EXPLABS_PROBE_HISTORY[model]={"status":"OFFLINE","checked_at":utcnow().isoformat(),"reason":"Tarmoq yoki javob formati xatosi"}
+                        except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError) as exc:
+                            exp_diag_result(model,pro_pilot.diagnostic_reason(0,exc))
                             continue
                 except asyncio.CancelledError:
-                    if model:COOLDOWN[model]=time.time()+120
+                    if model:exp_diag_result(model,"REQUEST_DEADLINE")
                     raise
                 except Exception:
-                    if model:COOLDOWN[model]=time.time()+120
+                    if model:exp_diag_result(model,"REQUEST_DEADLINE")
                 return None
             try:
                 primary=await asyncio.wait_for(try_experiential(),timeout=10 if pro_pilot.available_routes(pro_pilot.providers()) else 24)
@@ -3453,10 +3564,26 @@ def experiential_model_rows(symbol):
         rows.append({**row,"enabled":enabled,"eligible":eligible,"status":status,"reason":reason,"retry_seconds":retry if status=="COOLDOWN" else 0,"last_test":last})
     return rows
 
+class DiagnosticRequest(BaseModel):
+    provider:str=Field(min_length=1,max_length=60)
+    model:str=Field(min_length=1,max_length=200)
+
+@app.post("/api/ai-models/test")
+async def request_diagnostic(body:DiagnosticRequest):
+    if not STORE_OK:raise HTTPException(503,"Database unavailable")
+    key=(body.provider,body.model)
+    if not AI_SETTINGS["free"] or key not in diagnostic_targets():raise HTTPException(409,"Model OFF yoki bepul model siyosati")
+    if key in DIAG_ACTIVE:return {"ok":True,"status":"TESTING"}
+    if key not in DIAG_QUEUE and len(DIAG_QUEUE)>=64:raise HTTPException(429,"Test navbati to‘la")
+    block=diag_block(key)
+    if block in ("LOCAL_REQUEST_CAP","LOCAL_TOKEN_CAP","FREE_QUOTA_LOW"):raise HTTPException(429,block)
+    DIAG_QUEUE.setdefault(key,time.monotonic())
+    return {"ok":True,"status":"QUEUED","block":block}
+
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"settings":settings_view(),"models":experiential_model_rows(symbol),"external_providers":pro_pilot.providers(),"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":[{**r,"diagnostics":diag_info("experiential",r["id"])} for r in experiential_model_rows(symbol)],"external_providers":[{**r,"diagnostics":diag_info(r["id"],r["model"])} for r in pro_pilot.providers()],"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/ai-settings")
 async def read_ai_settings():
