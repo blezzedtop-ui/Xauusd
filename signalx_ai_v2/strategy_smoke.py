@@ -1096,3 +1096,44 @@ assert not preview({},{"trendline":p},{"trendline":"M5"},{"M5":900},"XAU/USD",10
 assert len(emitted)==1
 assert app_text.index("demo_signals=publish_technical_demo") < app_text.index("votes=await ai_votes(client,vote_fs")
 print("Early technical demo publication: live M5, no M1 or model dependency, strict quote and expiry guards.")
+
+# Independent local scope: real lower-frame observations only, no HTF veto.
+local_nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("local_strategy_setups","publish_local_demo")]
+local_keys=("ict","technical","classic","trendline","fibonacci","ob","snr","views")
+local_ns={"math":math,"AI_FAMILIES":dict.fromkeys(local_keys,"LOCAL"),
+          "trend_unit":lambda a:2.0,
+          "ema":lambda v,n: v[-1]+(1 if n==8 else 0),
+          "confirmed_pivots":lambda a,f,n:[(len(a)-10,90 if f==3 else 110),(len(a)-6,92 if f==3 else 112)],
+          "momentum_indicators":lambda a:(99,97,95,60,25),
+          "trendline_trade_setup":lambda *a:{"candidate":"WAIT"},
+          "paper_technical_only":lambda now:True,
+          "paper_feed_ready":lambda *a:True,
+          "technical_demo_candidate":lambda k,s,now:s["candidate"] in ("BUY","SELL") and s["levels"]["sl"]<s["levels"]["entry"]<s["levels"]["tp1"]<s["levels"]["tp2"]}
+exec(compile(ast.Module(body=local_nodes,type_ignores=[]),"<local-scope>","exec"),local_ns)
+cut=90000
+fixture={f:[[cut-(80-i)*sec,98,99,97,98.5] for i in range(80)] for f,sec in (("M1",60),("M5",300),("M15",900))}
+fixture["M5"][-1]=[cut-300,99,101,98.9,100.8]
+fixture["H4"]=[[cut-14400,120,121,89,90]]
+local=local_ns["local_strategy_setups"](fixture,{"M5":cut},"XAU/USD",cut+15)
+assert set(local)==set(local_keys)
+assert local["technical"]["candidate"]=="BUY",local["technical"]
+assert local["technical"]["levels"]["sl"]<100.8<local["technical"]["levels"]["tp1"]<local["technical"]["levels"]["tp2"]
+assert all(v["trade_scope"]=="LOCAL" for v in local.values())
+missing=local_ns["local_strategy_setups"]({"M5":fixture["M5"]},{"M5":cut},"XAU/USD",cut+15)
+assert all(v["candidate"]=="WAIT" for v in missing.values())
+local_emits=[]
+local_ns["emit_strategy_signal"]=lambda state,key,s,frame,now:local_emits.append((key,s["trade_scope"]))
+local_state={}
+local_ns["publish_local_demo"](local_state,local,"XAU/USD",cut+15)
+assert ("technical","LOCAL") in local_emits
+local_ns["paper_technical_only"]=lambda now:False
+local_emits.clear()
+local_ns["publish_local_demo"](local_state,local,"XAU/USD",cut+15)
+assert not local_emits and all(v["signal"]=="WAIT" for v in local_state["local_strategies"].values())
+# Same candle/side, different scope: each signal once. Legacy ID remains stable.
+emissions.clear()
+memo={}
+for scope in ("GLOBAL","LOCAL","LOCAL","GLOBAL"):
+    emit_ns["emit_strategy_signal"](memo,"ict",{"signal":"BUY","candle_close":900,"reason":"fixture","trade_scope":scope},"M5",1000)
+assert emissions==["ict:M5:900:BUY","ict:M5:900:BUY:LOCAL"],emissions
+print("Independent local/global paper scopes, missing-data gate and scoped deduplication passed.")
