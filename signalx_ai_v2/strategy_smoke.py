@@ -1148,3 +1148,14 @@ for scope in ("GLOBAL","LOCAL","LOCAL","GLOBAL"):
     emit_ns["emit_strategy_signal"](memo,"ict",{"signal":"BUY","candle_close":900,"reason":"fixture","trade_scope":scope},"M5",1000)
 assert emissions==["ict:M5:900:BUY","ict:M5:900:BUY:LOCAL"],emissions
 print("Independent local/global paper scopes, missing-data gate and scoped deduplication passed.")
+
+# Dashboard must not hide already emitted local signals and queued paper orders.
+assert "function dashboardSignal(s)" in model_html
+assert "function dashboardHistoryRows(journal)" in model_html
+assert "function dashboardPerformance(s,now=Date.now())" in model_html
+assert "s?.local_active_signals||[]" in model_html
+assert "page==='dashboard'?dashboardHistoryRows(journal)" in model_html
+assert "QUEUED · keyingi sham" in model_html
+assert "Number.isFinite(x.partial_pnl)?x.partial_pnl:x.pnl" in model_html
+assert model_html.count('id="dash-performance-note"')==1
+print("Dashboard local signal, queued history and realized P/L display wiring passed.")
