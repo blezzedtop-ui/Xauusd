@@ -7,6 +7,7 @@ VERSION="ict-smart-v6"
 FRAMES=("D1","H4","H1","M30","M15","M5")
 SECONDS={"D1":86400,"H4":14400,"H1":3600,"M30":1800,"M15":900,"M5":300,"M1":60}
 LOOKBACK=400
+ANALYSIS_LOOKBACK=2000
 
 def pivots(rows, field, strength=2):
     return [(i,b[field]) for i,b in enumerate(rows) if strength<=i<len(rows)-strength
@@ -78,7 +79,7 @@ def evaluate(tf,ends,symbol,news=None):
     cutoff=ends.get("M5")
     if not cutoff:return wait("M5 history missing")
     lv.update(kill_zone=kill_zone(cutoff-1),quality_score=0)
-    rows={k:tf.get(k,[])[-LOOKBACK:] for k in (*FRAMES,"M1")}
+    rows={k:tf.get(k,[])[-ANALYSIS_LOOKBACK:] for k in (*FRAMES,"M1")}
     if any(len(rows[k])<(80 if k=="M5" else 30) for k in FRAMES):
         return wait("D1/H4/H1/M30/M15/M5 history insufficient")
     if any(not ends.get(k) or ends[k]>cutoff or cutoff-ends[k]>max(SECONDS[k]*3,600) for k in FRAMES if k!="D1"):
