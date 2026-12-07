@@ -12,6 +12,7 @@ let library,chart,candle,primitive,markerApi,emaSeries=[],scope='',generation=0,
 let retryTimer=null,activeRequest=null,aiTrend=null,aiRequest=null,aiRequestedAt=0;
 let liveTimer=null,liveRequest=null,liveSnapshot=null,liveBarTime=null;
 let trendStructure=[],trendAutoFit=true;
+const obOptions={higher:false,historical:false};
 function trendRange(bars,lines,group=null){
  const indices=new Map(bars.map((b,i)=>[b.time,i]));
  const chosen=lines.filter(t=>(!group||t.group===group)&&indices.has(t.start)&&indices.has(t.end));
@@ -188,7 +189,7 @@ function barsOf(p){
 }
 function draw(p,L){
  if(!chart)create(L);
- const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(p.strategy==='fibonacci'&&x.timeframe==='M5')));
+ const bars=barsOf(p);$('lw-empty').hidden=bars.length>0;$('lw-empty-text').textContent='Sham ma’lumotlari tayyorlanmoqda. Avtomatik yangilanadi.';const last=bars.at(-1),first=bars[0],times=new Set(bars.map(x=>x.time)),st=p.setup||{},history=(p.history||[]).filter(x=>x&&['BUY','SELL'].includes(x.side)&&(x.timeframe===p.timeframe||(['fibonacci','ob'].includes(p.strategy)&&x.timeframe==='M5')));
  const barKey=p.timeframe+':'+(p.history_key||p.updated||'')+':'+(last?.time||'')+':'+bars.length;
  if(barKey!==lastBarsKey){
    const initial=!hadBars;
@@ -209,7 +210,7 @@ function draw(p,L){
  // Cross-timeframe Fibonacci overlays preserve prices and map timestamps only to real displayed candles.
  const anchor=t=>{
    if(times.has(t))return t;
-   if(p.strategy!=='fibonacci'||!finite(t))return null;
+   if(!['fibonacci','ob'].includes(p.strategy)||!finite(t))return null;
    let lo=0,hi=bars.length-1,ix=-1;
    while(lo<=hi){const m=(lo+hi)>>1;if(bars[m].time<=t){ix=m;lo=m+1;}else hi=m-1;}
    if(ix<0)return null;
@@ -272,6 +273,29 @@ function draw(p,L){
      const color=t.up?'#32e7a7':'#ff6377';
      items.push({kind:'slope',start:t.start,end:t.end,price:t.price,price2:t.price2,trendGroup:t.group,color,width:t.scope==='GLOBAL'?3:2,dash:t.touches<3||t.status==='BROKEN',label:'AI '+(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+(p.timeframe||'')+' · '+t.touches+' touch'+(t.status==='BROKEN'?' · BROKEN':'')+(t.historical_only?' · OLD':'')});
    }
+ }
+ if(p.strategy==='ob'){
+   if(!historical){
+     const c=p.ob_context||{},all=[...(c.zones||[]),...(obOptions.higher?(c.higher||[]).flatMap(x=>x.zones||[]):[])];
+     for(const z of all){
+       if(!obOptions.historical&&['INVALID','BREAKER'].includes(z.status))continue;
+       const start=anchor(z.time),known=anchor(z.bos_time);
+       if(finite(z.time)&&last&&z.time>last.time+frameSeconds(p.timeframe))continue;
+       if(z.status==='INVALID'&&z.invalid_time<first?.time)continue;
+       const color=z.status==='INVALID'?chartColors.muted:z.status==='BREAKER'?chartColors.purple:z.side==='BUY'?chartColors.green:chartColors.red;
+       const label=z.frame+' '+(z.side==='BUY'?'BULL':'BEAR')+' OB · '+z.status+' · '+z.score+'/80 zone';
+       const stop=z.status==='INVALID'?anchor(z.invalid_time):null;
+       zone(z.low,z.high,label,color,z.status==='INVALID'?'#94a3b818':z.status==='BREAKER'?'#a78bfa20':z.side==='BUY'?'#30d59a25':'#ed6a7025',start,stop);
+       line(z.mid,z.frame+' OB 50%',color,start,stop);
+       if(z.status==='FRESH'&&z.frame===p.timeframe){line(z.bos_price,'BOS',chartColors.purple,known);zone(z.fvg_low,z.fvg_high,'OB FVG',chartColors.blue,'#72a5ff20',anchor(z.fvg_time));}
+     }
+   }
+   const color=levels.direction==='SELL'?chartColors.red:chartColors.green;
+   zone(levels.ob_low,levels.ob_high,'M15 SETUP OB',color,levels.direction==='SELL'?'#ed6a7040':'#30d59a40',anchor(levels.ob_time));
+   line(levels.ob_mid,'OB 50% · SETUP',color,anchor(levels.ob_time));
+   line(levels.bos_price,'M15 BOS',chartColors.purple,anchor(levels.bos_time));
+   line(levels.sweep_price,'SWEEP',chartColors.gold,anchor(levels.sweep_time));
+   zone(levels.fvg_low,levels.fvg_high,'SETUP FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time));
  }
  if(p.strategy==='fibonacci'){
    const context=!historical&&!finite(levels.ote_low)?p.fib_context:null;
@@ -361,6 +385,7 @@ function draw(p,L){
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
  if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V5 · '+p.timeframe+' grafik konteksti (BSL/SSL, FVG, OB) · signal M5 da alohida tekshiriladi. '+(st.reason||'')+' · AutoTrade: RESEARCH LOCK'+(p.market_closed?' · Bozor yopiq':'');
+ if(p.strategy==='ob'&&!historical)$('lw-legend').textContent='Smart OB AI · '+p.timeframe+' · '+(p.ob_context?.total||0)+' tasdiqlangan OB · grafik konteksti savdo signali emas · M5 AI / PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
  if(p.strategy==='fibonacci'&&!historical){
    const hasTrade=finite(levels.ote_low),ctx=p.fib_context||{};
    $('lw-legend').textContent=(hasTrade?'M15 savdo Fibonacci zonasi':finite(ctx.levels?.ote_low)?ctx.frame+' '+(ctx.status==='BOS_CONTEXT'?'BOS':'SWING')+' · CONTEXT ONLY (savdo signali emas)':'Tasdiqlangan swing topilmadi · zona kutilmoqda')+' · M5 AI/AutoTrade alohida · '+(st.reason||p.note||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
@@ -394,5 +419,5 @@ function init(){
  $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.klinecharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
-window.SignalXStrategyChart={render,leave};
+window.SignalXStrategyChart={obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library)draw(lastPayload,library);}},render,leave};
 })();

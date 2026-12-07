@@ -11,9 +11,9 @@ tree=ast.parse(Path("app.py").read_text())
 names={"ema","features","confirmed_pivots","select_active_trendline","momentum_indicators","strategy_set","configured_timeframes","chart_ema_series","save_strategy_chart_feed","remember_strategy_signal","gold_session_open","valid_market_bar"}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
 import pro_strategy_engine
-ns={"pro_strategy_engine":pro_strategy_engine,"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr")},
+ns={"pro_strategy_engine":pro_strategy_engine,"math":math,"dt":dt,"ZoneInfo":ZoneInfo,"utcnow":lambda:dt.datetime.now(dt.timezone.utc),"STRATEGIES":{k:k for k in ("ict","technical","classic","trendline","fibonacci","snr","ob")},
     "TIMEFRAMES":{"M5":None,"M15":None,"H1":None,"H4":None,"M1":None},
-    "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1"}}
+    "STRATEGY_DEFAULTS":{"ict":"M5","technical":"M15","classic":"M15","trendline":"M5","fibonacci":"M15","snr":"H1","ob":"M5"}}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"strategy_smoke","exec"),ns)
 def candles(n,seed,drift,scale):
     rng=random.Random(seed)
@@ -154,6 +154,22 @@ for sign in (1,-1):
     assert lv["swing_start_time"]<lv["swing_end_time"]
 assert pro_strategy_engine.fibonacci_chart_context([[i*300,100,100,100,100] for i in range(60)],"H1")["levels"]=={}
 assert pro_strategy_engine.evaluate("fibonacci",{"M5":visual_rows},"M5")["candidate"]=="WAIT"
+# Explicit OB geometry and lifecycle fixture: break a confirmed prior high.
+ob_prices=[100,101,102,103,104,103,102,101,100,99,100,101,102,103,102,101,102,103,104,103,102,101,102,103,105,107,108,107,108,109,110,111]
+ob_rows=[[i*900,p-.1,p+.25,p-.25,p+.1] for i,p in enumerate(ob_prices)]
+ob_rows[21]=[21*900,102.0,102.2,100.7,101.0]
+ob_rows[24]=[24*900,103,105.5,102.9,105.2]
+ob_rows[25]=[25*900,105.2,107.4,105.0,107.1]
+for sign in (1,-1):
+    rr=ob_rows if sign==1 else [[t,300-o,300-l,300-h,300-c] for t,o,h,l,c in ob_rows]
+    zz=pro_strategy_engine.ob_chart_context(rr,"M15")
+    assert zz["zones"],zz
+    assert all(z["low"]<z["mid"]<z["high"] and z["time"]<z["bos_time"] for z in zz["zones"])
+    assert "signal" not in zz
+    assert pro_strategy_engine.evaluate("ob",{"M15":rr},"M5")["candidate"]=="WAIT"
+assert pro_strategy_engine.ob_chart_context([[i*900,100,100,100,100] for i in range(60)],"M15")["zones"]==[]
+assert ns["configured_timeframes"]({"strategy_timeframes":{"ob":"H4"}})["ob"]=="M5"
+print("Smart OB chart context: closed BOS, mirrored zone geometry, flat rejection and missing-HTF safety passed.")
 print("Fibonacci display-only context: confirmed swing, mirrored prices, flat rejection and trade gate isolation passed.")
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
 expected=core["build_ict_m30_m5"](pro_strategy_engine.candles(rows,260),pro_strategy_engine.candles(rows,260))
@@ -709,8 +725,8 @@ visual=ict_v5.chart_context(m5,300)
 assert visual["buy_liquidity"]>visual["sell_liquidity"]
 assert "candidate" not in visual and "signal" not in visual
 assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
-assert 'strategy not in ("ict","fibonacci") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy=="fibonacci" else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("fibonacci","ob") else frame' in app_text
 assert 'fibChartFrames' in model_html and "const options=page==='technical'?['M5']" in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1

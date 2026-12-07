@@ -27,7 +27,7 @@ CORE={"Any":Any,"mean":mean,"math":math,"datetime":dt.datetime,"timezone":dt.tim
       "MarketDataError":MarketDataError,"PIVOT_NO_TRADE_PCT":0.0010,"SL_BUFFER_PCT":0.0015}
 exec(compile(ast.Module(body=_nodes,type_ignores=[]),str(_source),"exec"),CORE)
 NAMES={"ict":"ICT Trade","technical":"Technical Trade","classic":"Classic Trade",
-       "trendline":"Trendline Trade","fibonacci":"Fibonacci Trade","snr":"SNR Trade"}
+       "trendline":"Trendline Trade","fibonacci":"Fibonacci Trade","ob":"OB Trade","snr":"SNR Trade"}
 VERSION="pro-shared-v1"
 
 def candles(rows,limit):
@@ -56,7 +56,7 @@ def plan(result, data, side, structural=False):
 TRENDLINE_VERSION="active-trendline-v2"
 TECHNICAL_VERSION="technical-breakout-retest-v3"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else VERSION
 
 TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
 
@@ -430,6 +430,145 @@ def fibonacci_hybrid(tf):
     lv["tp3_projection"]=t3
     return raw,lv,m5
 
+
+# Smart OB: deterministic closed-candle geometry. Chart context never creates an order.
+OB_VERSION="smart-ob-ai-v1"
+
+def ob_zones(rows,frame,limit=320):
+    data=candles(rows,limit)
+    n=len(data)
+    if n<30:return []
+    # ATR at each event, not a future whole-window volatility statistic.
+    tr=[max(b["high"]-b["low"],abs(b["high"]-a["close"]),abs(b["low"]-a["close"])) for a,b in zip(data,data[1:])]
+    piv={f:fib_pivots(data,f) for f in ("high","low")}
+    zones=[]
+    for j in range(16,n):
+        b=data[j];a=sum(tr[j-14:j])/14
+        if a<=0:continue
+        d=1 if b["close"]>b["open"] else -1
+        top,bottom=("high","low") if d==1 else ("low","high")
+        prior=[k for k in piv[top] if k+2<j]
+        if not prior:continue
+        k=prior[-1];level=data[k][top]
+        # First close through a known pivot; displacement must be material.
+        if (b["close"]-level)*d<.05*a or any((x["close"]-level)*d>0 for x in data[k+3:j]):continue
+        span=b["high"]-b["low"]
+        if span<=0 or (b["close"]-b["open"])*d<.7*a or abs(b["close"]-b["open"])/span<.55:continue
+        possible=[i for i in range(max(k+1,j-8),j) if (data[i]["close"]-data[i]["open"])*d<0]
+        if not possible:continue
+        i=possible[-1];ob=data[i];lo,hi=ob["low"],ob["high"]
+        if hi-lo<=0 or hi-lo>3*a:continue
+        if any((x[bottom]-ob[bottom])*d<0 for x in data[i+1:j+1]):continue
+        sweep=None
+        for m in range(max(6,i-5),j+1):
+            x=data[m];prev=data[m-6:m]
+            boundary=min(z["low"] for z in prev) if d==1 else max(z["high"] for z in prev)
+            if (x[bottom]-boundary)*d<0 and (x["close"]-boundary)*d>0:sweep=(boundary,x["time"])
+        gap=None
+        for m in range(max(2,i+1),j+1):
+            x,y=data[m-2],data[m]
+            gl,gh=(x["high"],y["low"]) if d==1 else (y["high"],x["low"])
+            if gh>gl and gl<=hi and gh>=lo:gap=(gl,gh,y["time"])
+        swing=ob[bottom];impulse=max(x["high"] for x in data[i:j+1]) if d==1 else min(x["low"] for x in data[i:j+1])
+        fl,fh=sorted((fib_price(swing,impulse,.62),fib_price(swing,impulse,.79)))
+        ote=lo<=fh and hi>=fl
+        # Track each zone prospectively after BOS. A wick touch is mitigation;
+        # a close beyond its distal edge invalidates the original OB.
+        touched=None;broken=None;breaker=None
+        for m in range(j+1,n):
+            x=data[m]
+            if broken is None:
+                if (x["close"]-ob[bottom])*d<0:broken=m;continue
+                if touched is None and x["low"]<=hi and x["high"]>=lo:touched=m
+            else:
+                if (x["close"]-ob[top])*d>0:
+                    breaker=None;break
+                if m>broken and x["low"]<=hi and x["high"]>=lo and (x["close"]-ob[bottom])*d<0 and (x["close"]-x["open"])*d<0:
+                    if breaker is None:breaker=m
+        status="BREAKER" if breaker is not None else "INVALID" if broken is not None else "MITIGATED" if touched is not None else "FRESH"
+        side="BUY" if d==1 else "SELL"
+        z={"id":f"{frame}:{ob['time']}:{side}","frame":frame,"side":side,"low":lo,"high":hi,"mid":(lo+hi)/2,
+           "time":ob["time"],"bos_time":b["time"],"bos_price":level,"status":status,
+           "impulse":impulse,"atr":a,"ote_overlap":ote,"sweep":bool(sweep),"fvg_overlap":bool(gap),
+           "score":35+15*bool(sweep)+10*bool(gap)+10*ote+10*(touched is None and broken is None)}
+        if sweep:z.update(sweep_price=sweep[0],sweep_time=sweep[1])
+        if gap:z.update(fvg_low=gap[0],fvg_high=gap[1],fvg_time=gap[2])
+        if touched is not None:z["touch_time"]=data[touched]["time"]
+        if broken is not None:z["invalid_time"]=data[broken]["time"]
+        if breaker is not None:z["breaker_time"]=data[breaker]["time"]
+        zones.append(z)
+    # Same OB candle must never be counted twice. Keep the first causal BOS.
+    unique={}
+    for z in zones:unique.setdefault(z["id"],z)
+    return list(unique.values())
+
+def ob_chart_context(rows,frame):
+    zones=ob_zones(rows,frame,800)
+    # Most recent 12 active and 8 historical zones; separate classifications.
+    active=[z for z in zones if z["status"] in ("FRESH","MITIGATED")]
+    historical=[z for z in zones if z["status"] in ("INVALID","BREAKER")]
+    return {"frame":frame,"zones":active[-12:]+historical[-8:],"total":len(zones),"status":"OK" if zones else "NO_CONFIRMED_OB"}
+
+def ob_trade(tf):
+    raw={"signal":"WAIT","reason":"Smart OB AI: M5/M15/H1/H4 yopilgan shamlar yetarli emas","checks":{}}
+    lv={}
+    base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    ts=base[-1][0]+300
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FIB_FRAMES.items()}
+    m5=candles(rows["M5"],400)
+    if any(len(rows[f])<60 for f in FIB_FRAMES):return raw,lv,m5
+    if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in FIB_FRAMES.items()):
+        raw["reason"]="Smart OB AI: timeframe ma’lumotlari eskirgan";return raw,lv,m5
+    b1,b4=(fib_bias(candles(rows[f],400)) for f in ("H1","H4"))
+    lv.update(h1_bias="BUY" if b1==1 else "SELL" if b1==-1 else "WAIT",h4_bias="BUY" if b4==1 else "SELL" if b4==-1 else "WAIT")
+    if not b1 or b1!=b4:
+        raw["reason"]="Smart OB AI: H1/H4 strukturasi mos emas";return raw,lv,m5
+    d=b1;side="BUY" if d==1 else "SELL"
+    candidates=[z for z in ob_zones(rows["M15"],"M15") if z["side"]==side and z["status"] in ("FRESH","MITIGATED")]
+    if not candidates:
+        raw["reason"]="Smart OB AI: trendga mos tasdiqlangan M15 OB yo‘q";return raw,lv,m5
+    # Evaluate only zones whose full first-retest history is observable in M5.
+    options=[]
+    for z in candidates:
+        known=z["bos_time"]+900
+        if known<m5[0]["time"]:continue
+        after=[k for k,x in enumerate(m5) if x["time"]>=known]
+        if any((m5[k]["close"]- (z["low"] if d==1 else z["high"]))*d<0 for k in after):continue
+        touched=[k for k in after if m5[k]["low"]<=z["high"] and m5[k]["high"]>=z["low"]]
+        touch=touched[0] if touched else None
+        trigger=None
+        if touch is not None:
+            for k in range(max(3,touch),min(len(m5),touch+7)):
+                x=m5[k];prev=m5[k-3:k];level=max(p["high"] for p in prev) if d==1 else min(p["low"] for p in prev)
+                if (x["close"]-level)*d>0 and (x["close"]-x["open"])*d>=.35*(x["high"]-x["low"]):
+                    trigger=k;break
+        # First retest gets 10 points, but never a repeat signal.
+        fresh=touch is None or len(m5)-1-touch<=6
+        confirmed=trigger==len(m5)-1
+        score=35+15*bool(z["sweep"])+15+10*bool(fresh)+10*bool(z["fvg_overlap"])+10*bool(z["ote_overlap"])+5*confirmed
+        options.append((confirmed,score,z["bos_time"],z,touch))
+    if not options:
+        raw["reason"]="Smart OB AI: birinchi retest tarixi yetarli emas yoki zona buzilgan";return raw,lv,m5
+    confirmed,score,_,z,touch=max(options,key=lambda a:a[:3])
+    lv.update(ob_low=z["low"],ob_high=z["high"],ob_mid=z["mid"],ob_time=z["time"],bos_time=z["bos_time"],bos_price=z["bos_price"],direction=side,ob_status=z["status"],ob_id=z["id"],quality_score=score)
+    for k in ("sweep_price","sweep_time","fvg_low","fvg_high","fvg_time"):
+        if k in z:lv[k]=z[k]
+    if touch is not None:lv["retest_time"]=m5[touch]["time"]
+    raw["checks"]={"htf":True,"bos":True,"displacement":True,"sweep":z["sweep"],"fvg":z["fvg_overlap"],"ote":z["ote_overlap"],"first_retest":touch is not None and len(m5)-1-touch<=6,"m5_confirmation":confirmed}
+    raw["reason"]=f"Smart OB AI · {score}/100 · "+("birinchi retest kutilmoqda" if touch is None else "M5 tasdiq yoki sifat filtri yetarli emas")
+    if not (confirmed and touch is not None and z["sweep"] and score>=84):return raw,lv,m5
+    e=m5[-1]["close"];atr=technical_indicators(m5)["atr"]
+    distal=min(z["low"],min(x["low"] for x in m5[touch:])) if d==1 else max(z["high"],max(x["high"] for x in m5[touch:]))
+    sl=distal-d*.2*atr;risk=(e-sl)*d
+    if risk<=0 or risk>4*z["atr"] or (e-(z["high"] if d==1 else z["low"]))*d>z["atr"]:
+        raw["reason"]="Smart OB AI: entry kechikkan yoki SL juda uzoq";return raw,lv,m5
+    # Explicit R projections; TP1 uses actual impulse only if it yields >=1R.
+    t1=z["impulse"] if (z["impulse"]-e)*d>=risk else e+d*risk
+    t2=e+d*max(2*risk,abs(t1-e)+.5*risk)
+    raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart OB AI · {score}/100 · M5 first retest + structure · AI tasdig‘i kutilmoqda")
+    return raw,lv,m5
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -443,6 +582,9 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="ob":
+        raw,lv,d=ob_trade(tf)
+        return result(raw,lv,d)
     if key=="fibonacci":
         raw,lv,d=fibonacci_hybrid(tf)
         return result(raw,lv,d)
@@ -490,4 +632,4 @@ def evaluate(key,tf,frame):
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci") else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob") else entry_tf) for k in NAMES}
