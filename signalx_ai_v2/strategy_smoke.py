@@ -322,7 +322,7 @@ with patch.dict(pro_pilot.ROUTE_HEALTH,{},clear=True), patch.dict(pro_pilot.ROUT
         got=asyncio.run(pro_pilot.first_external(None,[],max_attempts=4))
         assert order==["gemini","zai"] and got["provider"]=="zai",order
 assert "EXPLABS_RETRY_UNTIL" in app_text
-assert "external_window=(50 if paid_approved() else 12)" in app_text and "max_attempts=4,deadline=deadline" in app_text
+assert "external_window=(50 if paid_approved() else 24)" in app_text and "max_attempts=4,deadline=deadline" in app_text
 assert "max(3,math.ceil(answered*rate))" in app_text
 print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
 
@@ -354,7 +354,7 @@ with patch.dict(pro_pilot.PROBE_HISTORY,{"groq":{"model":"old","status":"ONLINE"
     assert pro_pilot.last_test_for("groq","new") is None
     assert pro_pilot.last_test_for("groq","old")["status"]=="ONLINE"
 assert "BATCH_MODEL_PROBE" in app_text and "claim_explabs_probe" in app_text
-assert "experiential_probes" in model_html
+assert "m.last_test" in model_html and "/api/ai-models/control" in model_html
 print("Batch free model diagnostics: eligible-only lane grouping, model identity and display checks passed.")
 
 # Independent chart groups: synthetic alternating major/minor structures.
@@ -964,3 +964,27 @@ assert fvote({"strategies":{}},["ict","technical"],"BUY") is None
 assert fusion_ns["ai_trade_setup"]({}, {}, {})["candidate"]=="WAIT"
 assert pick("ai_trade",{"candidate":"WAIT","independent_plans":{"BUY":{}}},["BUY"]*4,4) is None
 print("AI Trade V1: correlation-family deduplication, reused model votes, conflict, no data and independent WAIT bypass blocked.")
+
+# Individual model controls, discovery and deduplicated fallback aliases.
+model_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in ("exp_model_key","exp_model_enabled","unique_free","model_identity","experiential_model_rows")]
+fixture_settings={"free":True,"disabled_experiential":[]}
+fixture_catalog={"models":[{"id":"gpt-6-luna:free","free":True,"text":True},{"id":"vendor/gpt-6-luna:free","free":True,"text":True},{"id":"new-model:free","free":True,"text":True},{"id":"paid","free":False,"text":True}]}
+model_ns={"AI_SETTINGS":fixture_settings,"CATALOG":fixture_catalog,"STATES":{"XAU/USD":{"model_attempts":{}}},"EXPLABS":"fixture","EXPLABS_PROBE_HISTORY":{},"COOLDOWN":{},"EXPLABS_RETRY_UNTIL":0,"time":pro_pilot.time,"math":math,"dt":dt}
+exec(compile(ast.Module(body=model_nodes,type_ignores=[]),"<model-control>","exec"),model_ns)
+assert model_ns["unique_free"]()==["gpt-6-luna:free","new-model:free"]
+fixture_settings["disabled_experiential"]=["gpt-6-luna"]
+assert model_ns["unique_free"]()==["new-model:free"]
+assert model_ns["model_identity"]("nvidia-deepseek-v4-1-flash:free")==model_ns["model_identity"]("deepseek-v4.1-flash:free")
+assert model_ns["model_identity"]("qwen-qwen3.8-27b:free")==model_ns["model_identity"]("qwen/qwen3.8-27b")
+model_ns["COOLDOWN"]["new-model:free"]=pro_pilot.time.time()+120
+display={r["id"]:r for r in model_ns["experiential_model_rows"]("XAU/USD")}
+assert display["gpt-6-luna:free"]["status"]=="OFF" and display["vendor/gpt-6-luna:free"]["status"]=="OFF"
+assert display["new-model:free"]["status"]=="COOLDOWN" and display["new-model:free"]["retry_seconds"]>0
+assert display["paid"]["status"]=="BLOCKED_FREE_POLICY"
+with patch.dict(pro_pilot.os.environ,oneai_env,clear=True),patch.dict(pro_pilot.ENABLED,{},clear=True):
+    assert pro_pilot.control("oneai_qwen",False)
+    rows={r["id"]:r for r in pro_pilot.providers()}
+    assert rows["oneai_qwen"]["display_status"]=="OFF" and rows["oneai_deepseek"]["enabled"]
+    assert pro_pilot.control("oneai_qwen",True)
+assert '"disabled_experiential"' in app_text and '"external_enabled"' in app_text
+print("Per-model switches, alias deduplication, new free model discovery and status fixtures passed.")

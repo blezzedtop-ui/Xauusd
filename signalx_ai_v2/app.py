@@ -1147,8 +1147,8 @@ def model_identity(mid):
     return slug
 
 def external_vote_models():
-    # A generic free router or an ambiguous relay alias is not an independent
-    # model vote. Those routes remain available for Q&A and manual analysis.
+    # Known One AI aliases are fallback routes for the same underlying model.
+    # Generic free routers remain Q&A-only.
     return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova","oneai_deepseek","oneai_qwen"}] if AI_SETTINGS["free"] else []
 
 def enabled_model_ids():
@@ -1456,7 +1456,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
         if len(batch)<min(MODEL_BATCH,len(pool)-i):break
     state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
     # Healthy direct models first; use independent lanes in bounded parallel waves.
-    # Relays and generic routers remain Q&A-only; do not fabricate independent votes.
+    # Known aliases may substitute for failed direct routes, without double-voting.
     already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
     tried=set()
     async def ask_external(route):

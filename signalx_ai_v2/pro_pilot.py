@@ -150,7 +150,7 @@ def probe_groups(rows):
 
 def last_test_for(pid,model):
     current=RESULTS.get(pid)
-    if current:
+    if current and current.get("model",model)==model:
         return current
     old=PROBE_HISTORY.get(pid)
     return old if old and old.get("model")==model else None
