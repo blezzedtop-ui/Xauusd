@@ -460,7 +460,7 @@ function draw(p,L){
    const result=aiTrend?.history_key===p.history_key&&aiTrend?.candle_close===p.candle_close?aiTrend:null;
    const tradeText=confirmed?'AI '+st.signal+' · '+(levels.trade_event||'TRENDLINE')+' · AutoTrade virtual':(['BUY','SELL'].includes(st.candidate)?'Texnik '+st.candidate+' · AI tasdig‘i kutilmoqda':'Savdo signali WAIT');
    const visualText=!trendOptions.ai?'V5 · mustaqil geometriya · '+structure.length+' chiziq · AI chart selection OFF':result?.status==='AI_OK'?'AI trendline · '+(result.model||'AI')+' · '+(structure.length?structure.map(t=>(t.scope||'')+' '+(t.up?'ASC':'DESC')+' '+t.touches+' touch'+(t.touches<3?' (nomzod)':'')).join(', '):'AI barcha nomzodlarni rad etdi'):result?.status==='NO_STRUCTURE'?'Yaroqli trendline nomzodi yo‘q':result?.status==='AI_UNAVAILABLE'?'AI provayder javobi yo‘q · qayta tekshiriladi':'AI trendline tahlili kutilmoqda';
-   $('lw-legend').textContent=visualText+' · '+tradeText+' · M5 quality '+fmt(levels.quality_score)+' · NEWS '+(st.news?.status||'UNKNOWN')+' · PAPER ONLY';
+   $('lw-legend').textContent=visualText+' · '+tradeText+' · M5 quality '+fmt(levels.quality_score)+' · PAPER ONLY';
    const panel=$('lw-ai-trend-panel'),source=$('lw-ai-trend-source'),cards=$('lw-ai-trend-lines');
    if(panel&&source&&cards){panel.hidden=false;source.textContent=visualText+(result?.provider?' · Provider: '+result.provider:'');cards.replaceChildren();
      for(const group of ['GLOBAL_DESC','GLOBAL_ASC','LOCAL_DESC','LOCAL_ASC']){
@@ -476,15 +476,15 @@ function draw(p,L){
    }
  }
  if(p.market_closed&&!historical){const closed='XAU/USD sessiyasi yopiq. Yangi AI signal va virtual ijro bloklangan.';$('lw-legend').textContent=p.strategy==='trendline'?$('lw-legend').textContent+' · '+closed:closed;}
- if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V6 · '+p.timeframe+' · '+(p.ict_context?.gaps?.length||0)+' FVG/IFVG · '+(p.ict_context?.blocks?.length||0)+' OB · '+(p.ict_context?.kill_zone||'—')+' · M5 AI/PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN')+(p.market_closed?' · Bozor yopiq':'');
- if(p.strategy==='snr'&&!historical)$('lw-legend').textContent='Smart SNR AI · '+p.timeframe+' · '+(p.snr_context?.total||0)+' tasdiqlangan SNR · M5 AI/PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
- if(p.strategy==='ob'&&!historical)$('lw-legend').textContent='Smart OB AI · '+p.timeframe+' · '+(p.ob_context?.total||0)+' tasdiqlangan OB · grafik konteksti savdo signali emas · M5 AI / PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
+ if(p.strategy==='ict'&&!historical)$('lw-legend').textContent='ICT V6 · '+p.timeframe+' · '+(p.ict_context?.gaps?.length||0)+' FVG/IFVG · '+(p.ict_context?.blocks?.length||0)+' OB · '+(p.ict_context?.kill_zone||'—')+' · M5 AI/PAPER ONLY · '+(st.reason||'')+(p.market_closed?' · Bozor yopiq':'');
+ if(p.strategy==='snr'&&!historical)$('lw-legend').textContent='Smart SNR AI · '+p.timeframe+' · '+(p.snr_context?.total||0)+' tasdiqlangan SNR · M5 AI/PAPER ONLY · '+(st.reason||'');
+ if(p.strategy==='ob'&&!historical)$('lw-legend').textContent='Smart OB AI · '+p.timeframe+' · '+(p.ob_context?.total||0)+' tasdiqlangan OB · grafik konteksti savdo signali emas · M5 AI / PAPER ONLY · '+(st.reason||'');
  if(p.strategy==='fibonacci'&&!historical){
    const hasTrade=finite(levels.ote_low),ctx=p.fib_context||{};
-   $('lw-legend').textContent=(hasTrade?'M15 savdo Fibonacci zonasi':finite(ctx.levels?.ote_low)?ctx.frame+' '+(ctx.status==='BOS_CONTEXT'?'BOS':'SWING')+' · CONTEXT ONLY (savdo signali emas)':'Tasdiqlangan swing topilmadi · zona kutilmoqda')+' · M5 AI/AutoTrade alohida · '+(st.reason||p.note||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');
+   $('lw-legend').textContent=(hasTrade?'M15 savdo Fibonacci zonasi':finite(ctx.levels?.ote_low)?ctx.frame+' '+(ctx.status==='BOS_CONTEXT'?'BOS':'SWING')+' · CONTEXT ONLY (savdo signali emas)':'Tasdiqlangan swing topilmadi · zona kutilmoqda')+' · M5 AI/AutoTrade alohida · '+(st.reason||p.note||'');
  }
- if(p.strategy==='classic'&&!historical){const c=p.classic_context||{};const missing=['D1','W1','MN1'].filter(f=>classicOptions[f]&&!c.pivots?.[f]);$('lw-legend').textContent='Smart Classic AI · '+p.timeframe+' · EMA20 oltin / EMA50 ko‘k / EMA200 binafsha · RSI '+fmt(c.rsi)+' · ADX '+fmt(c.adx)+' · '+(c.patterns?.length||0)+' pattern · '+(missing.length?'Pivot tarix kutilmoqda: '+missing.join('/')+' · ':'')+'M5 AI/PAPER ONLY · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN');}
- if(p.strategy==='technical'&&!historical)$('lw-legend').textContent='Technical V4 · '+p.timeframe+' · RSI '+fmt(p.technical_context?.rsi)+' · ADX '+fmt(p.technical_context?.adx)+' · M5 quality '+fmt(levels.quality_score)+' · '+(st.reason||'')+' · NEWS: '+(st.news?.status||'UNKNOWN')+' · PAPER ONLY';
+ if(p.strategy==='classic'&&!historical){const c=p.classic_context||{};const missing=['D1','W1','MN1'].filter(f=>classicOptions[f]&&!c.pivots?.[f]);$('lw-legend').textContent='Smart Classic AI · '+p.timeframe+' · EMA20 oltin / EMA50 ko‘k / EMA200 binafsha · RSI '+fmt(c.rsi)+' · ADX '+fmt(c.adx)+' · '+(c.patterns?.length||0)+' pattern · '+(missing.length?'Pivot tarix kutilmoqda: '+missing.join('/')+' · ':'')+'M5 AI/PAPER ONLY · '+(st.reason||'');}
+ if(p.strategy==='technical'&&!historical)$('lw-legend').textContent='Technical V4 · '+p.timeframe+' · RSI '+fmt(p.technical_context?.rsi)+' · ADX '+fmt(p.technical_context?.adx)+' · M5 quality '+fmt(levels.quality_score)+' · '+(st.reason||'')+' · PAPER ONLY';
  renderTechnicalPanels(p,historical);
  if(p.strategy==='chart'){$('lw-signal').textContent='CHART';$('lw-legend').textContent='Jonli narx oqimi · yopilgan tarixiy shamlar Twelve Data’dan. Savdo strategiyasi tanlanmagan.';}
  requestFrame=picked;
