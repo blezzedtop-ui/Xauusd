@@ -215,9 +215,9 @@ def remember_strategy_signal(state,key,setup):
     opened=setup.get("candle_open")
     if not opened or not frame:return
     history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
-    signal_id=f"{frame}:{opened}:{setup['signal']}"
+    signal_id=f"{frame}:{opened}:{setup['signal']}" + (":LOCAL" if setup.get("trade_scope")=="LOCAL" else "")
     if any(x.get("id")==signal_id for x in history):return
-    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required"),"signal_origin":setup.get("signal_origin","TECHNICAL")})
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required"),"signal_origin":setup.get("signal_origin","TECHNICAL"),"trade_scope":setup.get("trade_scope","GLOBAL")})
     del history[:-60]
 
 def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
@@ -487,7 +487,7 @@ def queue_paper_signal(state,key,setup,frame,now):
     if not setup.get("ai_approved") and not (setup.get("signal_origin")=="TECHNICAL_DEMO" and technical_demo_candidate(key,setup,now)):return False
     close=setup.get("candle_close")
     if not isinstance(close,(int,float)) or not math.isfinite(close):return False
-    sid=f"{key}:{frame}:{int(close)}:{side}"
+    sid=f"{key}:{frame}:{int(close)}:{side}" + (":LOCAL" if setup.get("trade_scope")=="LOCAL" else "")
     seen=state.setdefault("paper_signal_ids",[])
     if sid in seen:return False
     if key=="master_trade" and (positions or pending):
@@ -499,10 +499,10 @@ def queue_paper_signal(state,key,setup,frame,now):
     except (KeyError,TypeError,ValueError):entry(state,"CANCEL",reason="Signal SL/TP mavjud emas",strategies=[key],signal_id=sid);return False
     if not all(math.isfinite(v) and v>0 for v in (sl,t1,t2)) or (side=="BUY" and not sl<t1<=t2) or (side=="SELL" and not sl>t1>=t2):
         entry(state,"CANCEL",reason="Signal SL/TP noto‘g‘ri",strategies=[key],signal_id=sid);return False
-    pending.append({"side":side,"after":int(now),"strategies":[key],"timeframes":{key:frame},"structural_levels":{"sl":sl,"tp1":t1,"tp2":t2},"signal_id":sid,"lot":PAPER_LOT,"signal_origin":setup.get("signal_origin","TECHNICAL")})
+    pending.append({"side":side,"after":int(now),"strategies":[key],"timeframes":{key:frame},"structural_levels":{"sl":sl,"tp1":t1,"tp2":t2},"signal_id":sid,"lot":PAPER_LOT,"signal_origin":setup.get("signal_origin","TECHNICAL"),"trade_scope":setup.get("trade_scope","GLOBAL")})
     seen.append(sid);del seen[:-4000]
     paper_book(state)
-    entry(state,"QUEUED",side=side,strategies=[key],signal_id=sid,lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"))
+    entry(state,"QUEUED",side=side,strategies=[key],signal_id=sid,lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),trade_scope=setup.get("trade_scope","GLOBAL"))
     return True
 
 def autotrade_view():
@@ -1672,7 +1672,7 @@ def advance(bar, symbol):
                 pnl=((price-p["entry"])*(1 if p["side"]=="BUY" else -1)-cost)*p["units"]*fraction
                 STATE["balance"]=round(STATE["balance"]+pnl,2)
                 p["realized_pnl"]=round(p.get("realized_pnl",0)+pnl,2)
-                entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2),signal_id=p.get("signal_id"),lot=p.get("lot"))
+                entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2),signal_id=p.get("signal_id"),lot=p.get("lot"),trade_scope=p.get("trade_scope","GLOBAL"),entry=p["entry"])
                 if kind=="TP1":p["partial_done"]=True
                 else:closed=True
             if not closed:remaining.append(p)
@@ -1686,7 +1686,7 @@ def advance(bar, symbol):
             cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
             pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
             STATE["balance"]=round(STATE["balance"]+pnl,2)
-            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],signal_id=p.get("signal_id"),lot=p.get("lot"))
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"],signal_id=p.get("signal_id"),lot=p.get("lot"),trade_scope=p.get("trade_scope","GLOBAL"),entry=p["entry"])
     waiting=[]
     for order in pending:
         if t+300<=order["after"]:
@@ -1712,7 +1712,7 @@ def advance(bar, symbol):
         if not all(math.isfinite(v) and v>0 for v in (c,sl,t1,t2)) or (c-sl)*direction<=0 or (t1-c)*direction<=0 or (t2-t1)*direction<0 or ((l<=sl or h>=t1) if direction==1 else (h>=sl or l<=t1)):
             entry(STATE,"CANCEL",reason="Kirishdan oldin SL/TP buzilgan yoki narx rejadan chiqqan",strategies=keys,signal_id=sid);continue
         position={"side":side,"entry":c,"sl":sl,"tp":t2,"tp1":t1,"tp2":t2,"risk":abs(c-sl),"partial_done":False,"structural":True,
-            "units":PAPER_LOT*PAPER_XAU_CONTRACT_OZ,"lot":PAPER_LOT,"entry_time":t+300,"strategies":keys,"timeframes":order.get("timeframes",{}),"signal_id":sid,"signal_origin":order.get("signal_origin","TECHNICAL")}
+            "units":PAPER_LOT*PAPER_XAU_CONTRACT_OZ,"lot":PAPER_LOT,"entry_time":t+300,"strategies":keys,"timeframes":order.get("timeframes",{}),"signal_id":sid,"signal_origin":order.get("signal_origin","TECHNICAL"),"trade_scope":order.get("trade_scope","GLOBAL")}
         remaining.append(position);STATE["day_trades"]+=1
         entry(STATE,"OPEN",**position)
     STATE["paper_positions"]=remaining
@@ -1733,14 +1733,136 @@ def cached_strategy_snapshot(key,frame,tf,ends,symbol):
 
 def emit_strategy_signal(state,key,setup,frame,now):
     # Shared by early demo publication and final AI results.
-    sid=f"{key}:{frame}:{int(setup['candle_close'])}:{setup['signal']}"
+    sid=f"{key}:{frame}:{int(setup['candle_close'])}:{setup['signal']}" + (":LOCAL" if setup.get("trade_scope")=="LOCAL" else "")
     seen=state.setdefault("minute_signal_ids",[])
     if sid in seen:return
     remember_strategy_signal(state,key,setup)
-    entry(state,"SIGNAL",side=setup["signal"],reason=setup["reason"],strategies=[key],timeframes={key:frame},lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),signal_id=sid)
+    lv=setup.get("levels",{})
+    entry(state,"SIGNAL",side=setup["signal"],reason=setup["reason"],strategies=[key],timeframes={key:frame},lot=PAPER_LOT,signal_origin=setup.get("signal_origin","TECHNICAL"),signal_id=sid,trade_scope=setup.get("trade_scope","GLOBAL"),entry=lv.get("entry"),sl=lv.get("sl"),tp1=lv.get("tp1"),tp2=lv.get("tp2"))
     seen.append(sid);del seen[:-4000]
     queue_paper_signal(state,key,setup,frame,now)
 
+
+def local_strategy_setups(tf,ends,symbol,now):
+    # Separate experimental local rules. Never relabel M1/M5 as H1/H4 or
+    # modify the established global engines. All prices are closed observations.
+    cutoff=ends.get("M5")
+    out={k:{"name":k,"engine":"local-paper-v1","trade_scope":"LOCAL","candidate":"WAIT","signal":"WAIT","reason":"LOCAL: yopilgan M1/M5/M15 tarixi kutilmoqda","levels":{},"timeframe":"M5","trend_frames":["M1","M5","M15"],"candle_close":cutoff,"ai_approved":False} for k in AI_FAMILIES}
+    if not cutoff or not 0<=now-cutoff<600:return out
+    periods={"M1":60,"M5":300,"M15":900}
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=cutoff][-400:] for f,sec in periods.items()}
+    if any(len(rows[f])<60 for f in periods):return out
+    if any(not rows[f] or cutoff-(rows[f][-1][0]+sec)>=sec or any(y[0]-x[0]!=sec for x,y in zip(rows[f][-8:-1],rows[f][-7:])) for f,sec in periods.items()):return out
+    m1,m5,m15=(rows[f] for f in ("M1","M5","M15"))
+    t,o,h,l,price=m5[-1]
+    at=trend_unit(m5)
+    if not math.isfinite(at) or at<=0:return out
+    def bias(a):
+        v=[b[4] for b in a]
+        fast,slow=ema(v,8),ema(v,21)
+        return 1 if fast>slow else -1 if fast<slow else 0
+    d=bias(m5)
+    context={"m1_bias":bias(m1),"m5_bias":d,"m15_bias":bias(m15)}
+    for v in out.values():
+        v.update(candle_open=t,atr=at,levels=dict(context),reason="LOCAL: M1/M5/M15 tasdig‘i yoki strategiya triggeri kutilmoqda")
+    if not d or any(x!=d for x in context.values()):return out
+    if (price-o)*d<.08*at:return out
+    side="BUY" if d==1 else "SELL"
+    adverse=3 if d==1 else 2
+    favorable=2 if d==1 else 3
+    wick=l if d==1 else h
+    def pivot_prices(a,field,n=160):
+        return [(p,a[i][0]) for i,p in confirmed_pivots(a,field,n)]
+    # Real local stop and two distinct local opposing swing targets.
+    stops=[(p,tm,f) for f in ("M5","M15") for p,tm in pivot_prices(rows[f][:-1],adverse) if (wick-p)*d>0 and (price-p)*d>=.25*at]
+    if not stops:return out
+    stop,st,stf=min(stops,key=lambda x:(price-x[0])*d)
+    targets=sorted([(p,tm,f) for f in ("M5","M15") for p,tm in pivot_prices(rows[f][:-1],favorable,300) if (p-price)*d>=.25*at],key=lambda x:(x[0]-price)*d)
+    if not targets:return out
+    one=targets[0];two=next((x for x in targets[1:] if (x[0]-one[0])*d>=.2*at),None)
+    if not two:return out
+    risk=abs(price-stop)
+    plan={"entry":price,"sl":stop,"tp1":one[0],"tp2":two[0],"rr_tp1":abs(one[0]-price)/risk,"rr_tp2":abs(two[0]-price)/risk,
+          "sl_source":{"frame":stf,"time":st},"tp1_source":{"frame":one[2],"time":one[1]},"tp2_source":{"frame":two[2],"time":two[1]}}
+    def accept(key,event,details=None):
+        out[key].update(candidate=side,reason="LOCAL · "+event,levels={**context,**plan,**(details or {}),"local_event":event})
+    def near_reject(level):
+        return abs(wick-level)<=.35*at and (price-level)*d>=.12*at
+    def crossed(level,bar):
+        return (bar[1]-level)*d<=0 and (bar[4]-level)*d>.12*at
+    old=m5[:-1]
+    close=[b[4] for b in m5]
+    # Technical: EMA20 continuation or closed Donchian break, with momentum.
+    e20,e50,_,rsi,adx=momentum_indicators(m5)
+    don=max(b[2] for b in old[-20:]) if d==1 else min(b[3] for b in old[-20:])
+    if adx is not None and adx>=18 and (e20-e50)*d>0 and (rsi>=50 if d==1 else rsi<=50):
+        if near_reject(e20) or (price-don)*d>.1*at:
+            accept("technical","EMA pullback / Donchian continuation",{"ema20":e20,"ema50":e50,"rsi":rsi,"adx":adx})
+    # Classic: fast/slow MA pullback or prior M15 pivot breakout and retest.
+    e8,e21=ema(close,8),ema(close,21)
+    prev=m15[-2];pivot=(prev[2]+prev[3]+prev[4])/3
+    if near_reject(e21) and (e8-e21)*d>0 and (50<=rsi<=72 if d==1 else 28<=rsi<=50):
+        accept("classic","EMA21 pullback",{"ema8":e8,"ema21":e21,"rsi":rsi})
+    elif crossed(pivot,m5[-2]) and near_reject(pivot):
+        accept("classic","M15 pivot breakout-retest",{"pivot":pivot})
+    # ICT: sweep -> displacement/MSS -> actual FVG -> first closed retest.
+    sweep,imp,gap,last=m5[-4:]
+    pre=m5[-10:-4]
+    swept=(sweep[adverse]- (min(b[3] for b in pre) if d==1 else max(b[2] for b in pre)))*d<0
+    reclaimed=(sweep[4]- (min(b[3] for b in pre) if d==1 else max(b[2] for b in pre)))*d>0
+    mss=(imp[4]-(max(b[2] for b in pre[-3:]) if d==1 else min(b[3] for b in pre[-3:])))*d>0
+    lo,hi=(sweep[2],gap[3]) if d==1 else (gap[2],sweep[3])
+    if swept and reclaimed and mss and (imp[4]-imp[1])*d>=.5*at and hi>lo and l<=hi and h>=lo and (price-(hi if d==1 else lo))*d>0:
+        accept("ict","sweep / MSS / FVG retest",{"fvg_low":lo,"fvg_high":hi,"sweep_time":sweep[0]})
+    # OB: opposite candle before a displacement, then first retest of its body.
+    for i in range(len(m5)-7,len(m5)-2):
+        ob,imp=m5[i],m5[i+1]
+        if (ob[4]-ob[1])*d>=0 or (imp[4]-imp[1])*d<.55*at:continue
+        boundary=max(x[2] for x in m5[i-5:i+1]) if d==1 else min(x[3] for x in m5[i-5:i+1])
+        if (imp[4]-boundary)*d<=.1*at:continue
+        lo,hi=sorted((ob[1],ob[4]))
+        if hi<=lo or any(b[3]<=hi and b[2]>=lo for b in m5[i+2:-1]):continue
+        if l<=hi and h>=lo and (price-(hi if d==1 else lo))*d>.08*at:
+            accept("ob","displacement OB first retest",{"ob_low":lo,"ob_high":hi,"ob_time":ob[0]});break
+    # Fibonacci: causal local swing impulse, OTE retracement and rejection.
+    starts=confirmed_pivots(m5[:-1],adverse,100);finishes=confirmed_pivots(m5[:-1],favorable,100)
+    if finishes:
+        j,b=finishes[-1]
+        a0=next(((i,a) for i,a in reversed(starts) if i<j),None)
+        if a0 and (b-a0[1])*d>=2*at:
+            a=a0[1];z1=b-(b-a)*.618;z2=b-(b-a)*.786;lo,hi=sorted((z1,z2))
+            if lo<=wick<=hi and (price-(hi if d==1 else lo))*d>0:
+                accept("fibonacci","confirmed swing OTE rejection",{"ote_low":lo,"ote_high":hi,"swing_start":a,"swing_end":b})
+    # SNR: local pivot bounce, or a closed break and retest of the opposing level.
+    levels=pivot_prices(m5[:-1],adverse,100)+pivot_prices(m15[:-1],adverse,100)
+    opposing=pivot_prices(m5[:-2],favorable,100)+pivot_prices(m15[:-1],favorable,100)
+    sr=next((p for p,_ in reversed(levels) if near_reject(p)),None)
+    if sr is None:sr=next((p for p,_ in reversed(opposing) if crossed(p,m5[-2]) and near_reject(p)),None)
+    if sr is not None:accept("snr","local SNR bounce / break-retest",{"snr_level":sr})
+    # Trendline: reuse the existing strict geometry; no synthetic line anchors.
+    line=trendline_trade_setup(m5,symbol,at)
+    if line.get("candidate")==side and str(line.get("levels",{}).get("trade_group","")).startswith("LOCAL"):
+        geometry={k:v for k,v in line["levels"].items() if k not in ("entry","sl","tp1","tp2","rr_tp1","rr_tp2")}
+        accept("trendline","local three-touch line / retest",geometry)
+    # Technical Views: actual M15 pivot with a closed M5 rejection/trigger.
+    support=pivot_prices(m15[:-1],adverse,100)
+    vp=next((p for p,_ in reversed(support) if near_reject(p)),None)
+    if vp is not None and (price-m5[-2][4])*d>.1*at and (rsi>=50 if d==1 else rsi<=50):
+        accept("views","M15 pivot / M5 rejection",{"pivot":vp,"rsi":rsi,"adx":adx})
+    return out
+
+def publish_local_demo(state,setups,symbol,now):
+    # Local candidates remain visible, but only the existing time-limited paper
+    # demo gate can publish/queue an unconfirmed signal. No real orders.
+    ready=paper_technical_only(now) and paper_feed_ready(symbol,now)
+    for key,v in setups.items():
+        v["technical_candidate"]=v.get("candidate","WAIT")
+        v["ai_confirmation_optional"]=bool(paper_technical_only(now))
+        v["signal"]="WAIT"
+        if ready and technical_demo_candidate(key,v,now):
+            v.update(signal=v["candidate"],signal_origin="TECHNICAL_DEMO")
+            emit_strategy_signal(state,key,v,"M5",now)
+    state["local_strategies"]=setups
 
 def publish_technical_demo(state,setups,frames,closes,symbol,now):
     if not paper_technical_only(now):return []
@@ -1924,6 +2046,8 @@ async def tick(symbol):
                     if old.get("engine")==MASTER_TRADE_VERSION and old.get("candle_close")==ends.get("M5") and old.get("review_candle_close")==minute_close and ends.get("M5") and 0<=now-ends["M5"]<600 and paper_feed_ready(symbol,now):
                         strategies["master_trade"]=old
                 STATE["strategies"]=strategies
+                local=await asyncio.to_thread(local_strategy_setups,tf,ends,symbol,time.time())
+                publish_local_demo(STATE,local,symbol,time.time())
                 STATE["engine_version"]=ENGINE_VERSION
                 STATE["signal"]="WAIT"
                 demo_at=time.time()
@@ -2866,6 +2990,7 @@ async def state(symbol:str="XAU/USD"):
         view["positions"]=s.get("paper_positions",[])
         view["pending_orders"]=s.get("paper_pending",[])
         view["strategies"]=s.get("strategies",{})
+        view["local_strategies"]=s.get("local_strategies",{}) if analysis_enabled(symbol) else {}
         view["model_stats"]=s.get("model_stats",{})
         view["model_coverage"]=s.get("model_coverage",{})
         view["last_ai_snapshot"]=s.get("last_ai_snapshot")
@@ -2880,6 +3005,7 @@ async def state(symbol:str="XAU/USD"):
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
         view["ai_required"]=3
+        view["technical_demo"]=paper_technical_only(time.time())
         view["trendline_ai_policy"]={"min_confirmations":3,"threshold_pct":80,"denominator":"answered"}
         return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
 
