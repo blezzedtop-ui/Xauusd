@@ -1258,6 +1258,8 @@ def advance(bar, symbol):
         STATE["pending"]=None
         if not auto_allowed(pending.get("strategies",[])):
             entry(STATE,"CANCEL",reason="AutoTrade o‘chirilgan")
+        elif not live_execution_ready(symbol,time.time()):
+            entry(STATE,"CANCEL",reason="Live feed delayed or second-level timestamp unverified")
         elif time.time()-(t+300)>600 or t+300-pending["after"]>900:
             entry(STATE,"CANCEL",reason="Entry expired")
         elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and auto_allowed(pending.get("strategies",[])):
@@ -1414,18 +1416,24 @@ async def tick(symbol):
                     q=await refresh_free_quota(client) if AI_SETTINGS["free"] else dict(FREE_QUOTA)
                     mode=ai_mode()
                     actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
-                    # SMART/ECO skip WAIT; MAX reviews WAIT only while quota is healthy.
-                    selected=due if mode=="MAX_POWER" and not quota_high(q) else actionable
+                    # All modes skip WAIT; only actionable setups with verified live feed can spend tokens.
+                    selected=actionable
+                    if not live_execution_ready(symbol,time.time()):
+                        selected={}
+                        for setup in due.values():
+                            setup["signal"]="WAIT";setup["reason"]+=" | Jonli sekundlik manba tasdiqlanmagan"
                     if quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
                         # Reserve final 10% only when no external free route is currently usable.
                         counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
                         selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
                     if not selected:
+                        if not live_execution_ready(symbol,time.time()):
+                            for key in due:scans.pop(key,None)
                         for key,setup in due.items():
                             setup["reason"]+=" | AI so‘rovi tejaldi"
                             setup.update(strategy_consensus(key,setup["candidate"],[],len(enabled_model_ids())))
                         STATE["votes"]=[]
-                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi"
+                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi" if live_execution_ready(symbol,time.time()) else "WAIT: sekundlik jonli manba tasdiqlanmagan; AI token sarflanmadi"
                         STATE["updated"]=utcnow().isoformat()
                         await asyncio.to_thread(persist,symbol)
                         return
@@ -1453,6 +1461,8 @@ async def tick(symbol):
                         setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
                         if key in ("ict","fibonacci","ob","snr","classic","technical") and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR":
                             setup["ai_approved"]=False;setup["reason"]+=" · News filter blocked after AI review"
+                        if not live_execution_ready(symbol,time.time()):
+                            setup["ai_approved"]=False;setup["signal"]="WAIT";setup["reason"]+=" | Jonli sekundlik manba tasdiqlanmagan"
                         if setup["ai_approved"]:
                             setup["signal"]=side;approved.append(key)
                         setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
@@ -1811,6 +1821,12 @@ def live_feed_status(symbol,q,now):
         if age<=65 and now-q.get("last_change_at",q["timestamp"])<=10:return "STREAMING_MINUTE"
         return "DELAYED"
     return "LIVE" if age<=30 else "DELAYED"
+
+def live_execution_ready(symbol,now):
+    # Paper entries require a current second-precision provider timestamp.
+    # Minute-granularity streams are display-only; never substitute arrival time.
+    q=LIVE_QUOTES.get(symbol)
+    return bool(q and live_feed_status(symbol,q,now)=="LIVE" and not q.get("minute_precision") and 0<=now-q["timestamp"]<=5 and 0<=now-q.get("received_at",q["timestamp"])<=5)
 
 def live_chart_snapshot(symbol,frame,feed,now):
     result={"symbol":symbol,"timeframe":frame,"source":"Twelve Data","refresh_ms":1000,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
@@ -2473,6 +2489,7 @@ async def live_market(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
     result=live_chart_snapshot(symbol,"M5",{},time.time())
     result["analysis_enabled"]=analysis_enabled(symbol)
+    result["execution_ready"]=live_execution_ready(symbol,time.time())
     result["preview"]=live_preview(symbol,result.get("price"),result.get("timestamp"))
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
