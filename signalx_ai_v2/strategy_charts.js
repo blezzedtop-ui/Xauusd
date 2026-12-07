@@ -419,5 +419,5 @@ function init(){
  $('lw-latest').onclick=()=>{if(!lastPayload)return;trendAutoFit=false;picked='current';draw(lastPayload,window.klinecharts);chart.priceScale('right').applyOptions({autoScale:true});const n=barsOf(lastPayload).length;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,n-180),to:n+6});};
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
-window.SignalXStrategyChart={obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library)draw(lastPayload,library);}},render,leave};
+window.SignalXStrategyChart={obOption:key=>!!obOptions[key],toggleOB:key=>{if(Object.hasOwn(obOptions,key)){obOptions[key]=!obOptions[key];if(lastPayload&&library){const g=generation;libraryLoad().then(L=>{if(g===generation&&lastPayload?.strategy==='ob')draw(lastPayload,L);}).catch(()=>{});}}},render,leave};
 })();
