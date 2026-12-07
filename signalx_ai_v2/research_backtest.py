@@ -193,8 +193,8 @@ def simulate_technical(signals,base,symbol,start,end):
     return {**score(trades),"open":opened,"gap_skips":gaps,"entry_skips":skipped,"signals":len(signals)}
 
 def replay_technical(symbol,ordered,ends,base,start,finish,key="technical"):
-    from pro_strategy_engine import evaluate, TECH_FRAMES, TECHNICAL_VERSION, OB_VERSION
-    result={"strategy":key,"timeframe":"M5","engine":OB_VERSION if key=="ob" else TECHNICAL_VERSION,"status":"insufficient","decision":"research_only","historical_ai":False}
+    from pro_strategy_engine import evaluate, TECH_FRAMES, TECHNICAL_VERSION, OB_VERSION, SNR_VERSION
+    result={"strategy":key,"timeframe":"M5","engine":OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else TECHNICAL_VERSION,"status":"insufficient","decision":"research_only","historical_ai":False}
     if not set(TECH_FRAMES).issubset(ordered):return {**result,"reason":"Technical V3: M5/M15/H1/H4 history missing"}
     indices=[i for i,t in enumerate(ends["M5"]) if i>=59 and start<=t<finish][-MAX_EVALUATIONS:]
     signals=[];eligible=[]
@@ -209,7 +209,7 @@ def replay_technical(symbol,ordered,ends,base,start,finish,key="technical"):
         if v["candidate"] in ("BUY","SELL"):signals.append((ts,v["candidate"],v["levels"]))
     if len(eligible)<30:return {**result,"reason":"Technical V3: causal warmup/history <30 eligible M5 bars","evaluations":len(eligible)}
     boundary=int(eligible[0]+(finish-eligible[0])*.6)
-    modes={("smart_ob_v1" if key=="ob" else "technical_v3"):{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
+    modes={("smart_ob_v1" if key=="ob" else "smart_snr_v1" if key=="snr" else "technical_v3"):{"train":simulate_technical([x for x in signals if x[0]<boundary],base,symbol,eligible[0],boundary),"test":simulate_technical([x for x in signals if x[0]>=boundary],base,symbol,boundary,finish+1)}}
     return {**result,"status":"tested","evaluations":len(eligible),"from":eligible[0],"split":boundary,"to":finish,"modes":modes,"qualified":[],"reason":"Structural SL; 50% TP1 / 50% TP2; no historical AI; no auto promotion"}
 
 def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn):
@@ -224,7 +224,7 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
     for key,frame in configured.items():
         if key=="ict":
             output.append(replay_ict(symbol,ordered,ends,base,start,finish));continue
-        if key in ("technical","ob"):
+        if key in ("technical","ob","snr"):
             output.append(replay_technical(symbol,ordered,ends,base,start,finish,key));continue
         # New strict AI trendline is not the retired PRO V2 strategy. Do not
         # present V2 replay statistics as evidence for the new live engine.
@@ -256,4 +256,4 @@ def run_research(symbol,tf,configured,periods,context_fn,feature_fn,strategy_fn)
         output.append({"strategy":key,"timeframe":frame,"status":"tested","evaluations":count,"from":eval_start,"split":boundary,"to":finish,
                        "modes":modes,"qualified":[],"decision":"research_only"})
     return {"status":"complete","symbol":symbol,"from":start,"to":finish,"base_bars":len(base),"rows":output,"engine":VERSION,
-            "method":"Technical candidates only; no historical AI/news. ICT V5 structural stop and opposite liquidity TP1; Technical V3 and Smart OB structural stop and half TP1/half TP2; other PRO strategies use ATR paper execution. Chronological split; no automatic promotion."}
+            "method":"Technical candidates only; no historical AI/news. ICT V5 structural stop and opposite liquidity TP1; Technical V3, Smart OB and Smart SNR structural stop and half TP1/half TP2; other PRO strategies use ATR paper execution. Chronological split; no automatic promotion."}

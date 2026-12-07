@@ -129,7 +129,8 @@ d=pro_strategy_engine.candles(rows,220)
 ref=d[-2]
 pv=core["calculate_pivot_levels"](ref["high"],ref["low"],ref["close"],d[-1]["close"])
 assert pro_strategy_engine.evaluate("classic",tf,"M15")["pro_result"]==core["_classic_trade"](d,pv)
-assert pro_strategy_engine.evaluate("snr",tf,"M15")["pro_result"]==core["_snr_zone_analysis"](d)
+assert pro_strategy_engine.evaluate("snr",tf,"M15")["engine"]==pro_strategy_engine.SNR_VERSION
+assert pro_strategy_engine.evaluate("snr",{"M15":rows},"M5")["candidate"]=="WAIT"
 p=core["build_key_level_signal"](d,pv,news_blocked=False)
 p["technical"]=core["technical_analysis"](d,pv,p)
 assert pro_strategy_engine.evaluate("technical",tf,"M15")["engine"]==pro_strategy_engine.TECHNICAL_VERSION
@@ -169,6 +170,18 @@ for sign in (1,-1):
     assert pro_strategy_engine.evaluate("ob",{"M15":rr},"M5")["candidate"]=="WAIT"
 assert pro_strategy_engine.ob_chart_context([[i*900,100,100,100,100] for i in range(60)],"M15")["zones"]==[]
 assert ns["configured_timeframes"]({"strategy_timeframes":{"ob":"H4"}})["ob"]=="M5"
+# SNR repeated separated swing geometry, mirrored lifecycle and no signal leakage.
+snr_prices=[100,101,102,103,104,103,102,101,100,99,100,101,102,103,104,103,102,101,100,99,100,101,102,103,104,103,102,101,100,99,100,101,102,103,104,103,102,101,100,99,100,101,102,103]
+snr_rows=[[i*900,p-.1,p+.2,p-.2,p+.1] for i,p in enumerate(snr_prices)]
+for sign in (1,-1):
+    sr=snr_rows if sign==1 else [[t,300-o,300-l,300-h,300-c] for t,o,h,l,c in snr_rows]
+    sc=pro_strategy_engine.snr_chart_context(sr,"M15")
+    assert sc["zones"],sc
+    assert all(z["low"]<z["mid"]<z["high"] and z["touches"]>=2 and z["time"]<z["confirmed_time"] for z in sc["zones"])
+    assert "signal" not in sc
+assert pro_strategy_engine.snr_chart_context([[i*900,100,100,100,100] for i in range(60)],"M15")["zones"]==[]
+assert ns["configured_timeframes"]({"strategy_timeframes":{"snr":"H4"}})["snr"]=="M5"
+print("Smart SNR chart context: separated pivots, mirrored zones, flat rejection and M5 isolation passed.")
 print("Smart OB chart context: closed BOS, mirrored zone geometry, flat rejection and missing-HTF safety passed.")
 print("Fibonacci display-only context: confirmed swing, mirrored prices, flat rejection and trade gate isolation passed.")
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
@@ -725,8 +738,8 @@ visual=ict_v5.chart_context(m5,300)
 assert visual["buy_liquidity"]>visual["sell_liquidity"]
 assert "candidate" not in visual and "signal" not in visual
 assert visual["bull_fvg_low"]<visual["bull_fvg_high"]
-assert 'strategy not in ("ict","fibonacci","ob") and timeframe!=configured_timeframes' in app_text
-assert 'analysis_frame="M5" if strategy in ("fibonacci","ob") else frame' in app_text
+assert 'strategy not in ("ict","fibonacci","ob","snr") and timeframe!=configured_timeframes' in app_text
+assert 'analysis_frame="M5" if strategy in ("fibonacci","ob","snr") else frame' in app_text
 assert 'fibChartFrames' in model_html and "const options=page==='technical'?['M5']" in model_html
 assert 'ict_context=ict_smart_engine.chart_context' in app_text
 assert snapshot("BTC/USD","M30",{"bars":[[start-3600,90,105,80,100]],"close":start-1800},start+68)["missing_bars"]==1

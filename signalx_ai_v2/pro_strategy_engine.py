@@ -56,7 +56,7 @@ def plan(result, data, side, structural=False):
 TRENDLINE_VERSION="active-trendline-v2"
 TECHNICAL_VERSION="technical-breakout-retest-v3"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else OB_VERSION if key=="ob" else SNR_VERSION if key=="snr" else VERSION
 
 TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
 
@@ -569,6 +569,154 @@ def ob_trade(tf):
     raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart OB AI · {score}/100 · M5 first retest + structure · AI tasdig‘i kutilmoqda")
     return raw,lv,m5
 
+
+# SNR uses closed, separated swing reactions; zones freeze when the second pivot
+# is confirmed. A break alone does not imply a successful role reversal.
+SNR_VERSION="smart-snr-ai-v1"
+
+def snr_zones(rows,frame,limit=400):
+    data=candles(rows,limit);n=len(data)
+    if n<25:return []
+    tr=[max(b["high"]-b["low"],abs(b["high"]-a["close"]),abs(b["low"]-a["close"])) for a,b in zip(data,data[1:])]
+    zones=[]
+    for field,side in (("low","BUY"),("high","SELL")):
+        piv=fib_pivots(data,field);d=1 if side=="BUY" else -1
+        for pos,j in enumerate(piv):
+            if j<16:continue
+            known=j+2
+            atr=sum(tr[j-14:j])/14
+            if atr<=0:continue
+            near=[i for i in piv[max(0,pos-24):pos] if 5<=j-i<=180 and abs(data[i][field]-data[j][field])<=.5*atr]
+            if not near:continue
+            # Independent reactions, not a cluster of adjacent small wicks.
+            i=near[-1];p,q=data[i][field],data[j][field]
+            lo,hi=min(p,q)-.12*atr,max(p,q)+.12*atr
+            def reaction(k,end):
+                xs=data[k+1:end+1]
+                return max(((x["high"]-data[k][field]) if d==1 else (data[k][field]-x["low"])) for x in xs) if xs else 0
+            strength=min(reaction(i,min(j-1,i+6)),reaction(j,known))
+            if strength<.5*atr:continue
+            distal=lo if d==1 else hi
+            if any((x["close"]-distal)*d<-.1*atr for x in data[i+1:known+1]):continue
+            # Existing active overlapping same-side zones remain frozen.
+            if any(z["side"]==side and z["known_index"]<=known and (z.get("break_index") is None or z["break_index"]>known) and z["low"]<=hi and z["high"]>=lo for z in zones):continue
+            z={"id":f"{frame}:{side}:{data[j]['time']}","frame":frame,"side":side,"low":lo,"high":hi,"mid":(lo+hi)/2,
+               "time":data[i]["time"],"confirmed_time":data[known]["time"],"known_index":known,"atr":atr,"reaction_atr":strength/atr,
+               "touches":2,"status":"FRESH","break_index":None,"first_touch_time":None}
+            broken=None;retest=None;last_touch=known;inside=False
+            for k in range(known+1,n):
+                x=data[k];hit=x["low"]<=hi and x["high"]>=lo
+                if broken is None:
+                    if (x["close"]-distal)*d<-.05*atr:
+                        broken=k;z.update(status="BROKEN",break_index=k,break_time=x["time"],
+                            strong_break=abs(x["close"]-x["open"])>=.65*atr and (x["close"]-x["open"])*d<0)
+                        continue
+                    if hit and not inside and k-last_touch>=3:
+                        z["touches"]+=1;last_touch=k
+                        if z["first_touch_time"] is None:z["first_touch_time"]=x["time"]
+                        z["status"]="ACTIVE"
+                    if (x[field]-distal)*d<0 and (x["close"]-distal)*d>0:z["sweep_time"]=x["time"]
+                    inside=hit
+                else:
+                    if (x["close"]-(hi if d==1 else lo))*d>0:
+                        z["status"]="INVALID";z["invalid_time"]=x["time"];break
+                    if retest is None and hit and k>broken:
+                        retest=k;z["retest_time"]=x["time"]
+                    if retest is not None and k-retest<=3 and (x["close"]-distal)*d<0 and (x["close"]-x["open"])*d<0 and z["strong_break"]:
+                        if z["status"]=="BROKEN":z.update(status="SBR" if d==1 else "RBS",flip_time=x["time"])
+            z["score"]=min(100,40+15*min(2,z["touches"]-2)+round(20*min(1,strength/atr))+10*(z["status"]=="FRESH")+10*bool(z.get("strong_break")))
+            zones.append(z)
+    return sorted(zones,key=lambda z:z["confirmed_time"])
+
+def snr_chart_context(rows,frame):
+    zones=snr_zones(rows,frame,800)
+    active=[z for z in zones if z["status"] not in ("BROKEN","INVALID")]
+    old=[z for z in zones if z["status"] in ("BROKEN","INVALID")]
+    return {"frame":frame,"zones":active[-16:]+old[-10:],"total":len(zones),"status":"OK" if zones else "NO_CONFIRMED_SNR"}
+
+def snr_trade(tf):
+    raw={"signal":"WAIT","reason":"Smart SNR AI: M5/M15/H1/H4 tarix yetarli emas","checks":{}}
+    lv={};base=tf.get("M5",[])
+    if not base:return raw,lv,[]
+    ts=base[-1][0]+300
+    rows={f:[b for b in tf.get(f,[]) if b[0]+sec<=ts][-400:] for f,sec in FIB_FRAMES.items()}
+    m5=candles(rows["M5"],400)
+    if any(len(rows[f])<60 for f in FIB_FRAMES):return raw,lv,m5
+    if any(ts-(rows[f][-1][0]+sec)>=sec for f,sec in FIB_FRAMES.items()):
+        raw["reason"]="Smart SNR AI: timeframe eskirgan";return raw,lv,m5
+    b1,b4=(fib_bias(candles(rows[f],400)) for f in ("H1","H4"))
+    lv.update(h1_bias="BUY" if b1==1 else "SELL" if b1==-1 else "WAIT",h4_bias="BUY" if b4==1 else "SELL" if b4==-1 else "WAIT")
+    if not b1 or b1!=b4:raw["reason"]="Smart SNR AI: H1/H4 trend mos emas";return raw,lv,m5
+    d=b1;side="BUY" if d==1 else "SELL"
+    zones=snr_zones(rows["M15"],"M15")
+    ob=ob_zones(rows["M15"],"M15")
+    fib=fibonacci_chart_context(rows["M15"],"M15")["levels"]
+    options=[]
+    for z in zones:
+        status=z["status"];lo,hi=z["low"],z["high"]
+        original=z["side"]
+        # First M5 touch after known M15 confirmation/break. Never backdate.
+        flip=status in ("BROKEN","RBS","SBR") and z.get("strong_break") and original!=side
+        bounce=status in ("FRESH","ACTIVE") and original==side
+        if not (flip or bounce):continue
+        event="RBS" if flip and d==1 else "SBR" if flip else "SUPPORT_BOUNCE" if d==1 else "RESISTANCE_BOUNCE"
+        known=(z["break_time"] if flip else z["confirmed_time"])+900
+        if known<m5[0]["time"]:continue
+        after=[k for k,x in enumerate(m5) if x["time"]>=known]
+        distal=lo if d==1 else hi
+        if any((m5[k]["close"]-distal)*d<-.05*z["atr"] for k in after):continue
+        touched=[k for k in after if m5[k]["low"]<=hi and m5[k]["high"]>=lo]
+        touch=touched[0] if touched else None
+        trigger=None;sweep=None
+        if touch is not None:
+            for k in range(max(3,touch),min(len(m5),touch+7)):
+                x=m5[k];prev=m5[k-3:k];bound=max(y["high"] for y in prev) if d==1 else min(y["low"] for y in prev)
+                if (x["close"]-bound)*d>0 and (x["close"]-x["open"])*d>=.4*(x["high"]-x["low"]) and (x["close"]-(hi if d==1 else lo))*d>0:
+                    trigger=k;break
+            field="low" if d==1 else "high"
+            for k in range(max(6,touch-3),min(len(m5),(trigger if trigger is not None else touch+6)+1)):
+                x=m5[k];prev=m5[k-6:k];bound=min(y["low"] for y in prev) if d==1 else max(y["high"] for y in prev)
+                if (x[field]-bound)*d<0 and (x["close"]-bound)*d>0:sweep=(bound,x["time"])
+        confluence=any(o["side"]==side and o["status"] in ("FRESH","MITIGATED") and (o["low"]<=hi and o["high"]>=lo or o.get("fvg_low",math.inf)<=hi and o.get("fvg_high",-math.inf)>=lo) for o in ob)
+        ote=fib.get("direction")==side and fib.get("ote_low",math.inf)<=hi and fib.get("ote_high",-math.inf)>=lo
+        confirmed=trigger==len(m5)-1
+        reaction=z["reaction_atr"]>=1
+        # Bounce and breakout receive event points for their own first retest.
+        event_ok=touch is not None and (flip or reaction)
+        score=20+15+15*reaction+15*event_ok+10*bool(sweep)+10*confluence+5*ote+10*confirmed
+        options.append((confirmed,score,z["confirmed_time"],z,event,touch,sweep,confluence,ote))
+    if not options:
+        raw["reason"]="Smart SNR AI: yaroqli birinchi retest / bounce setup yo‘q";return raw,lv,m5
+    confirmed,score,_,z,event,touch,sweep,confluence,ote=max(options,key=lambda x:x[:3])
+    lv.update(snr_low=z["low"],snr_high=z["high"],snr_mid=z["mid"],snr_time=z["time"],snr_confirmed_time=z["confirmed_time"],snr_status=z["status"],snr_id=z["id"],trade_event=event,direction=side,quality_score=score,touches=z["touches"])
+    if z.get("break_time") is not None:lv["breakout_time"]=z["break_time"]
+    if touch is not None:lv["retest_time"]=m5[touch]["time"]
+    if sweep:lv.update(sweep_price=sweep[0],sweep_time=sweep[1])
+    raw["checks"]={"htf":True,"snr":True,"first_retest":touch is not None and len(m5)-1-touch<=6,"m5_confirmation":confirmed,"sweep":bool(sweep),"ob_fvg":confluence,"ote":ote,"event":event}
+    raw["reason"]=f"Smart SNR AI · {event} · {score}/100 · "+("retest kutilmoqda" if touch is None else "M5 tasdiq yoki sifat filtri yetarli emas")
+    if not (confirmed and touch is not None and score>=84):return raw,lv,m5
+    e=m5[-1]["close"];atr=technical_indicators(m5)["atr"]
+    extreme=min(z["low"],min(x["low"] for x in m5[touch:])) if d==1 else max(z["high"],max(x["high"] for x in m5[touch:]))
+    sl=extreme-d*.2*atr;risk=(e-sl)*d
+    if risk<=0 or risk>4*z["atr"] or (e-(z["high"] if d==1 else z["low"]))*d>z["atr"]:
+        raw["reason"]="Smart SNR AI: entry kechikkan yoki SL juda uzoq";return raw,lv,m5
+    # Real opposing active zones only; no invented liquidity targets.
+    targets=[]
+    for target in zones+snr_zones(rows["H1"],"H1"):
+        if target["status"] not in ("FRESH","ACTIVE","RBS","SBR"):continue
+        effective="BUY" if target["status"]=="RBS" else "SELL" if target["status"]=="SBR" else target["side"]
+        if effective==side:continue
+        price=target["low"] if d==1 else target["high"]
+        if (price-e)*d>0:targets.append(price)
+    targets=sorted(set(targets),key=lambda x:(x-e)*d)
+    if not targets or (targets[0]-e)*d<.75*risk:
+        raw["reason"]="Smart SNR AI: qarama-qarshi zona juda yaqin yoki mavjud emas";return raw,lv,m5
+    t1=targets[0];t2=next((p for p in targets[1:] if (p-e)*d>=risk and (p-t1)*d>=.25*risk),None)
+    if t2 is None:
+        raw["reason"]="Smart SNR AI: ikkinchi haqiqiy target yo‘q";return raw,lv,m5
+    raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Smart SNR AI · {event} · {score}/100 · AI tasdig‘i kutilmoqda")
+    return raw,lv,m5
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -582,6 +730,9 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="snr":
+        raw,lv,d=snr_trade(tf)
+        return result(raw,lv,d)
     if key=="ob":
         raw,lv,d=ob_trade(tf)
         return result(raw,lv,d)
@@ -622,14 +773,8 @@ def evaluate(key,tf,frame):
                 idx=raw.get(name+"_index")
                 if idx is not None:lv[name+"_time"]=d[idx]["time"]
         return result(raw,lv,d,structural=True)
-    raw=CORE["_snr_zone_analysis"](d)
-    sup,res=raw["support"],raw["resistance"]
-    lv={"support":sup["mid"],"resistance":res["mid"],"support_low":sup["low"],"support_high":sup["high"],
-        "resistance_low":res["low"],"resistance_high":res["high"],"support_touches":sup["retests"],
-        "resistance_touches":res["retests"],"support_strength":sup["strength"],"resistance_strength":res["strength"],
-        "confidence":raw["confidence"]}
-    return result(raw,lv,d)
+    return result(reason="Unsupported strategy")
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob") else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci","ob","snr") else entry_tf) for k in NAMES}
