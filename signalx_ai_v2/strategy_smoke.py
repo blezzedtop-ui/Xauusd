@@ -240,17 +240,9 @@ assert active(btc_near)["available"]
 assert not active(btc_far)["available"],active(btc_far)
 print("Active trendline V2: near support/resistance, stale, far BTC, body crossing, closed breakout and retest passed.")
 
-# PRO pilot stays read-only; legacy book and MTF reports serialize safely.
 import pro_pilot
-pro_rows=candles(180,23,.15,1)
-pro=pro_pilot.report({"M5":pro_rows,"M15":pro_rows,"M30":pro_rows,"H1":pro_rows,"H4":pro_rows},{"M5":pro_rows[-1][0]+300,"M15":pro_rows[-1][0]+900,"M30":pro_rows[-1][0]+1800,"H1":pro_rows[-1][0]+3600,"H4":pro_rows[-1][0]+14400},ns["features"])
-assert "book" not in pro and "algo" in pro
-assert pro["algo"]["signal"] in ("BUY","SELL","WAIT")
-assert not hasattr(pro_pilot,"book_patterns")
 assert pro_pilot.parse_answer('{"side":"WAIT","reason":"test"}')["side"]=="WAIT"
 assert all("key" not in row for row in pro_pilot.providers())
-json.dumps(pro,allow_nan=False)
-print("PRO pilot legacy report and provider safety checks passed.")
 # Four free models share one credential and one in-flight request lane.
 from unittest.mock import patch
 oneai_env={"ONEAIAPIKEY_API_KEY":"fixture-only-not-real",
@@ -339,39 +331,11 @@ print("Experiential one-shot probe selection check passed.")
 
 
 
-# Regression: a provider's qualitative confidence must not expose raw JSON.
-qa_tree=ast.parse(Path(__file__).with_name("legacy").joinpath("legacy_boot.py").read_text(encoding="utf-8"))
-qa_node=next(n for n in qa_tree.body if isinstance(n,ast.FunctionDef) and n.name=="extract_qa_answer")
-qa_ns={"math":math}
-exec(compile(ast.Module(body=[qa_node],type_ignores=[]),"<qa-parser>","exec"),qa_ns)
-parse_qa=qa_ns["extract_qa_answer"]
-assert parse_qa('{"answer":"Salom!","confidence":"Past","bias":"NEUTRAL"}')["answer"]=="Salom!"
-assert parse_qa('{"answer":"Tahlil","confidence":"O‘rtacha"}')["confidence"]==0
-assert parse_qa('{"answer":"Tahlil","confidence":"75%"}')["confidence"]==75
-assert parse_qa('{"answer":"Tahlil","confidence":"NaN"}')["confidence"]==0
-assert parse_qa('{"answer":"Tahlil","confidence":140}')["confidence"]==100
-assert parse_qa('Salom!')["answer"]=="Salom!"
-try:
-    parse_qa('{"answer":')
-except ValueError:
-    pass
-else:
-    raise AssertionError("Malformed JSON must not render")
-print("PRO Q&A response parser regression checks passed.")
-
-# Removed strategy must be inaccessible and not called by the UI.
-legacy_source=Path(__file__).with_name("legacy").joinpath("main.py").read_text(encoding="utf-8")
-legacy_tree=ast.parse(legacy_source)
-for name in ("book_openai_second_opinion","get_book_openai_analysis"):
-    node=next(n for n in legacy_tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name==name)
-    assert any(isinstance(n,ast.Raise) for n in node.body)
-    assert not any(isinstance(n,ast.Await) for n in ast.walk(node))
-legacy_js=Path(__file__).with_name("legacy").joinpath("app.js").read_text(encoding="utf-8")
-assert "/api/v1/book-openai-analysis/" not in legacy_js
-assert "renderBookOpenAI" not in legacy_js
-assert 'data-page="legacy-book"' not in Path(__file__).with_name("index.html").read_text(encoding="utf-8")
-assert "_autotrade_source_excluded(body.source)" in legacy_source
-print("Book + OpenAI disabled; no UI, generation or new module history writes.")
+assert 'id="legacy-toggle"' not in model_html and 'id="pro-section"' not in model_html
+assert '/api/internal/legacy-ai' not in app_text and 'legacy_host.supervise' not in app_text
+assert '/api/analysis-control' in app_text and 'if not analysis_enabled(symbol):return []' in app_text
+assert model_html.count('data-analysis-symbol="XAU/USD"')==1 and model_html.count('data-analysis-symbol="BTC/USD"')==1
+print('PRO website removed; independent analysis controls present.')
 
 # All eligible models are tested once, including siblings sharing a provider lane.
 groups=pro_pilot.probe_groups([{"id":x,"eligible":True} for x in ("groq","groq_qwen","oneaiapikey","oneai_qwen","gemini")]+[{"id":"zai","eligible":False}])

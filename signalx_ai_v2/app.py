@@ -7,7 +7,6 @@ from research_backtest import run_research
 import pro_pilot
 import pro_strategy_engine
 import ict_smart_engine
-import legacy_host
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 from pydantic import BaseModel, StrictBool, Field
@@ -113,9 +112,7 @@ MARKET_NEXT=0.0
 BTC_SOURCE="twelve"
 COINBASE_CACHE={}
 COINBASE_LOCK=asyncio.Lock()
-LEGACY_MARKET_CACHE = {}
-LEGACY_M1_LOCK=asyncio.Lock()
-LEGACY_M1_LAST={}
+DISPLAY_CANDLE_CACHE = {}
 AI_MODES = ("ECO","SMART","MAX_POWER")
 FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
 QUOTA_LOCK = asyncio.Lock()
@@ -125,6 +122,13 @@ def new_state():
          "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
          "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0,"strategy_timeframes":{},"strategy_scans":{}}
 STATES = {symbol: new_state() for symbol in SYMBOLS}
+
+def analysis_enabled(symbol):
+    return STATES[symbol].get("analysis_enabled", True) is True
+
+def analysis_controls():
+    return {symbol: analysis_enabled(symbol) for symbol in SYMBOLS}
+
 STORE_OK = False
 RESEARCH_RESULTS={}
 RESEARCH_TASKS={}
@@ -180,21 +184,10 @@ def save_strategy_chart_feed(state, tf, ends, configured):
     for frame in list(cache):
         if frame not in configured.values():cache.pop(frame,None)
 
-def update_pro_report(state,tf,ends):
-    try:
-        close=ends.get("M5")
-        if not close:return
-        old=state.get("pro_report",{})
-        if old.get("base_close")==close and "book" not in old:return
-        state["pro_report"]=pro_pilot.report(tf,ends,features)
-    except (ValueError,KeyError,TypeError,ArithmeticError):
-        pass
-
 def update_technical_views(state,tf,ends):
     try:
         result=build_views(tf,ends)
         if result is not None:state["technical_views"]=result
-        update_pro_report(state,tf,ends)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # The independent report must not interrupt existing trading strategies.
         pass
@@ -250,6 +243,7 @@ def init_store():
             if row:
                 STATES[symbol].update(row[0])
             state=STATES[symbol]
+            state.pop("pro_report",None)
             # Discard old unfiltered display caches once; preserve trade journal and balance.
             if symbol=="XAU/USD" and not state.get("gold_session_filter_v1"):
                 state["strategy_chart_feed"]={}
@@ -365,6 +359,7 @@ def persist_research(symbol,result):
         conn.execute("INSERT INTO signalx_v3_research(symbol,payload) VALUES (%s,%s::jsonb) ON CONFLICT(symbol) DO UPDATE SET payload=excluded.payload",(symbol,json.dumps(result,allow_nan=False)))
 
 def schedule_research(symbol,tf,configured):
+    if not analysis_enabled(symbol):return
     # Separate bounded CPU task; the execution engine never consumes this output.
     cfg=dict(configured);now=time.time()
     signature=json.dumps(cfg,sort_keys=True)
@@ -413,7 +408,7 @@ def structural_exit(p,bar):
 
 def autotrade_view():
     return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,"research_locked":[],
-            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and not v["halted"]) for k,v in STATES.items()}}
+            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and analysis_enabled(k) and not v["halted"]) for k,v in STATES.items()}}
 
 def auto_allowed(keys):
     # All execution here is virtual; real broker orders are never submitted.
@@ -607,7 +602,7 @@ async def candles(client, symbol):
         state.pop("chart_stale_base",None)
         for key in list(DISPLAY_HISTORY):
             if key[0]==symbol:DISPLAY_HISTORY.pop(key,None)
-        LEGACY_MARKET_CACHE.pop(symbol,None)
+        DISPLAY_CANDLE_CACHE.pop(symbol,None)
         state["strategy_scans"]={}
         state["strategy_ai_history"]={}
         state["model_trials"]=[]
@@ -728,7 +723,7 @@ async def timeframe_data(client,symbol,base,frames):
             try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
             except (ValueError,httpx.HTTPError,KeyError,TypeError):continue
     # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
-    LEGACY_MARKET_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
+    DISPLAY_CANDLE_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
     return tf,ends
 
 def merge_trendline_history(previous, current, limit=2000):
@@ -1126,6 +1121,7 @@ def ai_scope(fs,strategies):
 
 async def ai_votes(client, fs, candidate, symbol, strategies):
     global EXPLABS_RETRY_UNTIL
+    if not analysis_enabled(symbol):return []
     await refresh_catalog(client)
     state=STATES[symbol]
     headers={"Authorization":"Bearer "+EXPLABS}
@@ -1313,7 +1309,7 @@ async def ai_votes(client, fs, candidate, symbol, strategies):
 
 def advance(bar, symbol):
     STATE = STATES[symbol]
-    advance_trials(STATE,bar,symbol)
+    if analysis_enabled(symbol):advance_trials(STATE,bar,symbol)
     t,o,h,l,c=bar
     day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
     if STATE["day"]!=day:
@@ -1374,6 +1370,8 @@ async def tick(symbol):
     async with LOCK:
         if not READY or not STORE_OK or STATE["halted"]:
             return
+        paused=not analysis_enabled(symbol)
+        if paused and not STATE.get("position"):return
         poll_seconds=60 if "M1" in configured_timeframes(STATE).values() else 300
         bucket=int(time.time())//poll_seconds
         if STATE["last_poll"]==bucket:
@@ -1391,12 +1389,24 @@ async def tick(symbol):
                     else:rows=await candles(client,symbol)
                     BASE_CACHE[symbol]=(base_bucket,rows)
                 STATE["market_source"]="Coinbase BTC-USD spot" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "Twelve Data"
+                if paused:
+                    # Preserve risk management for already open paper positions; no new analyses or entries.
+                    if (symbol!="XAU/USD" or gold_session_open(time.time())) and time.time()-(rows[-1][0]+300)<=600:
+                        last=STATE["last_bar"]
+                        for b in ([b for b in rows if b[0]>last] if last else [rows[-1]]):
+                            if last and b[0]-last!=300 and STATE.get("position"):
+                                STATE["halted"]=True;entry(STATE,"HALT",reason="Market candle gap while analysis OFF");break
+                            advance(b,symbol);last=b[0]
+                    STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                    STATE["note"]="Analysis OFF · faqat ochiq virtual pozitsiya nazorati"
+                    await asyncio.to_thread(persist,symbol)
+                    return
                 if symbol=="XAU/USD" and not gold_session_open(time.time()):
                     # Closed market is normal: never score weekend placeholder candles,
                     # evaluate entries, or spend AI tokens during the scheduled break.
                     cfg=configured_timeframes(STATE)
                     cache=STATE.get("strategy_chart_feed",{})
-                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not STATE.get("pro_report") or not RESEARCH_RESULTS.get(symbol) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not RESEARCH_RESULTS.get(symbol) or symbol not in DISPLAY_CANDLE_CACHE:
                         closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,closed_tf,closed_ends,cfg)
@@ -1418,7 +1428,7 @@ async def tick(symbol):
                     # Keep weekend/closed-market charts available without allowing stale execution.
                     cfg=configured_timeframes(STATE)
                     cached_feed=STATE.get("strategy_chart_feed",{})
-                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in LEGACY_MARKET_CACHE:
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in DISPLAY_CANDLE_CACHE:
                         stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
                         save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
                         trend_feed=await refresh_trendline_history(client,symbol,STATE,stale_tf,stale_ends,cfg)
@@ -1750,9 +1760,11 @@ async def run_all_free_probes_once():
     print("BATCH_MODEL_END "+nonce,flush=True)
 
 async def worker():
-    await run_explabs_probe_once()
-    await run_external_probe_once()
-    await run_all_free_probes_once()
+    async with LOCK:
+        if any(analysis_controls().values()):
+            await run_explabs_probe_once()
+            await run_external_probe_once()
+            await run_all_free_probes_once()
     while True:
         if EXPLABS:
             async with httpx.AsyncClient(timeout=15) as client:
@@ -1937,14 +1949,12 @@ async def lifespan(app):
     task=asyncio.create_task(worker())
     live_task=asyncio.create_task(live_quote_worker())
     live_health_task=asyncio.create_task(live_health_worker())
-    legacy_task=asyncio.create_task(legacy_host.supervise(db_url())) if STORE_OK else None
     try:
         yield
     finally:
         task.cancel();live_task.cancel();live_health_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        if legacy_task:legacy_task.cancel()
-        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),*([legacy_task] if legacy_task else []),return_exceptions=True)
+        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -1957,10 +1967,6 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
-    if path in ("/api/internal/legacy-ai","/api/internal/legacy-market"):
-        if request.method!=("GET" if path.endswith("-market") else "POST") or not request.client or request.client.host not in ("127.0.0.1","::1") or not secrets.compare_digest(request.headers.get("X-Legacy-Bridge",""),legacy_host.BRIDGE_TOKEN):
-            return JSONResponse({"detail":"Not found"},status_code=404,headers={"Cache-Control":"no-store"})
-        return await call_next(request)
     if request.method not in ("GET","HEAD","OPTIONS"):
         origin=request.headers.get("origin","")
         host=request.headers.get("host","")
@@ -1977,7 +1983,7 @@ async def private_site(request:Request,call_next):
     response=await call_next(request)
     response.headers["Cache-Control"]="no-store"
     response.headers["X-Content-Type-Options"]="nosniff"
-    response.headers["X-Frame-Options"]="SAMEORIGIN" if path.startswith("/pro/") else "DENY"
+    response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="same-origin"
     return response
 
@@ -2004,84 +2010,18 @@ async def logout(request:Request):
 def home():
     return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
 
-@app.get("/pro")
-async def legacy_redirect():
-    return RedirectResponse("/pro/",status_code=307)
-
-@app.api_route("/pro/{legacy_path:path}",methods=["GET","HEAD","POST"])
-async def legacy_proxy(legacy_path:str,request:Request):
-    if legacy_path=="api/v1/ai/providers/control" and request.method=="POST":
-        body=await request.json()
-        if not isinstance(body,dict):raise HTTPException(400,"Invalid control")
-        pid=body.get("provider")
-        if pid and pid!="experiential":
-            if not isinstance(body.get("enabled"),bool) or not pro_pilot.control(pid,body["enabled"]):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
-            return {"ok":True,"provider":pid,"enabled":body["enabled"]}
-        if isinstance(body.get("all_enabled"),bool):pro_pilot.set_all(body["all_enabled"])
-    selected=legacy_host.request_symbol(request,legacy_path)
-    if selected not in STATES:raise HTTPException(400,"Unsupported PRO symbol")
-    base=BASE_CACHE.get(selected)
-    historical=not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
-    return await legacy_host.proxy(request,legacy_path,selected=selected,market_closed=selected=="XAU/USD" and not gold_session_open(time.time()),market_stale=historical,provider_catalog=pro_pilot.providers(),experiential_configured=bool(EXPLABS),experiential_enabled=bool(AI_SETTINGS["free"]))
-
-@app.get("/api/legacy-status")
-async def legacy_status():
-    return {"status":legacy_host.STATUS,"paper_only":True,"path":"/pro/"}
-
-@app.get("/api/internal/legacy-market")
-async def legacy_market(symbol:str="XAU/USD",interval:str="5min",limit:int=260):
-    frame=next((k for k,v in TIMEFRAMES.items() if v[0]==interval),None)
-    if symbol not in STATES or frame is None:raise HTTPException(400,"Unsupported symbol/timeframe")
-    state=STATES[symbol];cached=LEGACY_MARKET_CACHE.get(symbol,{}).get(frame,{})
-    if not cached.get("bars"):
-        cached=state.get("strategy_chart_feed",{}).get(frame,{})
-    if not cached.get("bars"):
-        view=state.get("technical_views") or {}
-        bars=view.get("charts",{}).get(frame,{}).get("bars",[])
-        if bars:cached={"bars":bars,"close":bars[-1][0]+TIMEFRAMES[frame][1]}
-    if not cached.get("bars") and frame=="M5":
-        base=BASE_CACHE.get(symbol)
-        if base and base[1]:cached={"bars":base[1],"close":base[1][-1][0]+300}
-    if not cached.get("bars"):
-        base=BASE_CACHE.get(symbol)
-        seconds=TIMEFRAMES[frame][1]
-        if base and 300<seconds<=14400 and seconds%300==0:
-            bars=aggregate(base[1],seconds)
-            if bars:cached={"bars":bars,"close":bars[-1][0]+seconds}
-    if frame=="M1":
-        native=TF_CACHE.get((symbol,"M1"))
-        if native and native[1] and (not cached.get("bars") or native[2]>cached.get("close",0)):
-            cached={"bars":native[1],"close":native[2]}
-        now=time.time()
-        if (not cached.get("bars") or (now-cached.get("close",0)>180 and (symbol!="XAU/USD" or gold_session_open(now)))) and now-LEGACY_M1_LAST.get(symbol,0)>=300 and not LOCK.locked():
-            async with LEGACY_M1_LOCK:
-                if time.time()-LEGACY_M1_LAST.get(symbol,0)>=300 and not LOCK.locked():
-                    LEGACY_M1_LAST[symbol]=time.time()
-                    try:
-                        async with httpx.AsyncClient(timeout=15) as client:
-                            rows,close=await native_bars(client,symbol,"M1")
-                        cached={"bars":rows,"close":close}
-                    except (ValueError,httpx.HTTPError,KeyError,TypeError):pass
-    rows=cached.get("bars",[])
-    if not rows:raise HTTPException(503,"Validated closed candles unavailable for this timeframe")
-    now=time.time();closed=symbol=="XAU/USD" and not gold_session_open(now)
-    close=cached.get("close") or rows[-1][0]+TIMEFRAMES[frame][1]
-    stale=now-close>max(600,TIMEFRAMES[frame][1]*2)
-    return {"symbol":symbol,"interval":interval,"source":"Twelve Data · closed OHLC","market_closed":closed,"stale":stale,"candle_close":close,
-            "candles":[dict(zip(("time","open","high","low","close"),b)) for b in rows[-max(1,min(500,limit)):]]}
-
-LEGACY_AI_LAST=0.0
-LEGACY_MANUAL_WAITERS=0
-class LegacyAIInput(BaseModel):
+CHART_AI_LAST=0.0
+CHART_MANUAL_WAITERS=0
+class ChartAIInput(BaseModel):
     prompt:str=Field(min_length=1,max_length=32000)
     symbol:str="XAU/USD"
     manual:bool=False
     experiential:bool=True
 
-@app.post("/api/internal/legacy-ai")
-async def legacy_shared_ai(body:LegacyAIInput):
-    global LEGACY_AI_LAST, LEGACY_MANUAL_WAITERS, EXPLABS_RETRY_UNTIL
+async def chart_shared_ai(body:ChartAIInput):
+    global CHART_AI_LAST, CHART_MANUAL_WAITERS, EXPLABS_RETRY_UNTIL
     if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    if not analysis_enabled(body.symbol):raise HTTPException(409,"Analysis OFF")
     base=BASE_CACHE.get(body.symbol)
     historical=(body.symbol=="XAU/USD" and not gold_session_open(time.time())) or not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
     if historical and not body.manual:
@@ -2089,22 +2029,23 @@ async def legacy_shared_ai(body:LegacyAIInput):
     # Parent lock serializes token reservation with the main AI engine.
     if not STORE_OK or not AI_SETTINGS["free"] or not ((body.experiential and EXPLABS) or any(p["enabled"] for p in pro_pilot.providers())):
         raise HTTPException(429,"Shared free AI disabled")
-    if not body.manual and (LEGACY_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-LEGACY_AI_LAST<25):
+    if not body.manual and (CHART_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-CHART_AI_LAST<25):
         raise HTTPException(429,"Automatic AI deferred")
-    if body.manual:LEGACY_MANUAL_WAITERS+=1
+    if body.manual:CHART_MANUAL_WAITERS+=1
     try:
         try:await asyncio.wait_for(LOCK.acquire(),timeout=12 if body.manual else .2)
         except asyncio.TimeoutError:raise HTTPException(429,"Shared AI busy; retry later")
     finally:
-        if body.manual:LEGACY_MANUAL_WAITERS-=1
+        if body.manual:CHART_MANUAL_WAITERS-=1
     try:
+        if not analysis_enabled(body.symbol):raise HTTPException(409,"Analysis OFF")
         # Local automatic throttling is not the provider's limit. Manual requests
         # share the quota and provider cooldown, but are not blocked for 25s.
-        if not body.manual and time.monotonic()-LEGACY_AI_LAST<25:raise HTTPException(429,"Automatic AI cooldown")
+        if not body.manual and time.monotonic()-CHART_AI_LAST<25:raise HTTPException(429,"Automatic AI cooldown")
         if body.manual:
-            delay=max(0,5-(time.monotonic()-LEGACY_AI_LAST))
+            delay=max(0,5-(time.monotonic()-CHART_AI_LAST))
             if delay:await asyncio.sleep(delay)
-        LEGACY_AI_LAST=time.monotonic()
+        CHART_AI_LAST=time.monotonic()
         async with httpx.AsyncClient(timeout=18) as client:
             messages=[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}]
             deadline=time.monotonic()+28
@@ -2143,11 +2084,38 @@ async def legacy_shared_ai(body:LegacyAIInput):
 @app.get("/api/health")
 def health():
     view=autotrade_view()
-    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view}
+    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view,"analysis_enabled":analysis_controls()}
 
 class AutoControl(BaseModel):
     enabled:StrictBool
     strategies:dict[str,StrictBool]
+
+class AnalysisControl(BaseModel):
+    symbol:str
+    enabled:StrictBool
+
+@app.get("/api/analysis-control")
+def read_analysis_control():
+    return {"symbols":analysis_controls()}
+
+@app.post("/api/analysis-control")
+async def write_analysis_control(body:AnalysisControl):
+    if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        s=STATES[body.symbol]
+        if analysis_enabled(body.symbol)==body.enabled:return {"symbols":analysis_controls()}
+        before=dict(s)
+        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,last_poll=0,strategy_scans={},last_ai_snapshot=None,strategy_ai_history={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
+        try:await asyncio.to_thread(persist,body.symbol)
+        except Exception:
+            s.clear();s.update(before);raise HTTPException(503,"Sozlama saqlanmadi")
+        if not body.enabled:
+            task=RESEARCH_TASKS.get(body.symbol)
+            if task and not task.done():task.cancel()
+        for key in list(CHART_AI_CACHE):
+            if key[0]==body.symbol:CHART_AI_CACHE.pop(key,None)
+        return {"symbols":analysis_controls()}
 
 @app.get("/api/autotrade")
 def read_autotrade():
@@ -2183,8 +2151,11 @@ async def state(symbol:str="XAU/USD"):
         view["model_coverage"]=s.get("model_coverage",{})
         view["last_ai_snapshot"]=s.get("last_ai_snapshot")
         view["autotrade"]=autotrade_view()
+        view["analysis_enabled"]=analysis_enabled(symbol)
+        if not view["analysis_enabled"]:
+            view.update(signal="WAIT",votes=[],features={},strategies={},note="Analysis OFF · AI token sarflanmaydi",last_ai_snapshot=None,strategy_ai_history={})
         view["strategy_timeframes"]=configured_timeframes(s)
-        view["strategy_ai_history"]=s.get("strategy_ai_history",{})
+        view["strategy_ai_history"]=s.get("strategy_ai_history",{}) if analysis_enabled(symbol) else {}
         view["strategy_defaults"]=STRATEGY_DEFAULTS
         view["timeframes"]=list(TIMEFRAMES)
         view["ai_total"]=len(enabled_model_ids())
@@ -2422,6 +2393,7 @@ def parse_chart_ai(answer,candidates):
 async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
     if symbol not in STATES or timeframe!=configured_timeframes(STATES[symbol])["trendline"]:
         raise HTTPException(400,"Instrument or timeframe mismatch")
+    if not analysis_enabled(symbol):return {"status":"ANALYSIS_OFF","lines":[]}
     key=(symbol,timeframe)
     state=STATES[symbol]
     feed=state.get("trendline_chart_feed",{})
@@ -2441,7 +2413,7 @@ async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
             result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
         else:
             prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer current market structure, recent confirmed touches and ACTIVE lines with meaningful clean anchors. The global group uses both full history and recent major swings; do not prefer obsolete structures merely because they are longer. Historical-only candidates are fallback, not current support/resistance. Do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,math.ceil(len(rows)/80))],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
-            raw=await legacy_shared_ai(LegacyAIInput(prompt=prompt,symbol=symbol,manual=True))
+            raw=await chart_shared_ai(ChartAIInput(prompt=prompt,symbol=symbol,manual=True))
             lines=parse_chart_ai(raw["text"],candidates)
             result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
         current=STATES[symbol].get("trendline_chart_feed",{})
@@ -2466,7 +2438,7 @@ DISPLAY_NEXT=0
 def display_source(symbol,frame):
     state=STATES[symbol]
     choices=[state.get("strategy_chart_feed",{}).get(frame,{}),
-             LEGACY_MARKET_CACHE.get(symbol,{}).get(frame,{})]
+             DISPLAY_CANDLE_CACHE.get(symbol,{}).get(frame,{})]
     trend=state.get("trendline_chart_feed",{})
     if trend.get("frame")==frame:choices.append(trend)
     if frame=="M5":
@@ -2546,6 +2518,8 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
     if strategy=="trendline":
         if extended.get("frame")==frame and extended.get("bars"):feed=extended
     else:feed=await display_history(symbol,frame) or feed
+    if not analysis_enabled(symbol):
+        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),"bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),"history_key":feed.get("history_key"),"history_limit":2000,"history_source":feed.get("source"),"ema":{},"setup":{"candidate":"WAIT","signal":"WAIT","reason":"Analysis OFF","levels":{}},"history":[],"outcomes":[],"ict_context":{},"fib_context":{},"ob_context":{},"snr_context":{},"classic_context":{},"analysis_timeframe":analysis_frame,"halted":s.get("halted",False),"source":s.get("market_source","Twelve Data"),"note":"Analysis OFF","analysis_enabled":False},headers={"Cache-Control":"no-store"})
     setup=s.get("strategies",{}).get(strategy,{})
     if strategy=="chart" or setup.get("timeframe")!=analysis_frame or setup.get("engine")!=live_engine_for(strategy):setup={}
     if strategy=="classic" and not setup:
@@ -2614,42 +2588,14 @@ async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|N
         "halted":s.get("halted",False),"source":s.get("market_source","Twelve Data")+" closed OHLC","note":s.get("note","")},
         headers={"Cache-Control":"no-store"})
 
-PRO_TEST_LAST={}
-PRO_PROVIDER_RESULTS={}
-
-@app.get("/api/pro-pilot")
-async def pro_pilot_view(symbol:str="XAU/USD"):
-    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    state=STATES[symbol]
-    report=state.get("pro_report") or {}
-    report={k:v for k,v in report.items() if k!="book"}
-    external=pro_pilot.providers()
-    providers=[{"id":"experiential","label":"Experiential Labs","configured":bool(EXPLABS),
-        "status":"READY" if EXPLABS and AI_SETTINGS["free"] else "DISABLED" if EXPLABS else "KEY_REQUIRED",
-        "model":"Free model catalog"}]+external
-    for p in providers:
-        if p["status"]=="READY" and p["id"] in PRO_PROVIDER_RESULTS:
-            p["last_test"]=PRO_PROVIDER_RESULTS[p["id"]]
-    return JSONResponse({"symbol":symbol,"report":report or None,
-        "providers":providers,"quota":dict(FREE_QUOTA),"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),
-        "note":"Read-only pilot. No order execution. Provider fallback is limited to authorized free routes."},headers={"Cache-Control":"no-store"})
-
 class FreeProviderControl(BaseModel):
     provider:str
     enabled:StrictBool
 
-@app.post("/api/pro-pilot/provider-control")
+@app.post("/api/ai-providers/control")
 async def free_provider_control(body:FreeProviderControl):
     if not pro_pilot.control(body.provider,body.enabled):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
     return {"ok":True,"providers":pro_pilot.providers()}
-
-class ProTestBody(BaseModel):
-    symbol:str
-    timeframe:str="M5"
-
-@app.post("/api/pro-pilot/test")
-async def pro_pilot_test(body:ProTestBody):
-    raise HTTPException(410,"Book + OpenAI signal test disabled")
 
 @app.get("/api/research-backtest")
 async def research_backtest(symbol:str="XAU/USD"):
@@ -2664,7 +2610,7 @@ async def technical_views_report(symbol:str="XAU/USD",timeframe:str="M30"):
     closed=symbol=="XAU/USD" and not gold_session_open(time.time())
     if timeframe not in ("M30","M5"):raise HTTPException(400,"Timeframe mismatch")
     feed=await display_history(symbol,timeframe)
-    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views"),"chart_feed":feed,"chart_frame":timeframe,"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views") if analysis_enabled(symbol) else None,"analysis_enabled":analysis_enabled(symbol),"chart_feed":feed,"chart_frame":timeframe,"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
 
 @app.get("/assets/technical-views.js")
 def technical_views_script():
@@ -2781,5 +2727,6 @@ async def scan(symbol:str="XAU/USD"):
         raise HTTPException(503,"Configure market, AI, and database credentials")
     if symbol not in STATES:
         raise HTTPException(400,"Unsupported symbol")
+    if not analysis_enabled(symbol):raise HTTPException(409,"Analysis OFF")
     await tick(symbol)
     return {"ok":True}
