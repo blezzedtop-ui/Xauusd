@@ -56,7 +56,7 @@ def plan(result, data, side, structural=False):
 TRENDLINE_VERSION="active-trendline-v2"
 TECHNICAL_VERSION="technical-breakout-retest-v3"
 def engine_for(key):
-    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else VERSION
+    return TRENDLINE_VERSION if key=="trendline" else TECHNICAL_VERSION if key=="technical" else FIB_VERSION if key=="fibonacci" else VERSION
 
 TECH_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
 
@@ -235,6 +235,138 @@ def active_trendline(data):
                 candidates.append((score,-distance,hits[-1],out))
     return max(candidates,key=lambda x:x[:3])[3] if candidates else base
 
+
+# SignalX AI only: confirmed M15 impulse, H4/H1 bias, first M5 OTE retest.
+FIB_VERSION="fibonacci-hybrid-ote-v1"
+FIB_FRAMES={"M5":300,"M15":900,"H1":3600,"H4":14400}
+FIB_RATIOS=(0,.236,.382,.5,.618,.62,.65,.705,.786,.79,.886,1,-.272,-.618)
+
+def fib_pivots(data, field):
+    high=field=="high"
+    return [i for i in range(2,len(data)-2) if all(
+        (data[i][field]>data[j][field] if high else data[i][field]<data[j][field])
+        for j in (i-2,i-1,i+1,i+2))]
+
+def fib_bias(data):
+    h,l=fib_pivots(data,"high"),fib_pivots(data,"low")
+    if len(h)<2 or len(l)<2:return 0
+    a=data[h[-1]]["high"]-data[h[-2]]["high"]
+    b=data[l[-1]]["low"]-data[l[-2]]["low"]
+    return 1 if a>0 and b>0 else -1 if a<0 and b<0 else 0
+
+def fib_price(start,end,ratio):
+    return end+(start-end)*ratio
+
+def fibonacci_hybrid(tf):
+    raw={"signal":"WAIT","reason":"Fibonacci AI: yopilgan M5/M15/H1/H4 shamlar yetarli emas","checks":{}}
+    lv={}
+    m5_source=tf.get("M5",[])
+    if not m5_source:return raw,lv,[]
+    ts=m5_source[-1][0]+300
+    data={f:candles([b for b in tf.get(f,[]) if b[0]+sec<=ts],400) for f,sec in FIB_FRAMES.items()}
+    m5,m15=data["M5"],data["M15"]
+    if any(len(data[f])<60 for f in FIB_FRAMES):return raw,lv,m5
+    if any(ts-(data[f][-1]["time"]+sec)>=sec for f,sec in FIB_FRAMES.items()):
+        raw["reason"]="Fibonacci AI: timeframe ma’lumotlari eskirgan";return raw,lv,m5
+    bias1,bias4=fib_bias(data["H1"]),fib_bias(data["H4"])
+    d=bias1
+    lv.update(h1_bias="BUY" if bias1==1 else "SELL" if bias1==-1 else "WAIT",h4_bias="BUY" if bias4==1 else "SELL" if bias4==-1 else "WAIT",quality_score=0)
+    if not d or bias4!=d:
+        raw["reason"]="Fibonacci AI: H4/H1 strukturasi mos emas";return raw,lv,m5
+    side="BUY" if d==1 else "SELL"
+    top,bottom=("high","low") if d==1 else ("low","high")
+    highs=fib_pivots(m15,top);lows=fib_pivots(m15,bottom)
+    atr=technical_indicators(m15)["atr"]
+    if atr<=0:return raw,lv,m5
+    # Newest actual close through an already-confirmed swing; no future pivot in BOS.
+    found=None
+    for j in range(len(m15)-1,max(3,len(m15)-65),-1):
+        prior=[k for k in highs if k+2<j]
+        if not prior:continue
+        k=prior[-1];level=m15[k][top];b=m15[j]
+        if (b["close"]-level)*d<.1*atr or (m15[j-1]["close"]-level)*d>0 or (b["close"]-b["open"])*d<.5*atr:continue
+        starts=[i for i in lows if i+2<j and i>k]
+        if not starts:continue
+        i=starts[-1]
+        ends=[q for q in highs if q>=j]
+        if not ends:
+            raw["reason"]="Fibonacci AI: yangi BOS, impuls yakuni tasdiqlanishi kutilmoqda";return raw,lv,m5
+        q=max(ends,key=lambda q:m15[q][top]*d)
+        found=(i,j,q,level);break
+    if not found:
+        raw["reason"]="Fibonacci AI: tasdiqlangan M15 BOS impulsi yo‘q";return raw,lv,m5
+    i,j,q,bos=found
+    start,end=m15[i][bottom],m15[q][top]
+    if (end-start)*d<1.5*atr or any((b[top]-end)*d>0 for b in m15[q+1:]) or any((b[bottom]-start)*d<=0 for b in m15[q+1:]):
+        raw["reason"]="Fibonacci AI: impuls yangilanmoqda yoki bekor bo‘lgan";return raw,lv,m5
+    z=lambda a,b:sorted((fib_price(start,end,a),fib_price(start,end,b)))
+    gl,gh=z(.618,.65);ol,oh=z(.62,.79)
+    lv.update(swing_start=start,swing_end=end,swing_start_time=m15[i]["time"],swing_end_time=m15[q]["time"],
+              bos_price=bos,bos_time=m15[j]["time"],golden_low=gl,golden_high=gh,ote_low=ol,ote_high=oh,
+              direction=side,quality_score=35)
+    lv.update({"fib_"+str(r):fib_price(start,end,r) for r in FIB_RATIOS})
+    # Last opposing candle before BOS; only uninvalidated zones overlapping OTE.
+    overlap=lambda low,high:low<=oh and high>=ol
+    valid_zone=lambda low,high,after:not any((b["close"]<low if d==1 else b["close"]>high) for b in m15[after+1:])
+    ob=None;gap=None
+    for k in range(j-1,i-1,-1):
+        b=m15[k]
+        if (b["close"]-b["open"])*d<0:
+            if overlap(b["low"],b["high"]) and valid_zone(b["low"],b["high"],k):
+                ob=(b["low"],b["high"],b["time"])
+            break
+    for k in range(q,j-1,-1):
+        a,b=m15[k-2],m15[k]
+        low,high=(a["high"],b["low"]) if d==1 else (b["high"],a["low"])
+        # Fully filled gaps are not counted as fresh confluence.
+        untouched=not any((c["low"]<=low if d==1 else c["high"]>=high) for c in m15[k+1:])
+        if high>low and overlap(low,high) and untouched:
+            gap=(low,high,b["time"]);break
+    if ob:lv.update(ob_low=ob[0],ob_high=ob[1],ob_time=ob[2])
+    if gap:lv.update(fvg_low=gap[0],fvg_high=gap[1],fvg_time=gap[2])
+    # A pivot is known only after its two right bars close; never backdate entry.
+    known=m15[q+2]["time"]+900
+    after=[k for k,b in enumerate(m5) if b["time"]>=known]
+    if any((m5[k][bottom]-start)*d<=0 or (m5[k][top]-end)*d>0 for k in after):
+        raw["reason"]="Fibonacci AI: M5 impuls chegarasi buzilgan";return raw,lv,m5
+    touches=[k for k in after if m5[k]["low"]<=oh and m5[k]["high"]>=ol]
+    touch=touches[0] if touches else None
+    sweep=None
+    for k in range(max(6,i-8),j):
+        b=m15[k];prior=m15[k-6:k]
+        bound=min(x["low"] for x in prior) if d==1 else max(x["high"] for x in prior)
+        if (b[bottom]-bound)*d<0 and (b["close"]-bound)*d>0:sweep=(bound,b["time"])
+    if touch is not None:
+        lv["retest_time"]=m5[touch]["time"]
+        for k in range(max(6,touch-3),min(len(m5),touch+7)):
+            b=m5[k];prior=m5[k-6:k]
+            bound=min(x["low"] for x in prior) if d==1 else max(x["high"] for x in prior)
+            if (b[bottom]-bound)*d<0 and (b["close"]-bound)*d>0:sweep=(bound,b["time"])
+    if sweep:lv.update(sweep_price=sweep[0],sweep_time=sweep[1])
+    trigger=None
+    if touch is not None:
+        for k in range(max(3,touch),min(len(m5),touch+7)):
+            b=m5[k];prev=m5[k-3:k]
+            boundary=max(x["high"] for x in prev) if d==1 else min(x["low"] for x in prev)
+            span=b["high"]-b["low"]
+            if span>0 and (b["close"]-boundary)*d>0 and (b["close"]-b["open"])*d>=.35*span:
+                trigger=k;break
+    checks={"htf_trend":True,"bos":True,"ote_touch":touch is not None,"ob":bool(ob),"fvg":bool(gap),"sweep":bool(sweep),"m5_confirmation":trigger==len(m5)-1}
+    raw["checks"]=checks
+    score=20+15+20*checks["ote_touch"]+15*checks["ob"]+10*checks["fvg"]+10*checks["sweep"]+10*checks["m5_confirmation"]
+    lv["quality_score"]=score
+    raw["reason"]="Fibonacci AI: "+("OTE retest kutilmoqda" if touch is None else "M5 birinchi tasdiq yoki OB/FVG/sweep yetarli emas") + f" · {score}/100"
+    if not (touch is not None and trigger==len(m5)-1 and sweep and (ob or gap) and score>=84):return raw,lv,m5
+    e=m5[-1]["close"];a5=technical_indicators(m5)["atr"]
+    extreme=min(b["low"] for b in m5[touch:]) if d==1 else max(b["high"] for b in m5[touch:])
+    sl=extreme-d*.2*a5;t1=end;t2=fib_price(start,end,-.272);t3=fib_price(start,end,-.618)
+    risk=(e-sl)*d
+    if risk<=0 or (t1-e)*d<=0 or (t2-e)*d<risk or (e-(oh if d==1 else ol))*d>.5*atr:
+        raw["reason"]="Fibonacci AI: entry kechikkan yoki SL/TP nomutanosib";return raw,lv,m5
+    raw.update(signal=side,entry=e,stop_loss=sl,take_profit=[t1,t2],reason=f"Fibonacci Hybrid OTE · BOS + retest + confluence · {score}/100 · AI tasdig‘i kutilmoqda")
+    lv["tp3_projection"]=t3
+    return raw,lv,m5
+
 def evaluate(key,tf,frame):
     def result(raw=None,lv=None,data=None,reason=None,structural=False):
         raw=raw or {};lv=dict(lv or {})
@@ -248,6 +380,9 @@ def evaluate(key,tf,frame):
         return {"name":NAMES[key],"candidate":side,"signal":"WAIT","reason":why,"levels":lv,
                 "ai_confirmations":0,"engine":engine_for(key),"pro_signal":raw.get("signal","WAIT"),
                 "pro_result":raw}
+    if key=="fibonacci":
+        raw,lv,d=fibonacci_hybrid(tf)
+        return result(raw,lv,d)
     if key=="technical":
         raw,lv,d=technical_v3(tf)
         return result(raw,lv,d)
@@ -282,16 +417,6 @@ def evaluate(key,tf,frame):
                 idx=raw.get(name+"_index")
                 if idx is not None:lv[name+"_time"]=d[idx]["time"]
         return result(raw,lv,d,structural=True)
-    if key=="fibonacci":
-        raw=CORE["_fibonacci_analysis"](d);lv={}
-        if raw.get("available"):
-            low,high=raw["anchor_low"],raw["anchor_high"]
-            first,last=(low,high) if low["index"]<high["index"] else (high,low)
-            zone=raw["retracement_zone"]
-            lv={"swing_start":first["price"],"swing_start_time":first["time"],"swing_end":last["price"],
-                "swing_end_time":last["time"],"ote_low":zone["low"],"ote_high":zone["high"],"rsi":raw["rsi"]}
-            lv.update({"fib_"+k:v for k,v in raw["levels"].items()})
-        return result(raw,lv,d,structural=True)
     raw=CORE["_snr_zone_analysis"](d)
     sup,res=raw["support"],raw["resistance"]
     lv={"support":sup["mid"],"resistance":res["mid"],"support_low":sup["low"],"support_high":sup["high"],
@@ -302,4 +427,4 @@ def evaluate(key,tf,frame):
 
 def strategy_set(tf,fs,entry_tf="M15",trend_frames=(),research_trend=None):
     # Research must replay the same source, never force old trend variants.
-    return {k:evaluate(k,tf,"M5" if k in ("ict","technical") else entry_tf) for k in NAMES}
+    return {k:evaluate(k,tf,"M5" if k in ("ict","technical","fibonacci") else entry_tf) for k in NAMES}

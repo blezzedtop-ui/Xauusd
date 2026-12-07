@@ -133,13 +133,19 @@ assert pro_strategy_engine.evaluate("snr",tf,"M15")["pro_result"]==core["_snr_zo
 p=core["build_key_level_signal"](d,pv,news_blocked=False)
 p["technical"]=core["technical_analysis"](d,pv,p)
 assert pro_strategy_engine.evaluate("technical",tf,"M15")["engine"]==pro_strategy_engine.TECHNICAL_VERSION
-for key,fn in (("fibonacci","_fibonacci_analysis"),):
-    assert pro_strategy_engine.evaluate(key,tf,"M15")["pro_result"]==core[fn](pro_strategy_engine.candles(rows,320))
+# Fibonacci is intentionally independent of the unchanged legacy PRO formula.
+assert pro_strategy_engine.evaluate("fibonacci",tf,"M15")["engine"]==pro_strategy_engine.FIB_VERSION
+assert pro_strategy_engine.evaluate("fibonacci",tf,"M15")["candidate"]=="WAIT"
+assert pro_strategy_engine.fib_price(100,120,.618)==120-20*.618
+assert pro_strategy_engine.fib_price(120,100,.79)==100+20*.79
+assert pro_strategy_engine.fib_price(100,120,-.272)>120
+assert pro_strategy_engine.fib_price(120,100,-.618)<100
+assert ns["configured_timeframes"]({"strategy_timeframes":{"fibonacci":"H4"}})["fibonacci"]=="M5"
 ict=pro_strategy_engine.evaluate("ict",tf,"M5")["pro_result"]
 expected=core["build_ict_m30_m5"](pro_strategy_engine.candles(rows,260),pro_strategy_engine.candles(rows,260))
 ict.pop("evaluated_at",None);expected.pop("evaluated_at",None)
 assert ict==expected
-print("Five unchanged strategy adapters match direct PRO formulas.")
+print("Legacy adapters remain unchanged; new Fibonacci version and ratio safety checked.")
 # Regression of distant BTC H4 line, old support/resistance and false breaks.
 def active_fixture(d=1,far=False,old=False,body_cross=False,break_at=None,retest=False):
     n=70 if old else 40

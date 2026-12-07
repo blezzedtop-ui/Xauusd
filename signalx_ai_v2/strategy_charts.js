@@ -203,7 +203,7 @@ function draw(p,L){
    if(initial&&bars.length){chart.timeScale().setVisibleLogicalRange({from:Math.max(-2,bars.length-180),to:bars.length+6});hadBars=true;}
  }
  const select=$('lw-history');select.parentElement.hidden=p.strategy==='chart';const old=picked;select.replaceChildren(new Option('Joriy tahlil','current'));
- for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')?' · OLD':''),h.id));
+ for(const h of history.slice().reverse())select.add(new Option(h.side+' · '+stamp(h.candle_close||h.time)+((p.strategy==='trendline'&&h.engine!=='strict-ai-trendline-v4')||(p.strategy==='ict'&&h.engine!=='ict-smart-v5')||(p.strategy==='technical'&&h.engine!=='technical-breakout-retest-v3')||(p.strategy==='fibonacci'&&h.engine!=='fibonacci-hybrid-ote-v1')?' · OLD':''),h.id));
  picked=old==='current'||history.some(h=>h.id===old)?old:'current';select.value=picked;
  const historical=picked!=='current'?history.find(h=>h.id===picked):null;
  const active=historical||st,within=!historical||times.has(historical.time),levels=within?(active.levels||{}):{},items=[];
@@ -262,13 +262,22 @@ function draw(p,L){
    }
  }
  if(p.strategy==='fibonacci'){
-   const start=anchor(levels.swing_start_time);
-   zone(levels.ote_low,levels.ote_high,historical&&historical.engine!=='pro-shared-v1'?'OLD OTE':'PRO 50–61.8%',chartColors.gold,'#e7c27020',start);
-   zone(levels.confluence_low,levels.confluence_high,'OB / FVG',chartColors.green,'#30d59a25',start);
+   const start=anchor(levels.swing_start_time),end=anchor(levels.swing_end_time);
+   const hybrid=active.engine==='fibonacci-hybrid-ote-v1';
+   const color=levels.direction==='SELL'?chartColors.red:chartColors.green;
+   if(hybrid&&start!==null&&end!==null&&finite(levels.swing_start)&&finite(levels.swing_end))
+     items.push({kind:'slope',start,end,price:levels.swing_start,price2:levels.swing_end,color:chartColors.gold,width:2,dash:true,label:'M15 BOS IMPULSE'});
+   zone(levels.ote_low,levels.ote_high,hybrid?'OTE 62–79%':'OLD FIB ZONE',chartColors.gold,'#e7c27020',end||start);
+   zone(levels.golden_low,levels.golden_high,'GOLDEN POCKET 61.8–65%',color,levels.direction==='SELL'?'#ed6a702a':'#30d59a2a',end||start);
+   zone(levels.ob_low,levels.ob_high,'M15 ORDER BLOCK',color,'#30d59a25',anchor(levels.ob_time)||start);
+   zone(levels.fvg_low,levels.fvg_high,'M15 FVG',chartColors.blue,'#72a5ff20',anchor(levels.fvg_time)||start);
+   zone(levels.confluence_low,levels.confluence_high,'OLD OB / FVG',chartColors.green,'#30d59a25',start);
+   line(levels.bos_price,'M15 BOS',chartColors.purple,anchor(levels.bos_time));
+   line(levels.sweep_price,'LIQUIDITY SWEEP',chartColors.gold,anchor(levels.sweep_time));
    for(const [key,price] of Object.entries(levels)){
      if(!key.startsWith('fib_'))continue;
      const ratio=Number(key.slice(4));
-     if(finite(ratio))line(price,'FIB '+(ratio*100).toFixed(1)+'%',ratio>=.5&&ratio<=.618?chartColors.gold:chartColors.muted,start);
+     if(finite(ratio))line(price,'FIB '+((hybrid&&ratio<0?1-ratio:ratio)*100).toFixed(1)+'%',ratio>=.618&&ratio<=.79?chartColors.gold:chartColors.muted,end||start);
    }
  }
  if(p.strategy==='snr'){
@@ -293,6 +302,7 @@ function draw(p,L){
  const marks=history.filter(h=>times.has(h.time)).map(h=>({time:h.time,position:h.side==='BUY'?'belowBar':'aboveBar',color:h.side==='BUY'?chartColors.green:chartColors.red,shape:h.side==='BUY'?'arrowUp':'arrowDown',text:h.side}));
  if(p.strategy==='ict'&&anchor(levels.sweep_time)!==null)marks.push({time:levels.sweep_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'SWEEP'});
  if(p.strategy==='ict')for(const [key,label,color] of [['mss_time','MSS',chartColors.purple],['fvg_time','FVG',chartColors.blue],['retest_time','RETEST',chartColors.gold]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
+ if(p.strategy==='fibonacci')for(const [key,label,color] of [['bos_time','BOS',chartColors.purple],['sweep_time','SWEEP',chartColors.gold],['retest_time','OTE RETEST',chartColors.green]])if(anchor(levels[key])!==null)marks.push({time:levels[key],position:'inBar',color,shape:'circle',text:label});
  if(p.strategy==='classic'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(p.strategy==='trendline'&&anchor(levels.breakout_time)!==null)marks.push({time:levels.breakout_time,position:'inBar',color:chartColors.gold,shape:'circle',text:'BREAK'});
  if(confirmed&&!historical&&times.has(st.candle_open)&&!history.some(x=>x.time===st.candle_open&&x.side===side))marks.push({time:st.candle_open,position:side==='BUY'?'belowBar':'aboveBar',color:side==='BUY'?chartColors.green:chartColors.red,shape:side==='BUY'?'arrowUp':'arrowDown',text:side});
