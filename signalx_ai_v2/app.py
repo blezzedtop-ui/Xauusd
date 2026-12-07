@@ -1982,7 +1982,7 @@ async def coinbase_live_worker():
 
 
 LIVE_PRICE_LEVELS={"entry","sl","tp1","tp2","tp3","ema20","ema50","ema200","support","resistance","sweep_price","mss","fvg_low","fvg_high","ob_low","ob_high","ote_low","ote_high","confluence_low","confluence_high","trendline_now","breakout_level","swing_start","swing_end"}
-LIVE_ZONE_PAIRS=(("fvg_low","fvg_high"),("ob_low","ob_high"),("ote_low","ote_high"),("confluence_low","confluence_high"),("support","resistance"))
+LIVE_ZONE_PAIRS=(("fvg_low","fvg_high"),("ob_low","ob_high"),("ote_low","ote_high"),("confluence_low","confluence_high"))
 
 def live_preview(symbol,price,stamp):
     # Local arithmetic only. No LLM call, REST market request, trade, or signal mutation.
