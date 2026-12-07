@@ -108,6 +108,11 @@ LOCK = asyncio.Lock()
 TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
 TF_CACHE = {}
 TRENDLINE_HISTORY_LIMIT=5000
+ANALYSIS_HISTORY_TARGETS={"M1":2000,"M5":5000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000}
+HISTORY_ARCHIVE={}
+HISTORY_BACKFILL_RETRY={}
+HISTORY_BACKFILL_NEXT=0.0
+HISTORY_ARCHIVE_NEXT_SAVE=0.0
 TRENDLINE_HISTORY_RETRY={}
 BASE_CACHE = {}
 MARKET_RETRY_UNTIL=0.0
@@ -226,6 +231,10 @@ def init_store():
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_auth_guard (id integer PRIMARY KEY, failures integer NOT NULL, window_start double precision NOT NULL, blocked_until double precision NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_sessions (digest text PRIMARY KEY, expires double precision NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS signalx_v3_research (symbol text PRIMARY KEY, payload jsonb NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_history_archive (symbol text NOT NULL, frame text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY(symbol,frame))")
+        for symbol,frame,payload in conn.execute("SELECT symbol,frame,payload FROM signalx_history_archive"):
+            if symbol in STATES and frame in ANALYSIS_HISTORY_TARGETS and isinstance(payload,dict) and isinstance(payload.get("bars"),list):
+                HISTORY_ARCHIVE[(symbol,frame)]=payload["bars"][-ANALYSIS_HISTORY_TARGETS[frame]:]
         for symbol,payload in conn.execute("SELECT symbol,payload FROM signalx_v3_research"):
             if symbol in STATES and isinstance(payload,dict):RESEARCH_RESULTS[symbol]=payload
         auto=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=3").fetchone()
@@ -604,7 +613,10 @@ async def twelve_candles(client, symbol):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
     previous=BASE_CACHE.get(symbol)
     previous_rows=previous[1] if previous else []
-    incremental=len(previous_rows)>=4900 and 0<=time.time()-previous_rows[-1][0]<120*300
+    archive=HISTORY_ARCHIVE.get((symbol,"M5"),[])
+    if archive:
+        previous_rows=merge_trendline_history(archive,previous_rows,5000) if previous_rows else archive
+    incremental=len(previous_rows)>=100 and 0<=time.time()-previous_rows[-1][0]<120*300
     r = await twelve_history(client,{
         "symbol": symbol, "interval": "5min", "outputsize": 128 if incremental else 5000, "timezone": "UTC", "apikey": MARKET})
     d = r.json()
@@ -625,7 +637,9 @@ async def twelve_candles(client, symbol):
     if len(out) < 100:
         raise ValueError("Not enough closed market candles")
     if incremental and out[-1][0]<previous_rows[-1][0]:return previous_rows
-    return merge_trendline_history(previous_rows,out,5000) if incremental else out[-5000:]
+    result=merge_trendline_history(previous_rows,out,5000)
+    HISTORY_ARCHIVE[(symbol,"M5")]=result
+    return result
 
 def aggregate(rows, sec):
     groups = {}
@@ -653,7 +667,7 @@ def trend_context(frame):
     if frame=="W1":return ("W1","MN1")
     return ("MN1","MN1")
 
-async def native_bars(client,symbol,frame,limit=400):
+async def native_bars(client,symbol,frame,limit=400,history_end=None):
     if symbol not in STATES:raise ValueError("Unsupported symbol")
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
@@ -661,9 +675,14 @@ async def native_bars(client,symbol,frame,limit=400):
     bucket=int(now)//max(60,min(seconds,3600 if seconds>=86400 else seconds))
     key=(symbol,frame) if limit==400 else (symbol,frame,limit)
     old=TF_CACHE.get(key)
-    if old and old[0]==bucket:return old[1:]
-    incremental=bool(old and len(old[1])>=max(128,limit-2) and 0<=now-old[2]<120*seconds)
-    resp=await twelve_history(client,{"symbol":symbol,"interval":interval,"outputsize":128 if incremental else limit,"timezone":"UTC","apikey":MARKET})
+    if history_end is None and old and old[0]==bucket:return old[1:]
+    archive=HISTORY_ARCHIVE.get((symbol,frame),[]) if limit==ANALYSIS_HISTORY_TARGETS.get(frame) else []
+    previous=old[1] if old else []
+    if archive:previous=merge_trendline_history(archive,previous,limit) if previous else archive
+    incremental=bool(history_end is None and len(previous)>=100 and 0<=now-previous[-1][0]<120*seconds)
+    params={"symbol":symbol,"interval":interval,"outputsize":128 if incremental else limit,"timezone":"UTC","apikey":MARKET}
+    if history_end is not None:params["end_date"]=history_end
+    resp=await twelve_history(client,params)
     data=resp.json()
     if resp.status_code!=200 or not isinstance(data.get("values"),list):
         print("MARKET_HISTORY "+symbol+" "+frame+" HTTP="+str(resp.status_code)+" code="+str(data.get("code","unknown"))[:12],flush=True)
@@ -697,9 +716,11 @@ async def native_bars(client,symbol,frame,limit=400):
     ordered=[by_time[t] for t in sorted(by_time)]
     if len(ordered)<24:raise ValueError("Not enough closed timeframe candles")
     rows=[x[0] for x in ordered];close_ts=ordered[-1][1]
-    if incremental:
-        if close_ts<old[2]:return old[1:]
-        rows=merge_trendline_history(old[1],rows,limit)
+    if history_end is not None:return rows,close_ts
+    if previous and rows[-1][0]<previous[-1][0]:
+        return old[1:] if old else (previous,previous[-1][0]+seconds)
+    rows=merge_trendline_history(previous,rows,limit)
+    if limit==ANALYSIS_HISTORY_TARGETS.get(frame):HISTORY_ARCHIVE[(symbol,frame)]=rows
     TF_CACHE[key]=(bucket,rows,close_ts)
     return rows,close_ts
 
@@ -713,7 +734,7 @@ async def timeframe_data(client,symbol,base,frames):
         if frame=="M5":continue
         seconds=TIMEFRAMES[frame][1]
         # Shared history, large enough for every strategy; no duplicate strategy requests.
-        target={"M1":2000,"M15":3000,"M30":3000,"H1":3000,"H4":3000,"D1":2000}.get(frame,400)
+        target=ANALYSIS_HISTORY_TARGETS.get(frame,400)
         agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
         if len(agg)>=target:
             tf[frame]=agg[-target:];ends[frame]=agg[-1][0]+seconds
@@ -1443,6 +1464,9 @@ async def tick(symbol):
                     shared=TF_CACHE.get((symbol,"M5",5000 if symbol=="XAU/USD" else 2000))
                     if shared and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
                     else:rows=await candles(client,symbol)
+                    archive=HISTORY_ARCHIVE.get((symbol,"M5"),[])
+                    rows=merge_trendline_history(archive,rows,5000)
+                    HISTORY_ARCHIVE[(symbol,"M5")]=rows
                     BASE_CACHE[symbol]=(base_bucket,rows)
                 STATE["market_source"]="Twelve Data"
                 if paused:
@@ -1822,6 +1846,63 @@ async def run_all_free_probes_once():
         if isinstance(result,BaseException):print("BATCH_MODEL_ERROR "+type(result).__name__,flush=True)
     print("BATCH_MODEL_END "+nonce,flush=True)
 
+def history_archive_save(items):
+    if not items:return
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        for (symbol,frame),rows in items.items():
+            conn.execute("INSERT INTO signalx_history_archive (symbol,frame,payload) VALUES (%s,%s,%s::jsonb) ON CONFLICT(symbol,frame) DO UPDATE SET payload=excluded.payload",(symbol,frame,json.dumps({"bars":rows},allow_nan=False)))
+
+def historical_page_end(rows,frame):
+    # Request an overlap with the oldest retained confirmed bar. No invented candles.
+    seconds=TIMEFRAMES[frame][1]
+    boundary=dt.datetime.fromtimestamp(rows[0][0]+2*seconds,dt.timezone.utc)
+    return boundary.strftime("%Y-%m-%d" if frame=="D1" else "%Y-%m-%dT%H:%M:%S")
+
+def merge_older_page(current,page,limit):
+    if not current or not page or page[0][0]>=current[0][0]:return current
+    if not ({b[0] for b in current}&{b[0] for b in page}):return current
+    # Prefer current provider observations on overlaps, preserve original timestamps.
+    return merge_trendline_history(page,current,limit)
+
+async def history_backfill_step():
+    global HISTORY_BACKFILL_NEXT,HISTORY_ARCHIVE_NEXT_SAVE
+    if not STORE_OK or not READY:return
+    now=time.monotonic()
+    if now>=HISTORY_ARCHIVE_NEXT_SAVE and HISTORY_ARCHIVE:
+        HISTORY_ARCHIVE_NEXT_SAVE=now+900
+        try:await asyncio.to_thread(history_archive_save,dict(HISTORY_ARCHIVE))
+        except Exception as exc:print("HISTORY_ARCHIVE_SAVE "+type(exc).__name__,flush=True)
+    # At most one older-page request per 120 seconds, only with spare time.
+    # Normal M1 analysis, market rate limit and 429 cooldown take precedence.
+    if now<HISTORY_BACKFILL_NEXT or now<MARKET_RETRY_UNTIL or MARKET_REQUEST_LOCK.locked() or time.time()%60>32:return
+    candidates=[(symbol,frame,rows,ANALYSIS_HISTORY_TARGETS[frame]) for (symbol,frame),rows in HISTORY_ARCHIVE.items()
+                if analysis_enabled(symbol) and len(rows)>=24 and len(rows)<ANALYSIS_HISTORY_TARGETS[frame] and now>=HISTORY_BACKFILL_RETRY.get((symbol,frame),0)]
+    if not candidates:return
+    symbol,frame,rows,target=max(candidates,key=lambda x:1-len(x[2])/x[3])
+    key=(symbol,frame)
+    HISTORY_BACKFILL_NEXT=now+120
+    HISTORY_BACKFILL_RETRY[key]=now+600
+    try:
+        end=historical_page_end(rows,frame)
+        async with httpx.AsyncClient(timeout=15) as client:
+            page,_=await asyncio.wait_for(native_bars(client,symbol,frame,5000,history_end=end),timeout=22)
+        current=HISTORY_ARCHIVE.get(key,rows)
+        combined=merge_older_page(current,page,target)
+        if len(combined)>len(current):
+            HISTORY_ARCHIVE[key]=combined
+            if frame=="M5":
+                old=BASE_CACHE.get(symbol)
+                if old:BASE_CACHE[symbol]=(old[0],merge_trendline_history(combined,old[1],target))
+            else:
+                cache_key=(symbol,frame,target);old=TF_CACHE.get(cache_key)
+                if old:TF_CACHE[cache_key]=(old[0],merge_trendline_history(combined,old[1],target),old[2])
+            HISTORY_BACKFILL_RETRY[key]=now+120
+        else:HISTORY_BACKFILL_RETRY[key]=now+1800
+        await asyncio.to_thread(history_archive_save,{key:HISTORY_ARCHIVE.get(key,current)})
+        print("HISTORY_BACKFILL "+json.dumps({"symbol":symbol,"frame":frame,"before":len(current),"after":len(combined),"target":target},separators=(",",":")),flush=True)
+    except Exception as exc:
+        print("HISTORY_BACKFILL "+symbol+" "+frame+" "+type(exc).__name__,flush=True)
+
 async def worker():
     async with LOCK:
         if any(analysis_controls().values()):
@@ -1835,6 +1916,7 @@ async def worker():
         if READY and STORE_OK:
             for symbol in SYMBOLS:
                 await tick(symbol)
+            await history_backfill_step()
         if EXPLABS:
             async with httpx.AsyncClient(timeout=12) as client:
                 await refresh_free_quota(client)
