@@ -904,3 +904,23 @@ print("Eight independent fixed 0.01 lot paper entries, mixed directions, duplica
 assert "ICT_NEWS_CACHE" not in app_text and "CLEAR news" not in app_text
 assert "technical_only_no_news_v1" in app_text
 print("News-independent technical signals: no calendar request or approval gate.")
+
+# Independent AI signal review: a WAIT rule does not skip the model, but a
+# trade still needs an observed plan, independent consensus and no conflict.
+review_ns={"math":math}
+review_names={"strategy_consensus","choose_independent_ai_signal","independent_ai_plans","confirmed_pivots","trend_unit"}
+review_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in review_names]
+exec(compile(ast.Module(body=review_nodes,type_ignores=[]),"independent_review","exec"),review_ns)
+pick=review_ns["choose_independent_ai_signal"]
+proposal={"candidate":"WAIT","independent_plans":{"BUY":{"entry":100,"sl":95,"tp1":105,"tp2":110}}}
+assert pick("ict",proposal,["BUY"]*3,3)=="BUY"
+assert pick("ict",proposal,["BUY"]*2,3) is None
+assert pick("ict",proposal,["BUY"]*3+["SELL"],4) is None
+assert pick("ict",proposal,["SELL"]*3,3) is None
+assert pick("ict",{"candidate":"SELL","independent_plans":proposal["independent_plans"]},["BUY"]*3,3) is None
+assert review_ns["independent_ai_plans"]({}, {})=={}
+assert "selected=actionable" not in app_text
+assert 'setup["technical_candidate"]=setup.get("candidate","WAIT")' in app_text
+assert 'setup["signal_origin"]="AI_INDEPENDENT"' in app_text
+assert 'view["ai_review"]' in app_text
+print("Independent M5 AI review: WAIT included, consensus and observed-plan safety passed.")
