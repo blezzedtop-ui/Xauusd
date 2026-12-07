@@ -905,7 +905,12 @@ def technical_momentum(data):
     ind=technical_indicators(data)
     if not ind:return {}
     cl=[x["close"] for x in data]
-    mac=[technical_ema(cl[:i],12)-technical_ema(cl[:i],26) for i in range(26,len(cl)+1)]
+    # Incremental EMA is algebraically identical to the prefix implementation.
+    fast=sum(cl[:12])/12;slow=sum(cl[:26])/26;mac=[]
+    for i in range(12,len(cl)):
+        fast+=(cl[i]-fast)*2/13
+        if i>=26:slow+=(cl[i]-slow)*2/27
+        if i>=25:mac.append(fast-slow)
     sig=technical_ema(mac,9)
     tr=plus=minus=0
     for i,(a,b) in enumerate(zip(data,data[1:])):
@@ -926,7 +931,7 @@ def technical_chart_context(rows,frame):
     data=candles(rows,400);ctx={"frame":frame,"series":{},"zones":[],"squeezes":[],"events":[],"momentum":[]}
     if len(data)<20:return ctx
     cl=[x["close"] for x in data]
-    ctx.update(technical_channels(data),technical_momentum(data))
+    ctx.update(technical_channels(data));ctx.update(technical_momentum(data))
     ctx.update({f"ema{n}":technical_ema(cl,n) for n in (20,50,200)})
     widths=[];run=None
     series={k:[] for k in ("bb_upper","bb_mid","bb_lower","dc_high","dc_low")}
