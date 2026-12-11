@@ -16,6 +16,92 @@ Savdo signali yoki trading funksiyalarini bajarmang. Faqat oddiy matn bilan javo
 FALLBACK = "Kechirasiz, AI yordamchi hozir javob bera olmayapti. Iltimos, biroz keyin qayta yozing."
 RU_FALLBACK = "Извините, AI-помощник временно недоступен. Попробуйте написать немного позже."
 
+# EXPRINTUZ index.html services/invitations snapshot, verified in source 2026-12-11.
+# unit prices in UZS; None upper means "from", not an exact quote.
+import json
+PRICES = {
+    "photo8": ("3×4 foto — 8 dona to‘plam", 15000, 15000),
+    "photo16": ("3×4 foto — 16 dona to‘plam", 20000, 20000),
+    "copy": ("Kopiya — oddiy tarif", 1000, 1000),
+    "copy_bulk": ("Kopiya — ko‘p miqdor tarifi (operator tasdig‘i kerak)", 600, 600),
+    "print": ("Raspechatka", 600, 600),
+    "lam_a4": ("A4 laminatsiya", 5000, 5000),
+    "lam_a3": ("A3 laminatsiya", 10000, 10000),
+    "hardcover": ("Qattiq pereplyot", 45000, 60000),
+    "scan_a4": ("A4 skaner", 2000, 2000),
+    "scan_a3": ("A3 skaner", 5000, 5000),
+    "a4_300": ("A4 glyansiviy 300g", 6000, 6000),
+    "a4_160": ("A4 glyansiviy 160g", 4000, 4000),
+    "a3_plain": ("A3 oddiy", 5000, 5000),
+    "a3_gloss": ("A3 glyansiviy 300g", 15000, 15000),
+    "a2_plain": ("A2 oddiy", 10000, 15000),
+    "a2_gloss": ("A2 glyansiviy", 35000, 35000),
+    "a1_plain": ("A1 oddiy", 15000, 20000),
+    "a1_gloss": ("A1 glyansiviy", 75000, 75000),
+    "a1_vatman": ("A1 vatman", 25000, 25000),
+    "referat": ("Referat — 1 varoq", 1500, None),
+    "mygov": ("May.gov.uz xizmati", 15000, 15000),
+}
+for n in range(1, 25):
+    label, low, high = (
+        ("Classic", 1000, 1000) if n <= 6 else
+        ("Premium", 20000, 20000) if n <= 12 else
+        ("Elegant", 5000, 10000) if n <= 17 else
+        ("Royal", 15000, 15000) if n <= 19 else
+        ("Luxury", 450000, 450000)
+    )
+    PRICES["invite" + str(n)] = (f"Taklifnoma {n} — {label}", low, high)
+
+PRICE_RULES = """
+Rasmiy narx manbasi: https://exprintuz.netlify.app (GitHub index.html nusxasi).
+Telefon +998 95 024 00 45, Telegram @exprintuz.
+Vizitka, flayer, banner va dizayn: kelishiladi; konstovarlar narxi ko‘rsatilmagan.
+Taklifnoma umumiy kartasida 1000–25000 so‘m, lekin katalogning 20–24 modellari 450000 so‘m.
+Model tanlanmaganda aniqlashtiring; model tanlanganda katalog narxini ishlating.
+Kopiya uchun ko‘p miqdor chegarasi ko‘rsatilmagan: oddiy tarifni hisoblang va ko‘p miqdor 600 so‘m/dona operator tasdig‘iga bog‘liqligini ayting. Agar mijoz ko‘p miqdor tarifini so‘rasa, copy_bulk shartli hisobini bering.
+Foto narxi to‘plam uchun: 8 yoki 16 dona. Boshqa son uchun to‘plamlar sonini mijozdan aniqlashtiring. O‘zboshimchalik bilan chegirma, yetkazish, rangli bosma yoki boshqa tarif qo‘shmang.
+Javob faqat JSON obyekt bo‘lsin: {"reply":"mijoz tilidagi qisqa izoh yoki aniqlashtiruvchi savol","items":[{"id":"narx ID","qty":1}]}. 
+Narx yoki hisob so‘ralsa faqat quyidagi IDlardan foydalaning; miqdor aniq bo‘lmasa, aniqlashtiring. Narxni reply matniga yozmang, server hisoblaydi. Narx so‘ralmagan oddiy suhbatda items bo‘sh. Qty foto uchun to‘plam soni, referat uchun varoq soni, boshqa xizmatlarda dona soni. Har bir xizmatga alohida item. Agar mijoz avvalgi miqdorni o‘zgartirsa, suhbat kontekstini hisobga olib to‘liq yangi savatni qaytaring. Miqdor butun musbat son bo‘lsin. Kelishiladigan narxlarni hisobga kiritmang, ularning narxi tasdiqlanmaganini ayting. Hisob faqat baholash, buyurtma yoki to‘lov tasdiqlanmaydi.
+"""
+PRICE_PROMPT = PRICE_RULES + "\nID katalogi:\n" + json.dumps(PRICES, ensure_ascii=False)
+
+def format_quote(raw, russian=False):
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    obj = json.loads(raw)
+    if not isinstance(obj, dict) or not isinstance(obj.get("reply"), str):
+        raise ValueError("bad reply")
+    items = obj.get("items")
+    if not isinstance(items, list) or len(items) > 20:
+        raise ValueError("bad items")
+    reply = obj["reply"].strip()[:1200]
+    if not items:
+        return reply
+    fmt = lambda v: f"{v:,}".replace(",", " ")
+    money = "сум" if russian else "so‘m"
+    lower = 0
+    upper = 0
+    rows = []
+    conditional = False
+    for it in items:
+        if not isinstance(it, dict) or it.get("id") not in PRICES or type(it.get("qty")) is not int or not 1 <= it["qty"] <= 100000:
+            raise ValueError("bad quote item")
+        label, lo, hi = PRICES[it["id"]]
+        q = it["qty"]
+        lower += q * lo
+        upper = None if upper is None or hi is None else upper + q * hi
+        def amount(a, b):
+            return (("от " if russian else "") + fmt(a) + ("" if russian else " dan")) if b is None else fmt(a) if a == b else f"{fmt(a)}–{fmt(b)}"
+        rows.append(f"• {label}: {q} × {amount(lo, hi)} = {amount(q * lo, None if hi is None else q * hi)} {money}")
+        conditional |= it["id"] == "copy_bulk"
+    total = (("от " if russian else "") + fmt(lower) + ("" if russian else " dan")) if upper is None else fmt(lower) if lower == upper else f"{fmt(lower)}–{fmt(upper)}"
+    lines = [reply, *rows, ("Итого: " if russian else "Jami: ") + total + " " + money]
+    if conditional:
+        lines.append("Оптовый тариф требует подтверждения." if russian else "Ko‘p miqdor tarifi operator tasdig‘iga bog‘liq.")
+    lines.append("Расчёт предварительный; детали уточняются при заказе." if russian else "Hisob dastlabki; buyurtma tafsilotlari kelishiladi.")
+    return "\n".join(x for x in lines if x)
+
 async def customer_bot(answer):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if os.getenv("SHOKHPRINT_BOT_ENABLED", "").lower() not in ("1", "true", "yes") or not token:
@@ -107,9 +193,11 @@ async def customer_bot(answer):
                     else:
                         previous = history.get(key, (0, []))
                         turns = previous[1] if time.time() - previous[0] < 1800 else []
-                        messages = [{"role": "system", "content": SYSTEM + "\nTasdiqlangan biznes ma'lumotlari:\n" + (business or "Hozircha kiritilmagan.")}, *turns, {"role": "user", "content": text}]
+                        messages = [{"role": "system", "content": SYSTEM + "\n" + PRICE_PROMPT + "\nTasdiqlangan biznes ma'lumotlari:\n" + (business or "Hozircha kiritilmagan.")}, *turns, {"role": "user", "content": text}]
                         try:
                             reply = await asyncio.wait_for(answer(messages), timeout=28)
+                            if isinstance(reply, str) and reply.strip():
+                                reply = format_quote(reply, russian)
                         except Exception:
                             reply = None
                         if isinstance(reply, str) and reply.strip():
