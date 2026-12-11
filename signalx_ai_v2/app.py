@@ -2780,6 +2780,32 @@ def live_preview(symbol,price,stamp):
         output[key]={"timeframe":setup.get("timeframe"),"candle_close":setup.get("candle_close"),"nearest":nearest,"level":values[nearest],"distance":round(price-values[nearest],4),"inside_zones":zones,"provisional":True}
     return output
 
+from shokhprint_bot import customer_bot
+
+async def shokhprint_answer(messages):
+    if not EXPLABS or not AI_SETTINGS["free"] or EXPLABS_RETRY_UNTIL > time.time():
+        return None
+    async with httpx.AsyncClient(timeout=10) as client:
+        await refresh_catalog(client)
+        pool = [m for m in unique_free() if m.endswith(":free") and COOLDOWN.get(m, 0) <= time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions", "gemini-decision-1")]
+        pool.sort(key=lambda m: ("reason" in m.lower() or "deepseek" in m.lower(), m))
+        reserve = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8192
+        for model in pool[:2]:
+            q = await refresh_free_quota(client, force=True)
+            if not q.get("available") or q.get("remaining", 0) < reserve:
+                return None
+            try:
+                r = await client.post("https://api.experientiallabs.ai/v1/chat/completions", headers={"Authorization": "Bearer " + EXPLABS}, json={"model": model, "messages": messages, "max_tokens": 600}, timeout=8)
+                if r.status_code in (401, 402, 403, 429):
+                    return None
+                if r.status_code == 200:
+                    answer = r.json()["choices"][0]["message"]["content"]
+                    if isinstance(answer, str) and answer.strip():
+                        return answer
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                continue
+    return None
+
 @asynccontextmanager
 async def lifespan(app):
     try:
@@ -2796,12 +2822,13 @@ async def lifespan(app):
     live_task=asyncio.create_task(live_quote_worker())
     live_health_task=asyncio.create_task(live_health_worker())
     diagnostic_task=asyncio.create_task(diagnostic_worker())
+    customer_task=asyncio.create_task(customer_bot(shokhprint_answer))
     try:
         yield
     finally:
-        task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel()
+        task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel();customer_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,live_task,live_health_task,diagnostic_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        await asyncio.gather(task,live_task,live_health_task,diagnostic_task,customer_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
