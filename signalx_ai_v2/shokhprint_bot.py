@@ -63,11 +63,20 @@ Taklifnoma umumiy kartasida 1000–25000 so‘m, lekin katalogning 20–24 model
 Taklifnoma modeli tanlanmagan bo‘lsa, qisqa narx variantlarini ko‘rsating; tanlangan bo‘lsa, katalog narxini ishlating.
 Kopiya uchun ko‘p miqdor chegarasi ko‘rsatilmagan: oddiy tarifni hisoblang va ko‘p miqdor tarifi operator tasdig‘iga bog‘liqligini ayting. Agar mijoz ko‘p miqdor tarifini so‘rasa, copy_bulk shartli hisobini bering.
 Foto narxi to‘plam uchun: 8 yoki 16 dona. Miqdor aytilmasa ikkala variantni options orqali ko‘rsating. Boshqa son uchun to‘plamlarni aniqlashtiring. O‘zboshimchalik bilan chegirma, yetkazish, rangli bosma yoki boshqa tarif qo‘shmang.
-Kitobcha qilib tikish, tikib berish, tikish, oddiy pereplyot, broshyura tikish, переплёт yoki брошюровка so‘rovlari uchun bind_a5=5000, bind_a4=10000, bind_a3=15000 so‘m har bitta kitob uchun. Qattiq/твёрдый pereplyot aniq so‘ralsa hardcover alohida 45000–60000. Format aytilmasa options=["bind_a5","bind_a4","bind_a3"] bilan narxlarni ko‘rsating, formatni taxmin qilmang. Format ma’lum, kitob soni aytilmagan bo‘lsa 1 ta uchun hisoblang. Faqat tikish so‘ralsa bosmani qo‘shmang; mijoz chop etish va tikishni birga so‘rasa, tegishli bosma xizmatini bet/dona soniga, pereplyotni kitob soniga ko‘paytirib jamlang. A4 oddiy raspechatka 600 so‘m/bet, A3 oddiy 5000 so‘m/dona; A5 bosma narxi tasdiqlanmagan, uni o‘ylab topmang. Bet sonini pereplyot soni deb olmang.
+Kitobcha qilib tikish, tikib berish, tikish, oddiy pereplyot, broshyura tikish, переплёт yoki брошюровка so‘rovlari uchun bind_a5=5000, bind_a4=10000, bind_a3=15000 so‘m har bitta kitob uchun. Qattiq/твёрдый pereplyot aniq so‘ralsa hardcover alohida 45000–60000. Format aytilmasa options=["bind_a5","bind_a4","bind_a3"] bilan narxlarni ko‘rsating, formatni taxmin qilmang. Format ma’lum, kitob soni aytilmagan bo‘lsa 1 ta uchun hisoblang. Faqat tikish so‘ralsa bosmani qo‘shmang; mijoz chop etish va tikishni birga so‘rasa, tegishli bosma xizmatini bet/dona soniga, pereplyotni kitob soniga ko‘paytirib jamlang. A4 oddiy raspechatka 600 so‘m/bet, A3 oddiy 5000 so‘m/dona; A5 kitobcha bosmasi quyidagi maxsus qoida bilan hisoblanadi. Bet sonini pereplyot soni deb olmang.
+A5 KITOBCHA BOSMA (egasining tasdiqlangan tarifi): bir A4 listga oldi-orqa 4 bet tushadi. 1–10 list uchun har biri 1000 so‘m, 11 va undan ko‘p list uchun hammasi 800 so‘mdan. Betlar 4 ga bo‘linmasa, yuqoriga yaxlitlanadi. Kitob A4 fayl bo‘lsa ham A5 kitobcha qilib chiqarish so‘ralsa shu qoida. A5 kitobcha bosmasi uchun oddiy print ID yoki alohida bind_a5 ID ishlatmang. Maxsus item: {"id":"a5_booklet","qty":100,"copies":1,"binding":true}, qty=bir kitobdagi asl betlar soni (AI listga aylantirmaydi), copies=kitoblar soni, aytilmasa 1, binding=odatda true, pereplyotsiz/tikmasdan/без переплёта deyilsa false. Mijoz list sonini aniq aytsa a5_sheets IDdan foydalaning: qty=bir kitobga list soni. Oldingi hisobdan keyin «pereplyotsizchi?» desa aynan oldingi bet/list va nusxa sonini saqlang, binding=false. Faqat tikish so‘ralsa bind_a5; A5 bosma so‘ralsa a5_booklet yoki a5_sheets. A5 bosma narxi umumiy so‘ralsa qisqa tariflarni ayting: 1–10 list 1000, 11+ list 800, pereplyot 5000. Bitta kitob: 100 bet=25 list, bosma 20000, pereplyot bilan 25000; 20 bet=5 list, bosma 5000, pereplyot bilan 10000. Bir nechta kitobda har bir kitobning listi alohida yaxlitlanadi, jami listlar soniga tarif qo‘llanadi. Hisobda binding alohida itemga takroran qo‘shilmasin.
 Javob faqat JSON obyekt bo‘lsin: {"reply":"qisqa izoh yoki bitta zarur savol; aniq hisobda bo‘sh bo‘lishi mumkin","items":[{"id":"narx ID","qty":1}],"options":["narx ID"]}. options faqat alternativ narxlar, ularni jamlamang. Aniq hisobda options bo‘sh. Narxlar yoki miqdor yetarli bo‘lsa ortiqcha savol bermang. 
-Narx yoki hisob so‘ralsa faqat quyidagi IDlardan foydalaning; bir dona narxi so‘ralganda qty=1; umumiy summa so‘ralib miqdor aniq bo‘lmasa, aniqlashtiring. Narxni reply matniga yozmang, server hisoblaydi. Narx so‘ralmagan oddiy suhbatda items bo‘sh. Qty foto uchun to‘plam soni, referat uchun varoq soni, boshqa xizmatlarda dona soni. Har bir xizmatga alohida item. Agar mijoz avvalgi miqdorni o‘zgartirsa, suhbat kontekstini hisobga olib to‘liq yangi savatni qaytaring. Miqdor butun musbat son bo‘lsin. Oddiy buyurtma narxi so‘ralganda bitta mahsulot/xizmat uchun hisob bering, faqat jami uchun zarur miqdor yetishmasa bir qisqa savol. Uzun izoh, qayta savol va har safar buyurtma tafsilotlarini kelishish haqidagi takroriy gapni yozmang. Kelishiladigan narxlarni hisobga kiritmang, ularning narxi tasdiqlanmaganini ayting. Hisob faqat baholash, buyurtma yoki to‘lov tasdiqlanmaydi.
+Narx yoki hisob so‘ralsa faqat katalog IDlari yoki maxsus a5_booklet/a5_sheets IDlaridan foydalaning; bir dona narxi so‘ralganda qty=1; umumiy summa so‘ralib miqdor aniq bo‘lmasa, aniqlashtiring. Hisoblangan narxni reply matniga yozmang, server hisoblaydi; faqat umumiy A5 tarifini so‘rashda tariflarni qisqa matnda berish mumkin. Narx so‘ralmagan oddiy suhbatda items bo‘sh. Qty foto uchun to‘plam soni, referat uchun varoq soni, boshqa xizmatlarda dona soni. Har bir xizmatga alohida item. Agar mijoz avvalgi miqdorni o‘zgartirsa, suhbat kontekstini hisobga olib to‘liq yangi savatni qaytaring. Miqdor butun musbat son bo‘lsin. Oddiy buyurtma narxi so‘ralganda bitta mahsulot/xizmat uchun hisob bering, faqat jami uchun zarur miqdor yetishmasa bir qisqa savol. Uzun izoh, qayta savol va har safar buyurtma tafsilotlarini kelishish haqidagi takroriy gapni yozmang. Kelishiladigan narxlarni hisobga kiritmang, ularning narxi tasdiqlanmaganini ayting. Hisob faqat baholash, buyurtma yoki to‘lov tasdiqlanmaydi.
 """
 PRICE_PROMPT = PRICE_RULES + "\nID katalogi:\n" + json.dumps(PRICES, ensure_ascii=False)
+
+def a5_booklet_cost(qty, copies=1, binding=True, sheets_input=False):
+    # Round each copy separately, then apply the order-wide sheet tariff.
+    if type(qty) is not int or not 1 <= qty <= 100000 or type(copies) is not int or not 1 <= copies <= 10000 or type(binding) is not bool:
+        raise ValueError("bad A5 booklet quantity")
+    sheets = (qty if sheets_input else (qty + 3) // 4) * copies
+    rate = 1000 if sheets <= 10 else 800
+    return sheets, rate, sheets * rate, 5000 * copies if binding else 0
 
 def format_quote(raw, russian=False):
     raw = raw.strip()
@@ -94,7 +103,24 @@ def format_quote(raw, russian=False):
     upper = 0
     rows = []
     conditional = False
+    a5_has_binding = any(isinstance(i, dict) and i.get("id") in ("a5_booklet", "a5_sheets") and i.get("binding", True) is True for i in items)
     for it in items:
+        if isinstance(it, dict) and it.get("id") in ("a5_booklet", "a5_sheets"):
+            copies = it.get("copies", 1)
+            qty = it.get("qty")
+            binding = it.get("binding", True)
+            sheets, rate, printing, bind = a5_booklet_cost(qty, copies, binding, it["id"] == "a5_sheets")
+            lower += printing + bind
+            upper = None if upper is None else upper + printing + bind
+            label = "Печать A5" if russian else "A5 bosma"
+            unit = "лист." if russian else "list"
+            rows.append(f"{label}: {fmt(sheets)} {unit} × {fmt(rate)} = {fmt(printing)} {money}")
+            if bind:
+                name = "Переплёт A5" if russian else "A5 pereplyot"
+                rows.append(f"{name}: {fmt(bind)} {money}" if copies == 1 else f"{name}: {copies} × 5 000 = {fmt(bind)} {money}")
+            continue
+        if a5_has_binding and isinstance(it, dict) and it.get("id") == "bind_a5":
+            continue
         if not isinstance(it, dict) or it.get("id") not in PRICES or type(it.get("qty")) is not int or not 1 <= it["qty"] <= 100000:
             raise ValueError("bad quote item")
         label, lo, hi = PRICES[it["id"]]
@@ -105,12 +131,24 @@ def format_quote(raw, russian=False):
         conditional |= it["id"] == "copy_bulk"
     total = (("от " if russian else "") + fmt(lower) + ("" if russian else " dan")) if upper is None else fmt(lower) if lower == upper else f"{fmt(lower)}–{fmt(upper)}"
     lines = [reply, *rows]
-    if len(items) > 1:
+    if len(rows) > 1:
         lines.append(("Итого: " if russian else "Jami: ") + total + " " + money)
     lines.extend(option_rows)
     if conditional:
         lines.append("Оптовый тариф требует подтверждения." if russian else "Ko‘p miqdor tarifi operator tasdig‘iga bog‘liq.")
     return "\n".join(x for x in lines if x)
+
+def quote_selftest():
+    assert a5_booklet_cost(20) == (5, 1000, 5000, 5000)
+    assert a5_booklet_cost(40) == (10, 1000, 10000, 5000)
+    assert a5_booklet_cost(41) == (11, 800, 8800, 5000)
+    assert a5_booklet_cost(100) == (25, 800, 20000, 5000)
+    assert a5_booklet_cost(100, binding=False) == (25, 800, 20000, 0)
+    assert a5_booklet_cost(21, 2) == (12, 800, 9600, 10000)
+    assert a5_booklet_cost(5, sheets_input=True) == (5, 1000, 5000, 5000)
+    assert "25 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100}]}))
+    assert "pereplyot" not in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100,"binding":False}]}))
+    assert "10 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":20}]}))
 
 async def customer_bot(answer):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
