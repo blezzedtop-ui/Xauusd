@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "SignalX AI",
+    "slug": "signalx-ai-mobile",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "bundleIdentifier": "com.signalxai.mobile",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.signalxai.mobile"
+    }
+  }
+}
