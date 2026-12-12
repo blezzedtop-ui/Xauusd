@@ -1,0 +1,3 @@
+# SignalX AI Mobile — initial WebView prototype
+
+Existing production site is loaded in a native Expo shell. No backend changes. This is not yet a native API-based rewrite. Install Node.js, then run `npm install`, `npx expo install --fix`, and `npx expo start --tunnel` in this directory. Scan the QR with a compatible Expo Go version. SDK 54 is a starting configuration and may need updating to match the current iOS Expo Go release. Test login, charts and navigation; external login redirects are blocked by the current origin policy and require explicit review. No build or live device test has been performed.
