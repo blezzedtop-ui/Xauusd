@@ -108,8 +108,13 @@ async function loadExperientialPanel(grid,force=false){
     const heading=node('b','Experiential Labs AI');
     const note=node('div',d.error||'Bepul modellar birinchi, pullik modellar faqat ruxsat bilan ishlaydi.','mini');
     const core=d.core_today;
-    const usage=node('div',core?'Bepul kunlik limit: '+Number(core.remaining_tokens).toLocaleString()+' / '+Number(core.limit_tokens).toLocaleString()+' token':'Free core: GPT-6 Luna · DeepSeek V4.1 Flash · Clef','mini');
-    panel.replaceChildren(heading,note,usage);
+    const tokenCount=v=>v==null||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString();
+    const names=Array.isArray(d.core_names)?d.core_names:[];
+    const usage=node('div',core?'Bepul kunlik limit: '+tokenCount(core.remaining_tokens)+' / '+tokenCount(core.limit_tokens)+' token':'Free core limiti tasdiqlanmagan','mini');
+    const coreList=node('div','Free core: '+(names.length?names.join(' · '):'API orqali tasdiqlanmagan'),'mini');
+    const updated=d.catalog_updated_at?new Date(d.catalog_updated_at).toLocaleString('uz-UZ',{timeZone:'Asia/Tashkent'}):'Hali olinmagan';
+    const catalogInfo=node('div','Katalog: '+updated+' · Toshkent vaqti · '+(d.catalog_refresh_seconds||300)/60+' daqiqada avtomatik tekshiruv'+(d.catalog_error?' · Xato: '+d.catalog_error:''),'mini');
+    panel.replaceChildren(heading,note,usage,coreList,catalogInfo);
     if(d.core_continue===true)panel.append(node('div','Free core pullik davom ettirishi yoqilgan. Experiential Credits sahifasida Keep going on credits funksiyasini o‘chiring. Faqat :free modellari ishlaydi.','mini'));
     for(const group of ['free','paid']){
       const rows=d.models?.[group]||[];
