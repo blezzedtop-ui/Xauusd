@@ -11,6 +11,10 @@ import httpx
 KEY = os.getenv("EXPLABS_API_KEY", "").strip() or os.getenv("EXPERIENTIAL_API_KEY", "").strip()
 BASE = "https://api.experientiallabs.ai"
 CORE = ("gpt-6-luna", "deepseek-v4.1-flash", "clef")
+CATALOG_TTL = 300
+_catalog_updated_at = None
+_catalog_error = ""
+_refresh_task = None
 enabled = {"free": True, "paid": False}
 selected = {"free": "", "paid": ""}
 _cache = []
@@ -54,18 +58,41 @@ async def _get(path):
         return response.json()
 
 async def catalog():
-    global _cache, _cache_at
+    global _cache, _cache_at, _catalog_updated_at, _catalog_error
     if not KEY:
         return []
     async with _lock:
-        if _cache and time.monotonic() - _cache_at < 300:
+        # Cache successful empty catalogs too; do not serve expired access grants.
+        if _catalog_updated_at is not None and time.monotonic() - _cache_at < CATALOG_TTL:
             return _cache
-        data = (await _get("/v1/models")).get("data")
-        if not isinstance(data, list):
-            raise RuntimeError("Invalid Experiential model list")
-        _cache = [m for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
-        _cache_at = time.monotonic()
-        return _cache
+        try:
+            payload = await _get("/v1/models")
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, list):
+                raise RuntimeError("Invalid Experiential model list")
+            unique = {}
+            for m in data:
+                if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip():
+                    unique[m["id"]] = m
+            _cache = list(unique.values())
+            _cache_at = time.monotonic()
+            _catalog_updated_at = datetime.now(timezone.utc).isoformat()
+            _catalog_error = ""
+            return _cache
+        except Exception as exc:
+            _catalog_error = safe_error(exc)
+            raise
+
+async def catalog_refresh_loop():
+    # Refresh actual grants in the background, even when the admin panel is closed.
+    # This is a read-only API call and never consumes completion credits.
+    while True:
+        try:
+            await catalog()
+        except Exception as exc:
+            log.warning("Experiential catalog refresh: %s", safe_error(exc))
+        await asyncio.sleep(CATALOG_TTL)
+
 
 async def core_status():
     data = (await _get("/api/v1/credits")).get("data") or {}
@@ -73,7 +100,7 @@ async def core_status():
 
 def groups(models, core):
     # Only explicit free aliases or verified Free-core models with continuation OFF.
-    core_ids = {m.get("slug") for m in core.get("models", []) if isinstance(m, dict)}
+    core_ids = {m.get("slug") for m in (core.get("models") or []) if isinstance(m, dict) and isinstance(m.get("slug"), str)}
     safe_core = core_ids if core.get("continue_on_credits") is False else set()
     ids = {m["id"] for m in models}
     free, paid = [], []
@@ -91,8 +118,9 @@ def _price(m, kind):
     direct = m.get(kind + "_cost_per_million_tokens_usd")
     if isinstance(direct, (int, float)) and not isinstance(direct, bool):
         return direct
-    val = (m.get("pricing") or {}).get(kind + "_nano_usd_per_million_tokens")
-    return val / 1_000_000_000 if isinstance(val, (int, float)) else None
+    pricing = m.get("pricing")
+    val = pricing.get(kind + "_nano_usd_per_million_tokens") if isinstance(pricing, dict) else None
+    return val / 1_000_000_000 if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0 else None
 
 async def snapshot():
     models, core, error = [], {}, ""
@@ -115,7 +143,11 @@ async def snapshot():
     by_id = {m["id"]: m for m in models}
     return {"configured": bool(KEY), "enabled": dict(enabled), "selected": dict(selected),
             "status": dict(_status), "error": error, "core_today": core.get("today"),
-            "core_continue": core.get("continue_on_credits"), "core_names": list(CORE),
+            "core_continue": core.get("continue_on_credits"),
+            "core_names": sorted({m["slug"] for m in (core.get("models") or [])
+                                  if isinstance(m, dict) and isinstance(m.get("slug"), str)}),
+            "catalog_updated_at": _catalog_updated_at, "catalog_error": _catalog_error,
+            "catalog_refresh_seconds": CATALOG_TTL,
             "models": {k: [{"id": i, "input": 0 if k == "free" else _price(by_id[i], "input"),
                             "output": 0 if k == "free" else _price(by_id[i], "output")}
                            for i in g[k]] for k in g}}
@@ -191,7 +223,11 @@ async def complete(group, prompt, max_tokens=2048):
         choices = groups(models, core)[group]
         model = selected[group]
         if model and model not in choices:
-            raise RuntimeError("Selected model is not eligible")
+            if group == "paid":
+                raise RuntimeError("Selected paid model is not eligible")
+            # A removed free alias must not block newly granted free models.
+            selected["free"] = ""
+            model = ""
         if group == "free":
             candidates = [model] if model else sorted(
                 choices, key=lambda i: (0 if i == "gpt-6-luna:free" else
@@ -237,8 +273,13 @@ async def complete(group, prompt, max_tokens=2048):
         raise
 
 async def startup_probe():
+    global _refresh_task
+    if not KEY:
+        return
+    if _refresh_task is None or _refresh_task.done():
+        _refresh_task = asyncio.create_task(catalog_refresh_loop())
     # One small free-only check, no market context or trading action.
-    if not KEY or not enabled["free"]:
+    if not enabled["free"]:
         return
     try:
         await complete("free", "Reply with just OK.", max_tokens=64)
