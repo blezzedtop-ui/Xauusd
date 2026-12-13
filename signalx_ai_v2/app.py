@@ -87,7 +87,9 @@ AUTO_SETTINGS = {"enabled":True,"strategies":{k:k not in ("ai_trade","master_tra
 SESSION_COOKIE="signalx_session"
 SESSION_SECONDS=7*86400
 READY = bool(EXPLABS and MARKET and DB)
-CATALOG = {"models": [], "updated": None, "error": None}
+CATALOG_REFRESH_SECONDS = 300
+CATALOG_RETRY_SECONDS = 30
+CATALOG = {"models": [], "updated": None, "error": None, "attempted": 0.0}
 CATALOG_LOCK = asyncio.Lock()
 ENGINE_VERSION = pro_strategy_engine.VERSION
 LIVE_TRENDLINE_VERSION = "smart-trendline-global-local-v5"
@@ -1176,13 +1178,21 @@ def text_model(row):
 
 async def refresh_catalog(client, force=False):
     async with CATALOG_LOCK:
-        if not force and CATALOG["updated"] and (not AI_SETTINGS["discovery"] or time.time()-CATALOG["updated"]<900):
-            return
+        now=time.time()
+        if not force:
+            if CATALOG["updated"] and not AI_SETTINGS["discovery"]:
+                return
+            if CATALOG["attempted"] and now-CATALOG["attempted"]<CATALOG_RETRY_SECONDS:
+                return
+            if not CATALOG["error"] and CATALOG["updated"] and now-CATALOG["updated"]<CATALOG_REFRESH_SECONDS:
+                return
         if not EXPLABS:return
+        CATALOG["attempted"]=now
         try:
             r=await client.get("https://api.experientiallabs.ai/v1/models",headers={"Authorization":"Bearer "+EXPLABS},timeout=15)
             r.raise_for_status()
-            rows=r.json().get("data")
+            payload=r.json()
+            rows=payload.get("data") if isinstance(payload,dict) else None
             if not isinstance(rows,list):raise ValueError("invalid catalog")
             found={}
             for row in rows:
@@ -1192,7 +1202,17 @@ async def refresh_catalog(client, force=False):
                 found[mid]={"id":mid,"label":str(row.get("name") or mid)[:160],"free":mid.endswith(":free"),"text":text_model(row)}
             CATALOG.update(models=sorted(found.values(),key=lambda x:x["id"]),updated=time.time(),error=None)
         except Exception as exc:
-            CATALOG["error"]="Catalog unavailable: "+type(exc).__name__
+            # Fail closed when current model grants cannot be verified.
+            status=exc.response.status_code if isinstance(exc,httpx.HTTPStatusError) else None
+            CATALOG.update(models=[],error="Catalog unavailable: "+("HTTP "+str(status) if status else type(exc).__name__))
+
+async def free_catalog_worker():
+    # Keep discovery independent of strategy scans and diagnostic queues.
+    while True:
+        if EXPLABS:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await refresh_catalog(client)
+        await asyncio.sleep(CATALOG_RETRY_SECONDS)
 
 def model_rank(state, mid, key):
     st=state.get("model_stats",{}).get(mid,{}).get(key,{})
@@ -2199,7 +2219,8 @@ def claim_explabs_probe(nonce):
 def explabs_probe_model():
     preferred=("gpt-6-luna","deepseek-v4.1-flash","clef")
     free=unique_free()
-    return next((m for slug in preferred for m in free if m.removesuffix(":free").split("/")[-1]==slug),None)
+    return next((m for slug in preferred for m in free if m.removesuffix(":free").split("/")[-1]==slug),
+                next((m for m in free if exp_model_key(m) not in ("gpt-6-luna-decisions","gemini-decision-1","clef")),None))
 
 async def run_explabs_probe_once():
     nonce=os.getenv("EXPLABS_PROBE_NONCE","").strip()
@@ -2819,6 +2840,7 @@ async def lifespan(app):
         try:await asyncio.to_thread(init_probe_history)
         except Exception:pass
     task=asyncio.create_task(worker())
+    catalog_task=asyncio.create_task(free_catalog_worker())
     live_task=asyncio.create_task(live_quote_worker())
     live_health_task=asyncio.create_task(live_health_worker())
     diagnostic_task=asyncio.create_task(diagnostic_worker())
@@ -2826,9 +2848,9 @@ async def lifespan(app):
     try:
         yield
     finally:
-        task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel();customer_task.cancel()
+        task.cancel();catalog_task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel();customer_task.cancel()
         for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,live_task,live_health_task,diagnostic_task,customer_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        await asyncio.gather(task,catalog_task,live_task,live_health_task,diagnostic_task,customer_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -3875,7 +3897,7 @@ async def request_diagnostic(body:DiagnosticRequest):
 @app.get("/api/models")
 async def model_catalog(symbol:str="XAU/USD"):
     if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
-    return JSONResponse({"settings":settings_view(),"models":[{**r,"diagnostics":diag_info("experiential",r["id"])} for r in experiential_model_rows(symbol)],"external_providers":[{**r,"diagnostics":diag_info(r["id"],r["model"])} for r in pro_pilot.providers()],"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+    return JSONResponse({"settings":settings_view(),"models":[{**r,"diagnostics":diag_info("experiential",r["id"])} for r in experiential_model_rows(symbol)],"external_providers":[{**r,"diagnostics":diag_info(r["id"],r["model"])} for r in pro_pilot.providers()],"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"refresh_seconds":CATALOG_REFRESH_SECONDS,"free_text_count":len(unique_free()),"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
 
 @app.get("/api/ai-settings")
 async def read_ai_settings():
