@@ -332,14 +332,18 @@ assert "max(3,math.ceil(answered*rate))" in app_text
 print("Smart AI Fallback V2 health, recovery, shared quota, sequential failover and strict consensus checks passed.")
 
 
-# Explicit probe can only select a known free core model; no credentials in logs.
-probe_node=next(n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name=="explabs_probe_model")
-probe_ns={"unique_free":lambda:["gpt-6-luna","vendor/gpt-6-luna:free"]}
-exec(compile(ast.Module(body=[probe_node],type_ignores=[]),"<probe>","exec"),probe_ns)
-# unique_free supplies only free catalog entries in production.
-probe_ns["unique_free"]=lambda:["vendor/gpt-6-luna:free"]
+# Explicit probe prefers core models and can fall back to eligible free text models.
+probe_nodes=[n for n in ast.parse(app_text).body if isinstance(n,ast.FunctionDef) and n.name in ("exp_model_key","explabs_probe_model")]
+probe_ns={"unique_free":lambda:[]}
+exec(compile(ast.Module(body=probe_nodes,type_ignores=[]),"<probe>","exec"),probe_ns)
+# unique_free supplies only eligible free text catalog entries in production.
+probe_ns["unique_free"]=lambda:["unrelated:free","vendor/gpt-6-luna:free"]
 assert probe_ns["explabs_probe_model"]()=="vendor/gpt-6-luna:free"
 probe_ns["unique_free"]=lambda:["unrelated:free"]
+assert probe_ns["explabs_probe_model"]()=="unrelated:free"
+probe_ns["unique_free"]=lambda:["vendor/gpt-6-luna-decisions:free","gemini-decision-1:free"]
+assert probe_ns["explabs_probe_model"]() is None
+probe_ns["unique_free"]=lambda:[]
 assert probe_ns["explabs_probe_model"]() is None
 print("Experiential one-shot probe selection check passed.")
 
