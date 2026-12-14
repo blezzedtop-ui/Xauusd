@@ -149,6 +149,7 @@ def quote_selftest():
     assert "25 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100}]}))
     assert "pereplyot" not in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100,"binding":False}]}))
     assert "10 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":20}]}))
+    asyncio.run(webhook_selftest())
 
 class CustomerWebhook:
     """Receive signed Telegram updates without a polling worker."""
@@ -262,7 +263,7 @@ class CustomerWebhook:
                     conn = await telegram("getBusinessConnection", {"business_connection_id": bid})
                     connections[bid] = (time.monotonic(), conn)
                 except Exception:
-                    return
+                    raise
             else:
                 conn = cached[1]
             if not conn.get("is_enabled") or not (conn.get("rights") or {}).get("can_reply", conn.get("can_reply", False)) or sender.get("id") == (conn.get("user") or {}).get("id"):
@@ -304,3 +305,49 @@ class CustomerWebhook:
             payload["text"] = ("AI yordamchi: " if not russian else "AI-помощник: ") + reply
         await telegram("sendMessage", payload)
         print("SHOKHPRINT_BOT: business reply sent" if bid else "SHOKHPRINT_BOT: direct reply sent", flush=True)
+
+
+async def webhook_selftest():
+    """Exercise registration, direct/Business delivery, and replay protection offline."""
+    from unittest.mock import patch
+    with patch.dict(os.environ, {
+        "TELEGRAM_BOT_TOKEN": "test-only-not-a-real-token",
+        "SHOKHPRINT_BOT_ENABLED": "true",
+        "SHOKHPRINT_BOT_USERNAME": "IAjavob_bot",
+        "SHOKHPRINT_WEBHOOK_BASE_URL": "https://example.invalid",
+    }):
+        async def answer(messages):
+            return '{"reply":"Salom","items":[]}'
+        bot = CustomerWebhook(answer)
+        calls = []
+        async def fake(client, method, payload):
+            calls.append((method, payload))
+            if method == "getMe":
+                return {"username": "IAjavob_bot"}
+            if method == "getWebhookInfo":
+                return {"url": bot.url, "pending_update_count": 0}
+            if method == "getBusinessConnection":
+                return {"is_enabled": True, "rights": {"can_reply": True}, "user": {"id": 900}}
+            return True
+        bot.telegram = fake
+        assert not bot.authorized("") and not bot.authorized("wrong")
+        assert bot.authorized(bot.secret)
+        await bot.register()
+        assert bot.ready
+        registration = next(payload for method, payload in calls if method == "setWebhook")
+        assert registration["secret_token"] == bot.secret
+        assert registration["drop_pending_updates"] is False
+        assert "business_message" in registration["allowed_updates"]
+        direct = {"update_id": 1, "message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/start"}}
+        await bot.handle(direct)
+        await bot.handle(direct)
+        sent = [p for m, p in calls if m == "sendMessage"]
+        assert len(sent) == 1 and "Shokh Print" in sent[0]["text"]
+        business = {"update_id": 2, "business_message": {"business_connection_id": "test", "chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "Salom"}}
+        await bot.handle(business)
+        sent = [p for m, p in calls if m == "sendMessage"]
+        assert len(sent) == 2 and sent[-1]["business_connection_id"] == "test"
+        assert sent[-1]["text"].startswith("AI yordamchi: ")
+        outgoing = {"update_id": 3, "business_message": {**business["business_message"], "from": {"id": 900}}}
+        await bot.handle(outgoing)
+        assert len([p for m, p in calls if m == "sendMessage"]) == 2
