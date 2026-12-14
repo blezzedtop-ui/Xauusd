@@ -2801,7 +2801,7 @@ def live_preview(symbol,price,stamp):
         output[key]={"timeframe":setup.get("timeframe"),"candle_close":setup.get("candle_close"),"nearest":nearest,"level":values[nearest],"distance":round(price-values[nearest],4),"inside_zones":zones,"provisional":True}
     return output
 
-from shokhprint_bot import customer_bot
+from shokhprint_bot import CustomerWebhook
 
 async def shokhprint_answer(messages):
     if not EXPLABS or not AI_SETTINGS["free"] or EXPLABS_RETRY_UNTIL > time.time():
@@ -2844,7 +2844,8 @@ async def lifespan(app):
     live_task=asyncio.create_task(live_quote_worker())
     live_health_task=asyncio.create_task(live_health_worker())
     diagnostic_task=asyncio.create_task(diagnostic_worker())
-    customer_task=asyncio.create_task(customer_bot(shokhprint_answer))
+    app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
+    customer_task=asyncio.create_task(app.state.customer_webhook.register())
     try:
         yield
     finally:
@@ -2863,6 +2864,12 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
+    # Only the exact Telegram POST route bypasses browser-session/Origin checks.
+    # The endpoint independently authenticates the Telegram secret header.
+    if path==CustomerWebhook.path and request.method=="POST":
+        response=await call_next(request)
+        response.headers["Cache-Control"]="no-store"
+        return response
     if request.method not in ("GET","HEAD","OPTIONS"):
         origin=request.headers.get("origin","")
         host=request.headers.get("host","")
@@ -2882,6 +2889,26 @@ async def private_site(request:Request,call_next):
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="same-origin"
     return response
+
+@app.post(CustomerWebhook.path)
+async def telegram_customer_webhook(request:Request):
+    bot=request.app.state.customer_webhook
+    if not bot.authorized(request.headers.get("X-Telegram-Bot-Api-Secret-Token","")):
+        raise HTTPException(403,"Forbidden")
+    if not bot.ready:
+        raise HTTPException(503,"Telegram webhook initializing")
+    try:
+        update=await request.json()
+        if not isinstance(update,dict) or type(update.get("update_id")) is not int:
+            raise ValueError("Invalid update")
+    except (ValueError,TypeError):
+        raise HTTPException(400,"Invalid Telegram update")
+    try:
+        await bot.handle(update)
+    except Exception as exc:
+        print("SHOKHPRINT_BOT: webhook processing retry ("+type(exc).__name__+")",flush=True)
+        raise HTTPException(503,"Telegram update temporarily unavailable")
+    return {"ok":True}
 
 @app.get("/login")
 def login_page():

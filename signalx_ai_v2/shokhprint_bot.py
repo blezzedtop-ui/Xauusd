@@ -149,124 +149,205 @@ def quote_selftest():
     assert "25 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100}]}))
     assert "pereplyot" not in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":100,"binding":False}]}))
     assert "10 000" in format_quote(json.dumps({"reply":"","items":[{"id":"a5_booklet","qty":20}]}))
+    asyncio.run(webhook_selftest())
 
-async def customer_bot(answer):
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if os.getenv("SHOKHPRINT_BOT_ENABLED", "").lower() not in ("1", "true", "yes") or not token:
-        return
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    base = "https://api.telegram.org/bot" + token + "/"
-    history = OrderedDict()
-    connections = {}
-    offset = None
-    started = time.time()
-    business = os.getenv("SHOKHPRINT_BUSINESS_INFO", "").strip()[:12000]
-    async with httpx.AsyncClient(timeout=40) as client:
-        async def telegram(method, payload):
-            r = await client.post(base + method, json=payload)
-            if r.status_code != 200:
-                raise RuntimeError("Telegram HTTP " + str(r.status_code))
-            data = r.json()
-            if not data.get("ok"):
-                raise RuntimeError("Telegram rejected request")
-            return data["result"]
-        try:
-            me = await telegram("getMe", {})
-            expected_username = os.getenv("SHOKHPRINT_BOT_USERNAME", "iajavob_bot").strip().lstrip("@").lower()
-            if me.get("username", "").lower() != expected_username:
-                print("SHOKHPRINT_BOT: unexpected username; disabled", flush=True)
-                return
-            webhook = await telegram("getWebhookInfo", {})
-            if webhook.get("url"):
-                print("SHOKHPRINT_BOT: existing webhook; disabled to avoid conflict", flush=True)
-                return
-        except Exception:
-            print("SHOKHPRINT_BOT: Telegram configuration unavailable", flush=True)
+class CustomerWebhook:
+    """Receive signed Telegram updates without a polling worker."""
+    path = "/api/telegram/iajavob"
+
+    def __init__(self, answer):
+        import hashlib
+        import hmac
+        self.answer = answer
+        self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.enabled = bool(self.token) and os.getenv("SHOKHPRINT_BOT_ENABLED", "").lower() in ("1", "true", "yes")
+        self.secret = hmac.new(self.token.encode(), b"signalx-iajavob-webhook-v1", hashlib.sha256).hexdigest() if self.token else ""
+        self.ready = False
+        self.history = OrderedDict()
+        self.connections = {}
+        self.completed = OrderedDict()
+        self.lock = asyncio.Lock()
+        self.business = os.getenv("SHOKHPRINT_BUSINESS_INFO", "").strip()[:12000]
+        self.url = os.getenv("SHOKHPRINT_WEBHOOK_BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/") + self.path
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    def authorized(self, supplied):
+        import hmac
+        return self.enabled and bool(supplied) and hmac.compare_digest(self.secret.encode(), supplied.encode())
+
+    async def telegram(self, client, method, payload):
+        r = await client.post("https://api.telegram.org/bot" + self.token + "/" + method, json=payload)
+        if r.status_code != 200:
+            raise RuntimeError("Telegram HTTP " + str(r.status_code))
+        data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError("Telegram rejected request")
+        return data["result"]
+
+    async def register(self):
+        if not self.enabled:
+            print("SHOKHPRINT_BOT: webhook disabled by configuration", flush=True)
             return
-        print("SHOKHPRINT_BOT: polling started", flush=True)
+        if not self.url.startswith("https://"):
+            print("SHOKHPRINT_BOT: webhook HTTPS URL missing", flush=True)
+            return
+        expected = os.getenv("SHOKHPRINT_BOT_USERNAME", "iajavob_bot").strip().lstrip("@").lower()
         while True:
             try:
-                payload = {"timeout": 25, "allowed_updates": ["message", "business_connection", "business_message"], "limit": 20}
-                if offset is not None:
-                    payload["offset"] = offset
-                updates = await telegram("getUpdates", payload)
-                for item in updates:
-                    offset = int(item["update_id"]) + 1
-                    connection = item.get("business_connection")
-                    if connection:
-                        connections.pop(connection["id"], None)
-                        for key in list(history):
-                            if key[0] == connection["id"]:
-                                history.pop(key, None)
-                        print("SHOKHPRINT_BOT: business connection updated", flush=True)
-                        continue
-                    m = item.get("business_message") or item.get("message") or {}
-                    chat = m.get("chat") or {}
-                    if chat.get("type") != "private" or (m.get("from") or {}).get("is_bot"):
-                        continue
-                    if float(m.get("date", 0)) < started - 120:
-                        continue
-                    cid = chat["id"]
-                    bid = m.get("business_connection_id") if "business_message" in item else None
-                    if "business_message" in item and not bid:
-                        continue
-                    if bid:
-                        sender = m.get("from") or {}
-                        # Incoming customer only: do not respond to account owner, outgoing messages or other bots.
-                        if sender.get("id") != cid or m.get("sender_business_bot") or m.get("via_bot"):
-                            continue
-                        cached = connections.get(bid)
-                        if not cached or time.monotonic() - cached[0] > 30:
-                            try:
-                                conn = await telegram("getBusinessConnection", {"business_connection_id": bid})
-                                connections[bid] = (time.monotonic(), conn)
-                            except Exception:
-                                continue
-                        else:
-                            conn = cached[1]
-                        if not conn.get("is_enabled") or not (conn.get("rights") or {}).get("can_reply", conn.get("can_reply", False)) or sender.get("id") == (conn.get("user") or {}).get("id"):
-                            continue
-                    key = (bid, cid)
-                    text = str(m.get("text") or "").strip()[:2000]
-                    russian = any("а" <= c.lower() <= "я" or c.lower() == "ё" for c in text)
-                    if bid and not text:
-                        continue
-                    if text == "/start" and not bid:
-                        reply = "Assalomu alaykum! Men Shokh Print AI yordamchisiman. Qanday xizmat kerak?"
-                    elif text == "/reset":
-                        history.pop(key, None)
-                        reply = "Suhbat tarixi tozalandi."
-                    elif not text:
-                        reply = "Iltimos, savolingizni matn shaklida yuboring."
-                    else:
-                        previous = history.get(key, (0, []))
-                        turns = previous[1] if time.time() - previous[0] < 1800 else []
-                        messages = [{"role": "system", "content": SYSTEM + "\n" + PRICE_PROMPT + "\nTasdiqlangan biznes ma'lumotlari:\n" + (business or "Hozircha kiritilmagan.")}, *turns, {"role": "user", "content": text}]
-                        try:
-                            reply = await asyncio.wait_for(answer(messages), timeout=28)
-                            if isinstance(reply, str) and reply.strip():
-                                reply = format_quote(reply, russian)
-                        except Exception:
-                            reply = None
-                        if isinstance(reply, str) and reply.strip():
-                            reply = reply.strip()[:3500]
-                            history[key] = (time.time(), (turns + [{"role": "user", "content": text}, {"role": "assistant", "content": reply}])[-8:])
-                            history.move_to_end(key)
-                            while len(history) > 200:
-                                history.popitem(last=False)
-                        else:
-                            reply = RU_FALLBACK if russian else FALLBACK
-                    payload = {"chat_id": cid, "text": reply, "link_preview_options": {"is_disabled": True}}
-                    if bid:
-                        payload["business_connection_id"] = bid
-                        # Identify AI responses sent through the human account.
-                        payload["text"] = ("AI yordamchi: " if not russian else "AI-помощник: ") + reply
-                    await telegram("sendMessage", payload)
-                    if bid:
-                        print("SHOKHPRINT_BOT: business reply sent", flush=True)
+                async with httpx.AsyncClient(timeout=15) as client:
+                    me = await self.telegram(client, "getMe", {})
+                    if me.get("username", "").lower() != expected:
+                        print("SHOKHPRINT_BOT: unexpected username; webhook disabled", flush=True)
+                        return
+                    # Keep queued updates during deploys; no getUpdates calls in webhook mode.
+                    await self.telegram(client, "setWebhook", {
+                        "url": self.url, "secret_token": self.secret,
+                        "allowed_updates": ["message", "business_connection", "business_message"],
+                        "max_connections": 1, "drop_pending_updates": False,
+                    })
+                    info = await self.telegram(client, "getWebhookInfo", {})
+                    if info.get("url") != self.url:
+                        raise RuntimeError("Webhook URL not confirmed")
+                    self.ready = True
+                    print("SHOKHPRINT_BOT: webhook registered and verified; pending=" + str(info.get("pending_update_count", 0)), flush=True)
+                    return
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                print("SHOKHPRINT_BOT: polling/send temporarily unavailable", flush=True)
+            except Exception as exc:
+                print("SHOKHPRINT_BOT: webhook registration retry (" + type(exc).__name__ + ")", flush=True)
                 await asyncio.sleep(15)
+
+    async def handle(self, item):
+        if not isinstance(item, dict) or type(item.get("update_id")) is not int:
+            raise ValueError("Invalid Telegram update")
+        uid = item["update_id"]
+        async with self.lock:
+            if uid in self.completed:
+                return
+            async with httpx.AsyncClient(timeout=15) as client:
+                await self.process(item, client)
+            self.completed[uid] = True
+            while len(self.completed) > 2048:
+                self.completed.popitem(last=False)
+
+    async def process(self, item, client):
+        history, connections = self.history, self.connections
+        business, answer = self.business, self.answer
+        async def telegram(method, payload):
+            return await self.telegram(client, method, payload)
+        connection = item.get("business_connection")
+        if connection:
+            connections.pop(connection["id"], None)
+            for key in list(history):
+                if key[0] == connection["id"]:
+                    history.pop(key, None)
+            print("SHOKHPRINT_BOT: business connection updated", flush=True)
+            return
+        m = item.get("business_message") or item.get("message") or {}
+        chat = m.get("chat") or {}
+        if chat.get("type") != "private" or (m.get("from") or {}).get("is_bot"):
+            return
+        cid = chat["id"]
+        bid = m.get("business_connection_id") if "business_message" in item else None
+        if "business_message" in item and not bid:
+            return
+        if bid:
+            sender = m.get("from") or {}
+            # Incoming customer only: do not respond to account owner, outgoing messages or other bots.
+            if sender.get("id") != cid or m.get("sender_business_bot") or m.get("via_bot"):
+                return
+            cached = connections.get(bid)
+            if not cached or time.monotonic() - cached[0] > 30:
+                try:
+                    conn = await telegram("getBusinessConnection", {"business_connection_id": bid})
+                    connections[bid] = (time.monotonic(), conn)
+                except Exception:
+                    raise
+            else:
+                conn = cached[1]
+            if not conn.get("is_enabled") or not (conn.get("rights") or {}).get("can_reply", conn.get("can_reply", False)) or sender.get("id") == (conn.get("user") or {}).get("id"):
+                return
+        key = (bid, cid)
+        text = str(m.get("text") or "").strip()[:2000]
+        russian = any("а" <= c.lower() <= "я" or c.lower() == "ё" for c in text)
+        if bid and not text:
+            return
+        if text == "/start" and not bid:
+            reply = "Assalomu alaykum! Men Shokh Print AI yordamchisiman. Qanday xizmat kerak?"
+        elif text == "/reset":
+            history.pop(key, None)
+            reply = "Suhbat tarixi tozalandi."
+        elif not text:
+            reply = "Iltimos, savolingizni matn shaklida yuboring."
+        else:
+            previous = history.get(key, (0, []))
+            turns = previous[1] if time.time() - previous[0] < 1800 else []
+            messages = [{"role": "system", "content": SYSTEM + "\n" + PRICE_PROMPT + "\nTasdiqlangan biznes ma'lumotlari:\n" + (business or "Hozircha kiritilmagan.")}, *turns, {"role": "user", "content": text}]
+            try:
+                reply = await asyncio.wait_for(answer(messages), timeout=28)
+                if isinstance(reply, str) and reply.strip():
+                    reply = format_quote(reply, russian)
+            except Exception:
+                reply = None
+            if isinstance(reply, str) and reply.strip():
+                reply = reply.strip()[:3500]
+                history[key] = (time.time(), (turns + [{"role": "user", "content": text}, {"role": "assistant", "content": reply}])[-8:])
+                history.move_to_end(key)
+                while len(history) > 200:
+                    history.popitem(last=False)
+            else:
+                reply = RU_FALLBACK if russian else FALLBACK
+        payload = {"chat_id": cid, "text": reply, "link_preview_options": {"is_disabled": True}}
+        if bid:
+            payload["business_connection_id"] = bid
+            # Identify AI responses sent through the human account.
+            payload["text"] = ("AI yordamchi: " if not russian else "AI-помощник: ") + reply
+        await telegram("sendMessage", payload)
+        print("SHOKHPRINT_BOT: business reply sent" if bid else "SHOKHPRINT_BOT: direct reply sent", flush=True)
+
+
+async def webhook_selftest():
+    """Exercise registration, direct/Business delivery, and replay protection offline."""
+    from unittest.mock import patch
+    with patch.dict(os.environ, {
+        "TELEGRAM_BOT_TOKEN": "test-only-not-a-real-token",
+        "SHOKHPRINT_BOT_ENABLED": "true",
+        "SHOKHPRINT_BOT_USERNAME": "IAjavob_bot",
+        "SHOKHPRINT_WEBHOOK_BASE_URL": "https://example.invalid",
+    }):
+        async def answer(messages):
+            return '{"reply":"Salom","items":[]}'
+        bot = CustomerWebhook(answer)
+        calls = []
+        async def fake(client, method, payload):
+            calls.append((method, payload))
+            if method == "getMe":
+                return {"username": "IAjavob_bot"}
+            if method == "getWebhookInfo":
+                return {"url": bot.url, "pending_update_count": 0}
+            if method == "getBusinessConnection":
+                return {"is_enabled": True, "rights": {"can_reply": True}, "user": {"id": 900}}
+            return True
+        bot.telegram = fake
+        assert not bot.authorized("") and not bot.authorized("wrong")
+        assert bot.authorized(bot.secret)
+        await bot.register()
+        assert bot.ready
+        registration = next(payload for method, payload in calls if method == "setWebhook")
+        assert registration["secret_token"] == bot.secret
+        assert registration["drop_pending_updates"] is False
+        assert "business_message" in registration["allowed_updates"]
+        direct = {"update_id": 1, "message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/start"}}
+        await bot.handle(direct)
+        await bot.handle(direct)
+        sent = [p for m, p in calls if m == "sendMessage"]
+        assert len(sent) == 1 and "Shokh Print" in sent[0]["text"]
+        business = {"update_id": 2, "business_message": {"business_connection_id": "test", "chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "Salom"}}
+        await bot.handle(business)
+        sent = [p for m, p in calls if m == "sendMessage"]
+        assert len(sent) == 2 and sent[-1]["business_connection_id"] == "test"
+        assert sent[-1]["text"].startswith("AI yordamchi: ")
+        outgoing = {"update_id": 3, "business_message": {**business["business_message"], "from": {"id": 900}}}
+        await bot.handle(outgoing)
+        assert len([p for m, p in calls if m == "sendMessage"]) == 2
