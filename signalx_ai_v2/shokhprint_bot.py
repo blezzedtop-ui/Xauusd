@@ -173,7 +173,8 @@ async def customer_bot(answer):
             return data["result"]
         try:
             me = await telegram("getMe", {})
-            if me.get("username", "").lower() != "shokhprint_bot":
+            expected_username = os.getenv("SHOKHPRINT_BOT_USERNAME", "iajavob_bot").strip().lstrip("@").lower()
+            if me.get("username", "").lower() != expected_username:
                 print("SHOKHPRINT_BOT: unexpected username; disabled", flush=True)
                 return
             webhook = await telegram("getWebhookInfo", {})
