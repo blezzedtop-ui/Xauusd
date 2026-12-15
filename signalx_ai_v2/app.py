@@ -2812,33 +2812,92 @@ def shokhprint_valid_answer(raw):
         return False
 
 def shokhprint_local_answer(messages):
-    # Offline fallback uses only verified tariffs. Never guess a document's page count.
+    """Conservative offline quotes for common shop services; no guessed file page counts."""
     import re
-    text = str(messages[-1].get("content", "")).lower()
+    text = str(messages[-1].get("content", "")).lower().strip()
+    text = re.sub(r"[’‘ʻʼ]", "'", text)
     ru = any("а" <= c <= "я" or c == "ё" for c in text)
+    def say(uz, russian): return russian if ru else uz
     def response(reply="", items=None, options=None):
         return json.dumps({"reply":reply,"items":items or [],"options":options or []},ensure_ascii=False)
-    if re.fullmatch(r"(?:assalomu alaykum|assalom alaykum|salom|здравствуйте|привет)[!?. ]*",text):
-        return response("Здравствуйте! Чем могу помочь?" if ru else "Va alaykum assalom! Qanday xizmat kerak?")
-    a5 = bool(re.search(r"\b[аa]\s*5\b",text))
-    booklet = any(w in text for w in ("kitob","brosh","брош","книж","буклет"))
-    printing = any(w in text for w in ("chiqar","bosma","chop","print","raspechat","печать","распечат"))
-    if a5 and (booklet or printing):
-        counts = re.findall(r"\b(\d{1,6})\s*(bet|sahifa|list|страниц\w*|лист\w*)\b",text)
-        copies = re.findall(r"\b(\d{1,4})\s*(?:dona|nusxa|ta\s+kitob|экземпляр\w*)\b",text)
-        binding = not any(w in text for w in ("pereplyotsiz","tikmasdan","без перепл"))
-        if len(counts)==1 and len(copies)<=1:
-            qty,unit=counts[0]; qty=int(qty)
-            n=int(copies[0]) if copies else 1
-            if 1<=qty<=100000 and 1<=n<=10000:
-                return response(items=[{"id":"a5_sheets" if unit=="list" or unit.startswith("лист") else "a5_booklet","qty":qty,"copies":n,"binding":binding}])
-        return response("Печать A5: 1–10 листов по 1 000 сум, от 11 листов по 800 сум. Переплёт — 5 000 сум. Сколько страниц в документе?" if ru else "A5 kitobcha bosmasi: 1–10 list 1 000 so‘mdan, 11 listdan boshlab 800 so‘mdan. Pereplyot 5 000 so‘m. Faylda nechta bet bor?")
-    if any(w in text for w in ("pereplyot","tikish","tikib","перепл")) and not printing:
-        ids=[i for i in ("a5","a4","a3") if i in text]
-        if len(ids)==1:
-            return response(items=[{"id":"bind_"+ids[0],"qty":1}]) if not re.search(r"\d+\s*(?:dona|nusxa|экземпляр)",text) else response("Nechta kitob tikish kerak?")
-        return response(options=["bind_a5","bind_a4","bind_a3"])
-    return response("Уточните, пожалуйста, услугу и количество. Прайс: https://exprintuz.netlify.app" if ru else "Xizmat turi va miqdorini yozing. Narxlar: https://exprintuz.netlify.app")
+    def has(*words): return any(w in text for w in words)
+    def quote(ids, qty=1):
+        return response(items=[{"id":ids[0],"qty":qty}]) if len(ids)==1 else response(options=ids)
+    if re.fullmatch(r"(?:assalomu alaykum|assalom alaykum|salom|assalom|здравствуйте|привет|добрый день)[!?. ]*",text):
+        return response(say("Va alaykum assalom! Qanday xizmat kerak?","Здравствуйте! Чем могу помочь?"))
+    if re.fullmatch(r"(?:rahmat|raxmat|tashakkur|спасибо|благодарю)[!?. ]*",text):
+        return response(say("Arzimaydi!","Пожалуйста!"))
+    if has("telefon","raqam","контакт","телефон") and not has("foto","rasm"):
+        return response("Telefon: +998 95 024 00 45. Telegram: @exprintuz.")
+    formats=list(dict.fromkeys(re.findall(r"\b[аa]\s*([1-5])\b",text)))
+    pages=re.findall(r"\b(\d{1,6})\s*(bet|sahifa|varoq|varaq|list|страниц\w*|лист\w*)\b",text)
+    copies=re.findall(r"\b(\d{1,5})\s*(?:dona|nusxa|ta\s+kitob|ta\s+nusxa|экземпляр\w*|шт\.?)\b",text)
+    qtys=[int(v) for v in copies]+[int(v) for v,u in pages]
+    qty=qtys[0] if len(qtys)==1 and 1<=qtys[0]<=100000 else 1
+    printing=has("chiqar","bosma","chop","print","raspechat","pechat","печать","распечат")
+    booklet=has("kitob","brosh","брош","книж","буклет")
+    binding=has("pereplyot","tikish","tikib","tikish","перепл")
+    no_binding=has("pereplyotsiz","tikmasdan","без перепл")
+    if "5" in formats and (booklet or printing):
+        if len(pages)==1 and len(copies)<=1:
+            n,unit=pages[0]; n=int(n)
+            count=int(copies[0]) if copies else 1
+            if 1<=n<=100000 and 1<=count<=10000:
+                return response(items=[{"id":"a5_sheets" if unit=="list" or unit.startswith("лист") else "a5_booklet","qty":n,"copies":count,"binding":not no_binding}])
+        return response(say("A5 bosma: 1–10 list 1 000 so‘mdan, 11 listdan boshlab 800 so‘mdan. Pereplyot 5 000 so‘m. Nechta bet bor?","A5: 1–10 листов по 1 000 сум, от 11 листов по 800 сум. Переплёт 5 000 сум. Сколько страниц?"))
+    # Multiple unrelated services or multiple counts need clarification, not an invented total.
+    intents=[]
+    if has("kser","xerox","kopiya","nusxa olish","ксер","копия","копии"): intents.append("copy")
+    if has("lamin","ламин"): intents.append("lam")
+    if has("skaner","skan","скан"): intents.append("scan")
+    if has("3x4","3×4","3х4","3*4"): intents.append("photo")
+    if has("referat","реферат"): intents.append("referat")
+    if has("taklifnoma","приглас"): intents.append("invite")
+    if has("mygov","my.gov","may.gov"): intents.append("mygov")
+    if binding and not no_binding: intents.append("bind")
+    if printing: intents.append("print")
+    if len(intents)>1:
+        return response(say("Qaysi xizmatni hisoblaymiz: "+", ".join(intents)+"?","Какую услугу рассчитать: "+", ".join(intents)+"?"))
+    if len(intents)==1:
+        service=intents[0]
+        if len(qtys)>1 and service!="photo":
+            return response(say("Aniq hisob uchun jami dona yoki bet sonini yozing.","Укажите общее количество листов или экземпляров."))
+        if service=="copy":
+            if has("optom","ulgurji","ko'p miqdor","оптом"):
+                return quote(["copy_bulk"],qty)
+            return quote(["copy"],qty)
+        if service=="lam":
+            return quote(["lam_a"+x for x in formats if x in ("3","4")] or ["lam_a4","lam_a3"],qty)
+        if service=="scan":
+            return quote(["scan_a"+x for x in formats if x in ("3","4")] or ["scan_a4","scan_a3"],qty)
+        if service=="photo":
+            n=re.search(r"\b(8|16)\s*(?:dona|ta|шт\.?)\b",text)
+            return quote(["photo"+n.group(1)] if n else ["photo8","photo16"])
+        if service=="referat": return quote(["referat"],qty)
+        if service=="mygov": return quote(["mygov"],qty)
+        if service=="bind":
+            if has("qattiq","твёрд","тверд"): return quote(["hardcover"],int(copies[0]) if len(copies)==1 and 1<=int(copies[0])<=100000 else 1)
+            return quote(["bind_a"+x for x in formats if x in ("3","4","5")] or ["bind_a5","bind_a4","bind_a3"],int(copies[0]) if len(copies)==1 and 1<=int(copies[0])<=100000 else 1)
+        if service=="invite":
+            n=re.search(r"(?:model|variant|модель|вариант)\s*[-№]?\s*(\d{1,2})\b",text)
+            if n and 1<=int(n.group(1))<=24: return quote(["invite"+str(int(n.group(1)))],qty)
+            return response(say("Taklifnoma narxi modelga bog‘liq. Katalogdan model raqamini tanlang: https://exprintuz.netlify.app","Цена приглашения зависит от модели: https://exprintuz.netlify.app"))
+        if service=="print":
+            if not formats or formats==["4"]:
+                if has("300g","300 g","300гр"): return quote(["a4_300"],qty)
+                if has("160g","160 g","160гр"): return quote(["a4_160"],qty)
+                if has("glyans","глянц"): return quote(["a4_160","a4_300"])
+                return quote(["print"],qty)
+            ids=[]
+            for n in formats:
+                if n=="3": ids.extend(["a3_gloss"] if has("glyans","глянц") else ["a3_plain","a3_gloss"])
+                if n=="2": ids.extend(["a2_gloss"] if has("glyans","глянц") else ["a2_plain","a2_gloss"])
+                if n=="1": ids.extend(["a1_vatman"] if has("vatman","ватман") else ["a1_gloss"] if has("glyans","глянц") else ["a1_plain","a1_gloss"])
+                if n=="4": ids.append("print")
+            if ids:return quote(ids,qty)
+    if has("dizayn","design","дизайн","banner","баннер","vizitka","flayer"):
+        return response(say("Dizayn va banner narxi ish turiga qarab kelishiladi. Qanday dizayn kerak?","Стоимость дизайна и баннера зависит от работы. Какой дизайн нужен?"))
+    return response(say("Xizmatlarimiz: 3×4 foto, raspechatka, kserokopiya, laminatsiya, skaner, pereplyot va referat. Qaysi biri kerak?","Услуги: фото 3×4, распечатка, копии, ламинация, сканирование, переплёт и рефераты. Какая услуга нужна?"))
 
 async def shokhprint_explabs(client,messages):
     if not EXPLABS or not AI_SETTINGS["free"] or EXPLABS_RETRY_UNTIL > time.time():
@@ -2865,26 +2924,36 @@ async def shokhprint_explabs(client,messages):
     return None
 
 async def shokhprint_answer(messages):
-    # Total routing budget stays below the Telegram handler's 28s deadline.
-    # Shared free routing enforces enabled state, model safety, quota and cooldown.
-    async with httpx.AsyncClient(timeout=6) as client:
-        try:
-            answer=await asyncio.wait_for(shokhprint_explabs(client,messages),timeout=8)
-            if shokhprint_valid_answer(answer):
-                print("SHOKHPRINT_BOT: reply provider=experiential",flush=True)
-                return answer
-        except Exception as exc:
-            print("SHOKHPRINT_BOT: experiential unavailable ("+type(exc).__name__+")",flush=True)
-        for pid in ("openrouter","zai"):
+    # Keep all provider attempts inside the webhook's 28-second deadline.
+    if AI_SETTINGS["free"]:
+        deadline=time.monotonic()+25
+        async with httpx.AsyncClient(timeout=6) as client:
             try:
-                raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=600,timeout=6),timeout=7)
-                answer=raw.get("text") if isinstance(raw,dict) else None
+                answer=await asyncio.wait_for(shokhprint_explabs(client,messages),timeout=7)
                 if shokhprint_valid_answer(answer):
-                    print("SHOKHPRINT_BOT: reply provider="+pid,flush=True)
+                    print("SHOKHPRINT_BOT: reply provider=experiential",flush=True)
                     return answer
-                print("SHOKHPRINT_BOT: provider unavailable or invalid="+pid,flush=True)
+                print("SHOKHPRINT_BOT: experiential no eligible valid reply",flush=True)
             except Exception as exc:
-                print("SHOKHPRINT_BOT: provider unavailable="+pid+" ("+type(exc).__name__+")",flush=True)
+                print("SHOKHPRINT_BOT: experiential unavailable ("+type(exc).__name__+")",flush=True)
+            for pid in ("openrouter","zai","seek100"):
+                remaining=deadline-time.monotonic()
+                if remaining<1:break
+                row=next((p for p in pro_pilot.providers() if p["id"]==pid),{})
+                block=pro_pilot.route_block(pid)
+                if row.get("status")!="READY" or block:
+                    print("SHOKHPRINT_BOT: provider="+pid+" skipped="+str(block or row.get("status","UNKNOWN")),flush=True)
+                    continue
+                try:
+                    raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=1200,timeout=5),timeout=min(6,remaining))
+                    answer=raw.get("text") if isinstance(raw,dict) else None
+                    if shokhprint_valid_answer(answer):
+                        print("SHOKHPRINT_BOT: reply provider="+pid,flush=True)
+                        return answer
+                    result=pro_pilot.RESULTS.get(pid,{})
+                    print("SHOKHPRINT_BOT: provider="+pid+" result="+str(result.get("reason","INVALID_QUOTE" if raw else result.get("status","NO_REPLY")))+" http="+str(result.get("http_status","-")),flush=True)
+                except Exception as exc:
+                    print("SHOKHPRINT_BOT: provider unavailable="+pid+" ("+type(exc).__name__+")",flush=True)
     print("SHOKHPRINT_BOT: reply provider=local_tariff",flush=True)
     return shokhprint_local_answer(messages)
 
