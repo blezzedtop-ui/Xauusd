@@ -2801,31 +2801,93 @@ def live_preview(symbol,price,stamp):
         output[key]={"timeframe":setup.get("timeframe"),"candle_close":setup.get("candle_close"),"nearest":nearest,"level":values[nearest],"distance":round(price-values[nearest],4),"inside_zones":zones,"provisional":True}
     return output
 
-from shokhprint_bot import CustomerWebhook
+from shokhprint_bot import CustomerWebhook, format_quote
 
-async def shokhprint_answer(messages):
+def shokhprint_valid_answer(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        return bool(format_quote(raw).strip())
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return False
+
+def shokhprint_local_answer(messages):
+    # Offline fallback uses only verified tariffs. Never guess a document's page count.
+    import re
+    text = str(messages[-1].get("content", "")).lower()
+    ru = any("а" <= c <= "я" or c == "ё" for c in text)
+    def response(reply="", items=None, options=None):
+        return json.dumps({"reply":reply,"items":items or [],"options":options or []},ensure_ascii=False)
+    if re.fullmatch(r"(?:assalomu alaykum|assalom alaykum|salom|здравствуйте|привет)[!?. ]*",text):
+        return response("Здравствуйте! Чем могу помочь?" if ru else "Va alaykum assalom! Qanday xizmat kerak?")
+    a5 = bool(re.search(r"\b[аa]\s*5\b",text))
+    booklet = any(w in text for w in ("kitob","brosh","брош","книж","буклет"))
+    printing = any(w in text for w in ("chiqar","bosma","chop","print","raspechat","печать","распечат"))
+    if a5 and (booklet or printing):
+        counts = re.findall(r"\b(\d{1,6})\s*(bet|sahifa|list|страниц\w*|лист\w*)\b",text)
+        copies = re.findall(r"\b(\d{1,4})\s*(?:dona|nusxa|ta\s+kitob|экземпляр\w*)\b",text)
+        binding = not any(w in text for w in ("pereplyotsiz","tikmasdan","без перепл"))
+        if len(counts)==1 and len(copies)<=1:
+            qty,unit=counts[0]; qty=int(qty)
+            n=int(copies[0]) if copies else 1
+            if 1<=qty<=100000 and 1<=n<=10000:
+                return response(items=[{"id":"a5_sheets" if unit=="list" or unit.startswith("лист") else "a5_booklet","qty":qty,"copies":n,"binding":binding}])
+        return response("Печать A5: 1–10 листов по 1 000 сум, от 11 листов по 800 сум. Переплёт — 5 000 сум. Сколько страниц в документе?" if ru else "A5 kitobcha bosmasi: 1–10 list 1 000 so‘mdan, 11 listdan boshlab 800 so‘mdan. Pereplyot 5 000 so‘m. Faylda nechta bet bor?")
+    if any(w in text for w in ("pereplyot","tikish","tikib","перепл")) and not printing:
+        ids=[i for i in ("a5","a4","a3") if i in text]
+        if len(ids)==1:
+            return response(items=[{"id":"bind_"+ids[0],"qty":1}]) if not re.search(r"\d+\s*(?:dona|nusxa|экземпляр)",text) else response("Nechta kitob tikish kerak?")
+        return response(options=["bind_a5","bind_a4","bind_a3"])
+    return response("Уточните, пожалуйста, услугу и количество. Прайс: https://exprintuz.netlify.app" if ru else "Xizmat turi va miqdorini yozing. Narxlar: https://exprintuz.netlify.app")
+
+async def shokhprint_explabs(client,messages):
     if not EXPLABS or not AI_SETTINGS["free"] or EXPLABS_RETRY_UNTIL > time.time():
         return None
-    async with httpx.AsyncClient(timeout=10) as client:
-        await refresh_catalog(client)
-        pool = [m for m in unique_free() if m.endswith(":free") and COOLDOWN.get(m, 0) <= time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions", "gemini-decision-1")]
-        pool.sort(key=lambda m: ("reason" in m.lower() or "deepseek" in m.lower(), m))
-        reserve = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8192
-        for model in pool[:2]:
-            q = await refresh_free_quota(client, force=True)
-            if not q.get("available") or q.get("remaining", 0) < reserve:
+    await refresh_catalog(client)
+    pool = [m for m in unique_free() if m.endswith(":free") and COOLDOWN.get(m, 0) <= time.time() and m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions", "gemini-decision-1")]
+    pool.sort(key=lambda m: ("reason" in m.lower() or "deepseek" in m.lower(), m))
+    reserve = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8192
+    for model in pool[:2]:
+        q = await refresh_free_quota(client, force=True)
+        if not q.get("available") or q.get("remaining", 0) < reserve:
+            return None
+        try:
+            r = await client.post("https://api.experientiallabs.ai/v1/chat/completions", headers={"Authorization": "Bearer " + EXPLABS}, json={"model": model, "messages": messages, "max_tokens": 600}, timeout=6)
+            if r.status_code in (401, 402, 403, 429):
+                print("SHOKHPRINT_BOT: explabs HTTP "+str(r.status_code),flush=True)
                 return None
-            try:
-                r = await client.post("https://api.experientiallabs.ai/v1/chat/completions", headers={"Authorization": "Bearer " + EXPLABS}, json={"model": model, "messages": messages, "max_tokens": 600}, timeout=8)
-                if r.status_code in (401, 402, 403, 429):
-                    return None
-                if r.status_code == 200:
-                    answer = r.json()["choices"][0]["message"]["content"]
-                    if isinstance(answer, str) and answer.strip():
-                        return answer
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-                continue
+            if r.status_code == 200:
+                answer = r.json()["choices"][0]["message"]["content"]
+                if shokhprint_valid_answer(answer):
+                    return answer
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            continue
     return None
+
+async def shokhprint_answer(messages):
+    # Total routing budget stays below the Telegram handler's 28s deadline.
+    # Shared free routing enforces enabled state, model safety, quota and cooldown.
+    async with httpx.AsyncClient(timeout=6) as client:
+        try:
+            answer=await asyncio.wait_for(shokhprint_explabs(client,messages),timeout=8)
+            if shokhprint_valid_answer(answer):
+                print("SHOKHPRINT_BOT: reply provider=experiential",flush=True)
+                return answer
+        except Exception as exc:
+            print("SHOKHPRINT_BOT: experiential unavailable ("+type(exc).__name__+")",flush=True)
+        for pid in ("openrouter","zai"):
+            try:
+                raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=600,timeout=6),timeout=7)
+                answer=raw.get("text") if isinstance(raw,dict) else None
+                if shokhprint_valid_answer(answer):
+                    print("SHOKHPRINT_BOT: reply provider="+pid,flush=True)
+                    return answer
+                print("SHOKHPRINT_BOT: provider unavailable or invalid="+pid,flush=True)
+            except Exception as exc:
+                print("SHOKHPRINT_BOT: provider unavailable="+pid+" ("+type(exc).__name__+")",flush=True)
+    print("SHOKHPRINT_BOT: reply provider=local_tariff",flush=True)
+    return shokhprint_local_answer(messages)
+
 
 @asynccontextmanager
 async def lifespan(app):
