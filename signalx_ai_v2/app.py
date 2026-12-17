@@ -3020,7 +3020,8 @@ async def private_site(request:Request,call_next):
     response=await call_next(request)
     response.headers["Cache-Control"]="no-store"
     response.headers["X-Content-Type-Options"]="nosniff"
-    response.headers["X-Frame-Options"]="DENY"
+    response.headers["X-Frame-Options"]="SAMEORIGIN" if path=="/analysis-terminal" else "DENY"
+    if path=="/analysis-terminal":response.headers["Content-Security-Policy"]="frame-ancestors 'self'"
     response.headers["Referrer-Policy"]="same-origin"
     return response
 
@@ -3065,6 +3066,10 @@ async def logout(request:Request):
 
 @app.get("/")
 def home():
+    return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
+
+@app.get("/analysis-terminal")
+def analysis_terminal_page():
     return FileResponse(ROOT/"analysis_terminal.html",headers={"Cache-Control":"no-store, max-age=0"})
 
 CHART_AI_LAST=0.0
