@@ -7,6 +7,7 @@ from technical_views import build_views, chart_context as views_chart_context, V
 from research_backtest import run_research
 import pro_pilot
 import pro_strategy_engine
+import analysis_terminal
 import ict_smart_engine
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
@@ -703,7 +704,7 @@ def trend_context(frame):
     return ("MN1","MN1")
 
 async def native_bars(client,symbol,frame,limit=400,history_end=None,*,priority=False):
-    if symbol not in STATES:raise ValueError("Unsupported symbol")
+    if symbol not in STATES and symbol!="XAG/USD":raise ValueError("Unsupported symbol")
     interval,seconds=TIMEFRAMES[frame]
     now=time.time()
     # Cache by interval; the M1 AI review shares the same validated feed.
@@ -1964,7 +1965,7 @@ async def tick(symbol):
                         for b in ([b for b in rows if b[0]>last] if last else [rows[-1]]):
                             if last and b[0]-last!=300 and STATE.get("position"):
                                 STATE["halted"]=True;entry(STATE,"HALT",reason="Market candle gap while analysis OFF");break
-                            advance(b,symbol);last=b[0]
+                            STATE["last_bar"]=b[0];last=b[0]  # analysis-only: no virtual execution
                     STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                     STATE["note"]="Analysis OFF · faqat ochiq virtual pozitsiya nazorati"
                     await asyncio.to_thread(persist,symbol)
@@ -2013,7 +2014,7 @@ async def tick(symbol):
                         STATE["note"]="Market candle gap: paper execution halted for review"
                         entry(STATE,"HALT",reason=STATE["note"])
                         break
-                    advance(b,symbol)
+                    STATE["last_bar"]=b[0]  # analysis-only: no virtual execution
                     last=b[0]
                 STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
                 if STATE["halted"]:
@@ -2970,6 +2971,8 @@ async def lifespan(app):
         except Exception:pro_pilot.USAGE_READY=False
         try:await asyncio.to_thread(init_probe_history)
         except Exception:pass
+    # Analysis-only product: no new paper orders, even after a saved setting is restored.
+    AUTO_SETTINGS.update(enabled=False,strategies={k:False for k in AUTO_SETTINGS["strategies"]})
     task=asyncio.create_task(worker())
     catalog_task=asyncio.create_task(free_catalog_worker())
     live_task=asyncio.create_task(live_quote_worker())
@@ -2985,7 +2988,7 @@ async def lifespan(app):
         await asyncio.gather(task,catalog_task,live_task,live_health_task,diagnostic_task,customer_task,*RESEARCH_TASKS.values(),return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
-LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
+LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Tahlil tizimi · ANALYSIS ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
 
 class LoginBody(BaseModel):
     password:str=Field(max_length=512)
@@ -3062,7 +3065,7 @@ async def logout(request:Request):
 
 @app.get("/")
 def home():
-    return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
+    return FileResponse(ROOT/"analysis_terminal.html",headers={"Cache-Control":"no-store, max-age=0"})
 
 CHART_AI_LAST=0.0
 CHART_MANUAL_WAITERS=0
@@ -3187,6 +3190,7 @@ def read_autotrade():
 
 @app.post("/api/autotrade")
 async def write_autotrade(body:AutoControl):
+    raise HTTPException(403,"Analysis-only: AutoTrade is permanently disabled")
     if set(body.strategies)!=set(STRATEGIES):
         raise HTTPException(400,f"Barcha {len(STRATEGIES)} ta strategiya sozlamalari kerak")
     if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
@@ -4121,3 +4125,88 @@ async def scan(symbol:str="XAU/USD"):
     if not analysis_enabled(symbol):raise HTTPException(409,"Analysis OFF")
     await tick(symbol)
     return {"ok":True}
+
+
+# Independent analysis terminal: market data only, no order or execution APIs.
+ANALYSIS_TERMINAL_CACHE={}
+TERMINAL_REPLAY_CACHE={}
+TERMINAL_REPLAY_LOCK=asyncio.Lock()
+TERMINAL_SMT_RETRY={}
+TERMINAL_SMT_LOCK=asyncio.Lock()
+
+def terminal_validate(strategy,frame):
+    if strategy not in analysis_terminal.NAMES or frame not in analysis_terminal.FRAMES:
+        raise HTTPException(400,"Unknown strategy or timeframe")
+
+def terminal_freshness(frame,feed):
+    now=time.time()
+    if not feed.get("bars") or not feed.get("close"):return "DATA_UNAVAILABLE"
+    if not gold_session_open(now):return "MARKET_CLOSED"
+    age=now-feed["close"]
+    if age<0 or age>max(180,TIMEFRAMES[frame][1]+120):return "STALE_CLOSED_HISTORY"
+    return "FRESH"
+
+def terminal_consensus(symbol,frames):
+    values=[]
+    for f in frames:
+        feed=display_source(symbol,f)
+        if terminal_freshness(f,feed)=="FRESH":values.append(analysis_terminal.bias(feed.get("bars",[])))
+    sides=[v for v in values if v in ("BUY","SELL")]
+    if len(sides)<2:return "UNAVAILABLE"
+    for side in ("BUY","SELL"):
+        if sides.count(side)>=2 and sides.count(side)>len(sides)/2:return side
+    return "NEUTRAL"
+
+async def terminal_peer(frame,refresh):
+    key=("XAG/USD",frame)
+    cached=TF_CACHE.get(key)
+    now=time.monotonic()
+    if refresh and MARKET and now>=TERMINAL_SMT_RETRY.get(frame,0) and not TERMINAL_SMT_LOCK.locked():
+        async with TERMINAL_SMT_LOCK:
+            TERMINAL_SMT_RETRY[frame]=time.monotonic()+max(300,min(TIMEFRAMES[frame][1],3600))
+            try:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    await asyncio.wait_for(native_bars(client,"XAG/USD",frame,400),timeout=10)
+            except (ValueError,httpx.HTTPError,asyncio.TimeoutError,KeyError,TypeError):
+                pass
+            cached=TF_CACHE.get(key)
+    return cached[1] if cached else []
+
+@app.get("/api/analysis-terminal")
+async def analysis_terminal_view(strategy:str="multi",timeframe:str="H1",enabled:str="snr,ict,smc,fibonacci,trendline,classic,technical,price_action,supply_demand,smt"):
+    terminal_validate(strategy,timeframe)
+    symbol="XAU/USD"
+    feed=await display_history(symbol,timeframe)
+    rows=feed.get("bars",[])
+    selected=tuple(sorted(set(enabled.split(","))&set(analysis_terminal.FAMILY)))
+    paired=await terminal_peer(timeframe,strategy=="smt") if strategy=="smt" or (strategy=="multi" and "smt" in selected) else []
+    signature=(strategy,timeframe,selected if strategy=="multi" else (),feed.get("history_key"),tuple(rows[-1]) if rows else (),tuple(paired[-1]) if paired else ())
+    result=ANALYSIS_TERMINAL_CACHE.get(signature)
+    if result is None:
+        result=await asyncio.to_thread(analysis_terminal.analyze,strategy,rows,timeframe,paired,selected)
+        if len(ANALYSIS_TERMINAL_CACHE)>=96:ANALYSIS_TERMINAL_CACHE.clear()
+        ANALYSIS_TERMINAL_CACHE[signature]=result
+    result=dict(result)
+    freshness=terminal_freshness(timeframe,feed)
+    if freshness!="FRESH":
+        result["signal"]="WAIT"
+        result["confirmation"]="NO_CURRENT_CONFIRMATION: "+freshness
+    if not analysis_enabled(symbol):
+        result.update(signal="WAIT",zone=None,plan=None,status="ANALYSIS_OFF")
+    result.update(version=analysis_terminal.VERSION,candle_close=feed.get("close"),freshness=freshness,
+        global_trend=terminal_consensus(symbol,("H1","H4","D1")),
+        local_trend=terminal_consensus(symbol,("M1","M5","M15","M30")),source=feed.get("source","unavailable"),auto_execution=False)
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
+
+@app.get("/api/analysis-terminal/backtest")
+async def analysis_terminal_backtest(strategy:str="snr",timeframe:str="H1"):
+    terminal_validate(strategy,timeframe)
+    feed=display_source("XAU/USD",timeframe)
+    key=(strategy,timeframe,feed.get("history_key"))
+    if key in TERMINAL_REPLAY_CACHE:return TERMINAL_REPLAY_CACHE[key]
+    if TERMINAL_REPLAY_LOCK.locked():raise HTTPException(429,"Research diagnostic busy")
+    async with TERMINAL_REPLAY_LOCK:
+        result=await asyncio.to_thread(analysis_terminal.replay,strategy,feed.get("bars",[]),timeframe)
+        if len(TERMINAL_REPLAY_CACHE)>=48:TERMINAL_REPLAY_CACHE.clear()
+        TERMINAL_REPLAY_CACHE[key]=result
+    return result
