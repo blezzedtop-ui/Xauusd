@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-RUN pip install --no-cache-dir "fastapi>=0.115,<1" "uvicorn>=0.30,<1" "httpx>=0.27,<1" "psycopg[binary]>=3.2,<4" "tzdata>=2025.2" "websockets>=14,<17"
+RUN pip install --no-cache-dir "pypdf>=6,<9" "fastapi>=0.115,<1" "uvicorn>=0.30,<1" "httpx>=0.27,<1" "psycopg[binary]>=3.2,<4" "tzdata>=2025.2" "websockets>=14,<17"
 COPY vendor_fetch.py ./
 RUN python vendor_fetch.py
 COPY shokh.py analysis_terminal.py analysis_terminal.html shokhprint_bot.py ict_smart_engine.py app.py index.html strategy_smoke.py strategy_charts.js live_seconds.js technical_views.py technical_views.js research_backtest.py pro_pilot.py pro_strategy_engine.py shared_indicator_source.py ./
