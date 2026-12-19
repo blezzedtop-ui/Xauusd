@@ -36,14 +36,29 @@ async def feed(tf):
         cache[tf]=(now+(60 if tf=='gold' else 120),result)
         return result
 
+def eligible(a):
+    return sorted((m for m in a.unique_free() if m.endswith(':free') and a.COOLDOWN.get(m,0)<=time.time() and 'decision' not in m.lower()),key=lambda m:('reason' in m.lower() or 'deepseek' in m.lower(),m))
+
+async def inspect_exp(a):
+    try:
+        async with httpx.AsyncClient() as c:
+            await a.refresh_catalog(c)
+            q=await a.refresh_free_quota(c)
+            print('SHOKH_EXP diagnostics',len(eligible(a)),bool(a.CATALOG['error']),q.get('available'),bool(q.get('remaining',0)>8300),a.AI_SETTINGS['free'],flush=True)
+    except Exception as e:print('SHOKH_EXP',type(e).__name__,flush=True)
+
+probe=None
 async def handle(request):
+    global probe
     import app as a
     p=a.pro_pilot
     path=request.url.path
     method=request.method
     if method=='GET':
         if path=='/shokh/gold':return J(await feed('gold'))
-        if path in ('/shokh','/shokh/'):return HTMLResponse(page)
+        if path in ('/shokh','/shokh/'):
+            if probe is None and a.EXPLABS:probe=asyncio.create_task(inspect_exp(a))
+            return HTMLResponse(page)
         if path=='/shokh/icon.png':return Response(icon,media_type='image/png')
         if path=='/shokh/app.webmanifest':
             return J(dict(name='Shokh Ai',short_name='Shokh Ai',start_url='/shokh/',scope='/shokh/',display='standalone',background_color='#060d1b',theme_color='#060d1b',icons=[dict(src='/shokh/icon.png',sizes='180x180',type='image/png')]),media_type='application/manifest+json')
@@ -98,19 +113,40 @@ async def handle(request):
             except Exception:return J(dict(detail='Twelve Data shamlarini olib bo‘lmadi. Tahlil yuborilmadi.'),502)
         msgs.append(dict(role='user',content=text))
         pid=data.get('id','auto')
-        if pid in ('auto','exp') and a.EXPLABS and a.EXPLABS_RETRY_UNTIL<=time.time():
-            try:
-                await a.refresh_catalog(c)
-                models=[m for m in a.unique_free() if m.endswith(':free') and a.COOLDOWN.get(m,0)<=time.time() and 'decision' not in m.lower()]
-                if models:
-                    q=await a.refresh_free_quota(c,force=True)
-                    if q.get('available') and q['remaining']>len(json.dumps(msgs).encode())+8192:
-                        r=await c.post('https://api.experientiallabs.ai/v1/chat/completions',headers={'Authorization':'Bearer '+a.EXPLABS},json=dict(model=models[0],messages=msgs,max_tokens=1200))
-                        answer=r.json()['choices'][0]['message']['content']
-                        if isinstance(answer,str) and answer.strip():
-                            a.FREE_QUOTA['updated']=0
-                            return J(dict(text=answer,source='Experiential · '+models[0],stamp=stamp))
-            except Exception:pass
+        if pid in ('auto','exp'):
+            reason='Bepul xizmat vaqtincha cheklangan'
+            if a.EXPLABS and a.EXPLABS_RETRY_UNTIL<=time.time():
+                try:
+                    await a.refresh_catalog(c)
+                    models=eligible(a)
+                    reason='Model katalogi olinmadi' if a.CATALOG['error'] else 'Faol bepul matn modeli topilmadi'
+                    for model in models[:3]:
+                        q=await a.refresh_free_quota(c,force=True)
+                        if not q.get('available'):
+                            reason='Token qoldig‘i tasdiqlanmadi'
+                            break
+                        if q['remaining']<=len(json.dumps(msgs).encode())+8192:
+                            reason='So‘rov uchun bepul token zaxirasi yetarli emas'
+                            break
+                        try:
+                            r=await c.post('https://api.experientiallabs.ai/v1/chat/completions',headers={'Authorization':'Bearer '+a.EXPLABS},json=dict(model=model,messages=msgs,max_tokens=1200))
+                            print('SHOKH_EXP chat HTTP',r.status_code,flush=True)
+                            if r.status_code!=200:
+                                reason={401:'API kaliti qabul qilinmadi',402:'Tarif cheklovi',403:'Ruxsat berilmadi',429:'So‘rov limiti'}.get(r.status_code,'Model xatosi')+' (HTTP '+str(r.status_code)+')'
+                                if r.status_code in (401,402,403,429):break
+                                continue
+                            answer=r.json()['choices'][0]['message']['content']
+                            if isinstance(answer,str) and answer.strip():
+                                a.FREE_QUOTA['updated']=0
+                                return J(dict(text=answer,source='Experiential · '+model,stamp=stamp))
+                            reason='Model bo‘sh javob qaytardi'
+                        except httpx.TimeoutException:
+                            reason='Javob kutish vaqti tugadi'
+                        except Exception:
+                            reason='Model javobini o‘qib bo‘lmadi'
+                except Exception:
+                    reason='Model yoki limit tekshiruvida xato'
+            if pid=='exp':return J(dict(detail='Experiential · '+reason),503)
         tries=0
         for row in p.providers():
             key=row['id']
