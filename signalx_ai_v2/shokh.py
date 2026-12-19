@@ -5,26 +5,31 @@ icon=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAMAAAAKE/YAAAABfVBMVEUCA
 lock=asyncio.Lock()
 last=0
 from datetime import datetime,timezone
-market_lock=asyncio.Lock()
+import re
+locks={}
+errors={}
 cache={}
 frames=('1min','5min','15min','30min','1h','4h','1day')
 async def feed(tf):
-    async with market_lock:
+    async with locks.setdefault(tf,asyncio.Lock()):
         now=time.monotonic()
         until,result=cache.get(tf,(0,None))
         if until>now:return result
         result={}
+        code=0
         async with httpx.AsyncClient(timeout=7) as client:
             try:
                 if tf=='gold':
                     r=await client.get('https://api.gold-api.com/price/XAU')
-                    d=r.json()
+                    code=r.status_code;d=r.json()
                     price=float(d['price'])
                     if not 0<price<1e7:raise ValueError()
                     result=dict(price=price,stamp=d.get('updatedAt') or '',source='Gold API')
                 else:
-                    r=await client.get('https://api.twelvedata.com/time_series',params=dict(symbol='XAU/USD',interval=tf,timezone='UTC',outputsize=51,apikey=os.environ['TWELVE_DATA_API_KEY']))
-                    bars=r.json()['values'][:51]
+                    r=await client.get('https://api.twelvedata.com/time_series',params=dict(symbol='XAU/USD',interval=tf,timezone='UTC',outputsize=51,apikey=os.environ['TWELVE_DATA_API_KEY'].strip()))
+                    code=r.status_code;payload=r.json()
+                    if isinstance(payload.get('code'),int):code=payload['code']
+                    bars=payload['values'][:51]
                     if len(bars)<3:raise ValueError()
                     rows=[]
                     for b in bars:
@@ -32,14 +37,24 @@ async def feed(tf):
                         if not all(0<v<1e7 for v in row.values()):raise ValueError()
                         rows.append(dict(row,datetime=str(b['datetime'])))
                     result=dict(price=rows[0]['close'],stamp=rows[0]['datetime']+' UTC',source='Twelve Data',bars=rows)
-            except Exception:pass
-        cache[tf]=(now+(60 if tf=='gold' else 120),result)
+            except Exception as exc:
+                errors[tf]={401:'Kalit rad etildi',403:'Tarif ruxsat bermadi',429:'So‘rov limiti'}.get(code,'Javob olinmadi')
+                print('SHOKH_FEED',tf,code,type(exc).__name__,flush=True)
+            if result:
+                errors.pop(tf,None)
+                print('SHOKH_FEED',tf,code,len(result.get('bars',[])),result['price'],result['stamp'],flush=True)
+        cache[tf]=(now+(60 if result else 25),result)
         return result
 
 def eligible(a):
     return sorted((m for m in a.unique_free() if m.endswith(':free') and a.COOLDOWN.get(m,0)<=time.time() and 'decision' not in m.lower()),key=lambda m:('reason' in m.lower() or 'deepseek' in m.lower(),m))
 
+async def pair(tf):
+    td,gold=await asyncio.gather(feed(tf),feed('gold'))
+    return dict(td or gold,td=td.get('price'),gold=gold.get('price'),goldTime=gold.get('stamp'),tdError=errors.get(tf),goldError=errors.get('gold'))
+
 async def inspect_exp(a):
+    await pair('15min')
     try:
         async with httpx.AsyncClient() as c:
             await a.refresh_catalog(c)
@@ -88,7 +103,7 @@ async def handle(request):
     if method=='GET' and path=='/shokh/feed':
         frame=request.query_params.get('tf')
         if frame not in frames:return J({},400)
-        return J(await feed(frame) or await feed('gold'))
+        return J(await pair(frame))
     if method!='POST' or path!='/shokh/chat':return J({},404)
     global last
     if lock.locked() or time.monotonic()-last<3:return J(dict(detail='Biroz kutib qayta urinib ko‘ring.'),429)
@@ -105,12 +120,24 @@ async def handle(request):
                     msgs.append(dict(role=item['role'],content=item['content'][:900]))
         tf=data.get('tf')
         stamp=''
-        if tf in ('1min','5min','15min','30min','1h','4h','1day'):
-            try:
-                bars=(await feed(tf))['bars'][1:51]
-                stamp='Twelve Data · XAU/USD · '+tf+' · '+bars[0]['datetime']+' UTC'
-                msgs.append(dict(role='system',content=stamp+' (oxirgi sham boshlanishi). So‘nggi qator chiqarib tashlandi. Ma’lumot eskirgan bo‘lishi mumkin. Faqat tarixiy kuzatuv sifatida sharhla. OHLC eski → yangi: '+json.dumps([[b[k] for k in ('open','high','low','close')] for b in bars[::-1]])))
-            except Exception:return J(dict(detail='Twelve Data shamlarini olib bo‘lmadi. Tahlil yuborilmadi.'),502)
+        if tf in frames or re.search(r'xau|oltin|gold|twelve|analiz|tahlil|narx|trend|signal|grafik|торгов|золот',text,re.I):
+            aliases=dict(zip(('m1','m5','m15','m30','h1','h4','d1'),frames))
+            hit=re.search(r'(?<![a-z])(?:m15|m30|m1|m5|h1|h4|d1)(?![0-9])',text.lower())
+            tf=tf if tf in frames else aliases[hit[0]] if hit else data.get('frame','15min')
+            if tf not in frames:tf='15min'
+            market=await pair(tf)
+            if not market.get('price'):return J(dict(detail='Twelve Data: '+str(market['tdError'])+' · Gold API: '+str(market['goldError'])),502)
+            parts=['XAU/USD']
+            bars=market.get('bars',[])[1:]
+            if bars:parts.append('Twelve Data '+tf+' '+str(market['td'])+' (sham boshi '+market['stamp']+')')
+            else:parts.append('Twelve Data: '+str(market['tdError']))
+            if market['gold']:parts.append('Gold API '+str(market['gold'])+' '+str(market['goldTime']))
+            else:parts.append('Gold API: '+str(market['goldError']))
+            stamp=' · '.join(parts)
+            context=stamp+' Server vaqti '+datetime.now(timezone.utc).isoformat()+'. Narxlar kechikishi mumkin. Manbalarni ajrat. '
+            if bars:context+='Twelve Data OHLC eski → yangi, eng yangi sham chiqarilgan: '+json.dumps([[b[k] for k in ('open','high','low','close')] for b in bars[::-1]])
+            else:context+='Faqat narx bor. Sham, yo‘nalish va signalni taxmin qilma.'
+            msgs[0]['content']+=' '+context
         msgs.append(dict(role='user',content=text))
         pid=data.get('id','auto')
         if pid in ('auto','exp'):
@@ -189,7 +216,7 @@ input,textarea{background:#05122494;border:1px solid #ffffff29;border-radius:18p
 <div class="ticker"><div><b>XAU/USD</b><small id="source">Narx olinmoqda…</small></div><strong id="mini">—</strong></div><div id="welcome"><img src="/shokh/icon.png" width="76"><h2>Salom, Shohruh!</h2><p>Bugun nimani o‘rganamiz?</p><button id="gold">Oltinni tahlil qilish</button><button id="usage">Token qoldig‘i</button></div>
 <div id="messages"></div><small id="pending"></small><form id="talk"><textarea id="query" rows="2" maxlength="3500" placeholder="Savol yozing…" required></textarea><button class="go" id="send" aria-label="Yuborish">Yuborish</button></form></section>
 <section hidden id="limits"><div class="line"><h2>AI limitlari</h2><button id="refresh">Yangilash</button></div><small id="updated"></small><div id="quota"></div></section>
-<section hidden id="market"><div class="box"><div class="line"><h2>XAU/USD</h2><button id="reload">Yangilash</button></div><strong id="price">—</strong><small id="origin"></small><svg id="chart" viewBox="0 0 360 168"></svg><small id="range"></small><small>Oltin rang — o‘sish, ko‘k — pasayish. Narx kechikishi mumkin.</small></div><a target="_blank" rel="noopener noreferrer" href="https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD">TradingView grafigini ochish ↗</a><div class="box"><b>Shamlar tahlili</b><p>Twelve Data’dan 50 tagacha sham olinadi. Eng yangi sham chiqarib tashlanadi. TradingView narxi farq qilishi mumkin.</p><div class="line"><select aria-label="Vaqt oralig‘i" id="tf"><option>1min</option><option>5min</option><option selected>15min</option><option>30min</option><option>1h</option><option>4h</option><option>1day</option></select><button class="go" id="analyse">Tahlil qilish</button></div><small>Suhbatda tanlangan AI ishlaydi. Avtosavdo yo‘q.</small></div></section></div>
+<section hidden id="market"><div class="box"><div class="line"><h2>XAU/USD</h2><button id="reload">Yangilash</button></div><strong id="price">—</strong><small id="origin"></small><p id="both"></p><svg id="chart" viewBox="0 0 360 168"></svg><small id="range"></small><small>Oltin rang — o‘sish, ko‘k — pasayish. Narx kechikishi mumkin.</small></div><a target="_blank" rel="noopener noreferrer" href="https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD">TradingView grafigini ochish ↗</a><div class="box"><b>Shamlar tahlili</b><p>Twelve Data’dan 50 tagacha sham olinadi. Eng yangi sham chiqarib tashlanadi. TradingView narxi farq qilishi mumkin.</p><div class="line"><select aria-label="Vaqt oralig‘i" id="tf"><option>1min</option><option>5min</option><option selected>15min</option><option>30min</option><option>1h</option><option>4h</option><option>1day</option></select><button class="go" id="analyse">Tahlil qilish</button></div><small>Suhbatda tanlangan AI ishlaydi. Avtosavdo yo‘q.</small></div></section></div>
 <p id="err" role="alert">Ulanmoqda…</p>
 <script>
 const $=id=>document.getElementById(id),fmt=n=>n==null?'—':n.toLocaleString('fr-FR'),add=(e,t,s)=>{let n=document.createElement(t);n.textContent=s;e.append(n);return n};
@@ -213,11 +240,12 @@ let b=(d.bars||[]).slice().reverse()
 $('price').textContent=$('mini').textContent=d.price?'$'+d.price.toFixed(2):'—'
 $('origin').textContent=d.source?d.source+' · '+(b.length?tf+' · sham boshlanishi ':'')+d.stamp:'Narx olinmadi'
 $('source').textContent=d.source?(b.length?'Twelve Data · '+tf:'Gold API · zaxira'):'Manba javob bermadi'
+$('both').textContent='Twelve Data · '+(d.td?'$'+d.td.toFixed(2):d.tdError)+' / Gold API · '+(d.gold?'$'+d.gold.toFixed(2)+' '+d.goldTime:d.goldError)
 $('chart').style.display=b.length?'block':'none'
 $('chart').innerHTML=b.length?candles(b,360,168):''
 $('range').textContent=b.length?'Past '+Math.min(...b.map(x=>x.low)).toFixed(2)+'  ·  Yuqori '+Math.max(...b.map(x=>x.high)).toFixed(2):'Shamlar mavjud emas. Tahlil uchun Twelve Data kerak.'
 if(b.length)$('art').innerHTML=candles(b.slice(-32),420,400)
-}catch(e){if(id===serial)$('source').textContent='Yangilanmadi'}}
+}catch(e){if(id===serial){$('source').textContent=$('both').textContent='Yangilanmadi';$('price').textContent=$('mini').textContent='—';$('chart').replaceChildren();$('range').textContent=$('origin').textContent=''}}}
 $('tf').onchange=quote;$('reload').onclick=quote;iconize($('reload'),5)
 document.addEventListener('visibilitychange',quote);setInterval(quote,120000)
 
@@ -252,7 +280,7 @@ $('refresh').onclick=statusAI;setInterval(()=>{if(!document.hidden&&!$('main').h
 $('clear').onclick=()=>{if(busy)return;historyList=[];$('messages').replaceChildren();$('welcome').hidden=false;note()}
 async function ask(text,tf){if(busy||!text.trim())return;busy=true;note();tab(0);$('welcome').hidden=true;$('send').disabled=$('analyse').disabled=true;
 add($('messages'),'article',text).className='user';$('pending').textContent='Javob tayyorlanmoqda…';scrollTo(0,document.body.scrollHeight);
-try{let d=await api('chat',{id:$('model').value,text,tf,history:tf?[]:historyList.slice(-4)});let c=add($('messages'),'article','');add(c,'small',d.source);if(d.stamp)add(c,'small',d.stamp);add(c,'div',d.text);historyList.push({role:'user',content:text},{role:'assistant',content:d.text});if(!tf&&$('query').value===text)$('query').value='';c.scrollIntoView({block:'start'})}catch(e){note(e)}finally{busy=false;$('pending').textContent='';$('send').disabled=$('analyse').disabled=false}}
+try{let d=await api('chat',{id:$('model').value,text,tf,frame:$('tf').value,history:tf?[]:historyList.slice(-4)});let c=add($('messages'),'article','');add(c,'small',d.source);if(d.stamp)add(c,'small',d.stamp);add(c,'div',d.text);historyList.push({role:'user',content:text},{role:'assistant',content:d.text});if(!tf&&$('query').value===text)$('query').value='';c.scrollIntoView({block:'start'})}catch(e){note(e)}finally{busy=false;$('pending').textContent='';$('send').disabled=$('analyse').disabled=false}}
 $('talk').onsubmit=e=>{e.preventDefault();ask($('query').value)}
 $('analyse').onclick=()=>ask('XAU/USD '+$('tf').value+' shamlarida trend, tayanch, qarshilik va qaytish alomatlarini tahlil qil. Noaniqlikni ko‘rsat.',$('tf').value);statusAI()
 </script></html>
