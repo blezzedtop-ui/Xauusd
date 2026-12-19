@@ -3000,6 +3000,11 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
+    if path=="/shokh" or path.startswith("/shokh/"):
+        import shokh
+        response=await shokh.handle(request)
+        response.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Referrer-Policy":"no-referrer"})
+        return response
     # Only the exact Telegram POST route bypasses browser-session/Origin checks.
     # The endpoint independently authenticates the Telegram secret header.
     if path==CustomerWebhook.path and request.method=="POST":
