@@ -19,6 +19,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
 
 ROOT = Path(__file__).parent
+BOT_ONLY = os.getenv("SIGNALX_BOT_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
 EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
 MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
@@ -2973,19 +2974,20 @@ async def lifespan(app):
         except Exception:pass
     # Analysis-only product: no new paper orders, even after a saved setting is restored.
     AUTO_SETTINGS.update(enabled=False,strategies={k:False for k in AUTO_SETTINGS["strategies"]})
-    task=asyncio.create_task(worker())
-    catalog_task=asyncio.create_task(free_catalog_worker())
-    live_task=asyncio.create_task(live_quote_worker())
-    live_health_task=asyncio.create_task(live_health_worker())
-    diagnostic_task=asyncio.create_task(diagnostic_worker())
+    tasks=[]
+    if not BOT_ONLY:
+        tasks=[asyncio.create_task(run()) for run in
+               (worker,free_catalog_worker,live_quote_worker,live_health_worker,diagnostic_worker)]
+    else:
+        print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
     app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
-    customer_task=asyncio.create_task(app.state.customer_webhook.register())
+    tasks.append(asyncio.create_task(app.state.customer_webhook.register()))
     try:
         yield
     finally:
-        task.cancel();catalog_task.cancel();live_task.cancel();live_health_task.cancel();diagnostic_task.cancel();customer_task.cancel()
-        for research_task in RESEARCH_TASKS.values():research_task.cancel()
-        await asyncio.gather(task,catalog_task,live_task,live_health_task,diagnostic_task,customer_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+        pending=[*tasks,*RESEARCH_TASKS.values()]
+        for task in pending:task.cancel()
+        await asyncio.gather(*pending,return_exceptions=True)
 
 app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Tahlil tizimi · ANALYSIS ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
@@ -3004,6 +3006,13 @@ async def private_site(request:Request,call_next):
         response=await call_next(request)
         response.headers["Cache-Control"]="no-store"
         return response
+    if BOT_ONLY:
+        headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}
+        if path in ("/","/login") and request.method in ("GET","HEAD"):
+            return HTMLResponse('<!doctype html><html lang="uz"><meta charset="utf-8">'
+                                '<title>SignalX PRO</title><h1>SignalX PRO vaqtincha o‘chirilgan</h1></html>',
+                                status_code=503,headers=headers)
+        return JSONResponse({"detail":"SignalX PRO vaqtincha o‘chirilgan"},status_code=503,headers=headers)
     if request.method not in ("GET","HEAD","OPTIONS"):
         origin=request.headers.get("origin","")
         host=request.headers.get("host","")
