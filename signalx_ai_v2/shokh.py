@@ -102,22 +102,76 @@ async def search_public(c,query):
         except Exception:return []
     return sum(await asyncio.gather(wiki('uz'),wiki('en')),[])[:4]
 
-async def overview(tf,market):
-    reports=[]
-    for frame in frames:
-        d=market if frame==tf else await feed(frame)
-        b=d.get('bars',[])[1:][::-1]
-        if len(b)<32:
-            reports.append(frame+' — sham yetishmaydi')
-            continue
-        closes=[x['close'] for x in b]
-        def direction(i):
-            return 1 if sum(closes[i-4:i+1])*2>sum(closes[i-9:i+1]) else -1
-        test=[direction(i)*(b[i+2]['close']-b[i+1]['open']) for i in range(9,len(b)-2,2)]
-        half=len(test)//2
-        ok=all(sum(x)>0 for x in (test[:half],test[half:]))
-        reports.append(f"{frame} {b[-1]['datetime']} UTC min {min(x['low'] for x in b)} max {max(x['high'] for x in b)}. SMA5/10 {len(test)} sinov, yalpi {sum(test):.2f}. "+(('Yuqori' if direction(len(b)-1)>0 else 'Past') if ok else 'Filtrdan o‘tmadi, ishlatma'))
-    return '\n'.join(reports)
+# Read-only strategy research: reuse the same closed-candle engines as the terminal.
+# No order execution and no claim that a quality score is a win probability.
+SHOKH_FRAME_MAP=dict(zip(frames,("M1","M5","M15","M30","H1","H4","D1")))
+SHOKH_RESEARCH_ONLY={"smc","smt"}  # standalone OB excluded; SMT needs paired data and validation
+SHOKH_RULES=(
+    "XAUUSD tahlil qoidalari: D1/H4/H1 global trend, M30/M15 lokal struktura, M5/M1 entry kuzatuvi. "
+    "SNR/RBS/SBR, ICT liquidity sweep/MSS/FVG, Fibonacci retracement, trendline, Classic, "
+    "Technical EMA/RSI/ATR, Price Action, Supply/Demand va SMT ni alohida ko‘rsat. "
+    "SMC/OB va SMT faqat tadqiqot/kontekst: alohida OB yoki tasdiqsiz IDM signalini ishlatma. "
+    "Malaysia SNR subyektiv chizmalarini tasdiqlangan deb aytma. Mustaqil strategiya oilalari ustma-ust tushsa confluence; "
+    "sifat balli ehtimollik yoki winrate emas. Fibo darajalari va trendline touch sonini faqat hisoblangan dalildan ol. "
+    "BUY/SELL entry tasdiqlash uchun zonaga kelish, likvidlik sweep, M5 CHoCH/MSS, M15 yopilish, "
+    "keyingi retest va yopilgan rejection ketma-ketligi kerak; faqat bitta sham yoki zona yetarli emas. "
+    "Bu ketma-ketlik avtomatik tekshirilmagan: shuning uchun entry TASDIQLANMAGAN/WAIT de, shartli ssenariy ber. "
+    "Eng yaqin va kuchli BUY/SELL zonalarni, sababi, yopilgan sham vaqti, bekor bo‘lish sharti bilan ajrat. "
+    "SL/TP faqat hisoblangan reja bo‘lsa, R proyeksiya ekanini ayt; yangi narx uydirma. "
+    "STALE/DATA_UNAVAILABLE/MARKET_CLOSED holatlarda jonli signal bermagin. "
+    "Backtest natijalari ushbu so‘rovda tekshirilmagan; isbotlangan foyda yoki winrate deb aytma. "
+    "Avtotrade yo‘q. Faqat tahlil va shartli reja."
+)
+
+def shokh_zone_text(zone):
+    if not zone:return "-"
+    return f"{zone['low']:.2f}-{zone['high']:.2f} q{zone['quality']:.0f} {zone['label']}"
+
+def shokh_frame_report(engine, frame, rows, peer, freshness, source, close):
+    rows=engine.clean(rows)
+    stamp=datetime.fromtimestamp(close,timezone.utc).isoformat() if close else "?"
+    header=f"{frame} {freshness} {source} close={stamp} n={len(rows)} trend={engine.bias(rows)}"
+    if len(rows)<40:return header+" | sham yetishmaydi"
+    header+=f" last={rows[-1][4]:.2f} H={rows[-1][2]:.2f} L={rows[-1][3]:.2f}"
+    results=[]
+    pool={};atr=0
+    for key in engine.FAMILY:
+        try:
+            zones,meta,status=engine.zones_for(key,rows,frame,peer)
+            atr=meta.get("atr") or atr
+            if key not in SHOKH_RESEARCH_ONLY:pool[key]=zones
+            best={side:max((z for z in zones if z["side"]==side),key=engine.rank,default=None) for side in ("BUY","SELL")}
+            suffix=" [research]" if key in SHOKH_RESEARCH_ONLY else ""
+            if status!="OK":results.append(f"{key}{suffix}: {status}")
+            elif any(best.values()):
+                results.append(f"{key}{suffix}: B {shokh_zone_text(best['BUY'])}; S {shokh_zone_text(best['SELL'])}")
+            else:results.append(f"{key}{suffix}: zona yo‘q")
+        except Exception as exc:
+            print("SHOKH_STRATEGY",frame,key,type(exc).__name__,flush=True)
+            results.append(key+": UNAVAILABLE")
+    if atr>0:
+        combined=engine.confluence(pool,atr,rows[-1][4])
+        for side in ("BUY","SELL"):
+            top=max((z for z in combined if z["side"]==side),key=engine.rank,default=None)
+            if top:results.append("multi "+side+": "+shokh_zone_text(top))
+    return header+"\n"+" | ".join(results)
+
+async def overview(a,tf,alltf=True):
+    engine=a.analysis_terminal
+    requested=list(SHOKH_FRAME_MAP.values()) if alltf else list(dict.fromkeys(("D1","H4","H1","M15","M5",SHOKH_FRAME_MAP[tf])))
+    async def one(frame):
+        try:
+            data=await a.display_history("XAU/USD",frame)
+            peer=await a.terminal_peer(frame,frame==SHOKH_FRAME_MAP[tf])
+            return await asyncio.to_thread(shokh_frame_report,engine,frame,data.get("bars",[]),peer,
+                a.terminal_freshness(frame,data),data.get("source","unavailable"),data.get("close"))
+        except Exception as exc:
+            print("SHOKH_OVERVIEW",frame,type(exc).__name__,flush=True)
+            return frame+" DATA_UNAVAILABLE"
+    async def bounded(frame):
+        try:return await asyncio.wait_for(one(frame),timeout=18)
+        except asyncio.TimeoutError:return frame+" DATA_UNAVAILABLE: timeout"
+    return "\n".join(await asyncio.gather(*(bounded(frame) for frame in requested)))
 
 async def compare(p,c,msgs,stamp):
     async def one(row):
@@ -239,15 +293,17 @@ async def handle(request):
                     msgs.append(dict(role='user',content='Hujjatdan parcha: '+extracted))
             except Exception:return J(dict(detail='Fayl o‘qilmadi. Matnli PDF, DOCX, XLSX, TXT yoki rasm tanlang.'),400)
         tf=data.get('tf')
-        alltf=tf=='all' or bool(re.search('barcha timeframe|har bir tf|yangi analiz',text,re.I))
+        alltf=tf=='all' or bool(re.search(r'barcha\s*(timeframe|tf|strateg)|har\s*(bir\s*)?tf|yangi\s*analiz|qayta\s*analiz|to.liq\s*(analiz|tahlil)',text,re.I))
+        prior_xau=any(re.search(r'xau|oltin|gold|twelve',str(x.get('content','')),re.I) for x in msgs[1:] if x.get('role') in ('user','assistant'))
+        followup=prior_xau and bool(re.search(r'analiz|tahlil|tekshir|entry|trend|zona|yopildi|buy|sell|natija|buzildi|buzdimi|retest|rejection',text,re.I))
         stamp=''
-        if alltf or tf in frames or (not file and re.search(r'xau|oltin|gold|twelve|^analiz$|^tahlil$|торгов|золот',text,re.I)):
+        if alltf or followup or tf in frames or (not file and re.search(r'xau|oltin|gold|twelve|^analiz$|^tahlil$|торгов|золот',text,re.I)):
             aliases=dict(zip(('m1','m5','m15','m30','h1','h4','d1'),frames))
             hit=re.search(r'(?<![a-z])(?:m15|m30|m1|m5|h1|h4|d1)(?![0-9])',text.lower())
             tf=tf if tf in frames else aliases[hit[0]] if hit else data.get('frame','15min')
             if tf not in frames:tf='15min'
             market=await pair(tf)
-            if not market.get('price'):return J(dict(detail='Twelve Data: '+str(market['tdError'])+' · Gold API: '+str(market['goldError'])),502)
+            # Missing quote must not suppress the independently checked closed-candle report.
             parts=['XAU/USD']
             bars=market.get('bars',[])[1:]
             if bars:parts.append('Twelve Data '+tf+' '+str(market['td'])+' (sham boshi '+market['stamp']+')')
@@ -259,10 +315,9 @@ async def handle(request):
             if bars:context+='Twelve Data OHLC eski → yangi, eng yangi sham chiqarilgan: '+json.dumps([[b[k] for k in ('open','high','low','close')] for b in bars[::-1]])
             else:context+='Faqat narx bor. Sham, yo‘nalish va signalni taxmin qilma.'
             msgs[0]['content']+=' '+context
-            if alltf:
-                summary=await overview(tf,market)
-                stamp+='\n'+summary
-                msgs[0]['content']+=' Kichik tarixiy sinov, xarajatlarsiz. Faqat ikkala yarimda musbat natijani kuzatuv sifatida ayt. Ishonchli foyda isboti emas. '+summary
+            summary=await overview(a,tf,alltf=True)
+            stamp+='\n'+summary
+            msgs[0]['content']+=' '+SHOKH_RULES+'\nHisoblangan yopilgan sham tahlili (B=BUY zona, S=SELL zona, q=sifat):\n'+summary
         if data.get('web'):
             found=await search_public(c,text)
             if not found:return J(dict(detail='Wikipedia qidiruvi natija bermadi. Qisqaroq so‘z yozing yoki qidiruvni o‘chiring.'),502)
