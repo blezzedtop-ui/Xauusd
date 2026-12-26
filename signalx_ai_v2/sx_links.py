@@ -6,10 +6,15 @@ import httpx
 
 ROOT="/api/alerts/tradingview"
 HOST="https://signalx-ai-v2.onrender.com"
-CMDS={"/gpt","/master","/tv","/tv_setup","/tv_stop","/pine"}
+CMDS={"/gpt_status","/gpt","/master","/tv","/tv_setup","/tv_stop","/pine"}
 SOURCES={"52.89.214.238","34.212.75.30","54.218.53.128","52.32.178.7"}
 TZ=ZoneInfo("Asia/Tashkent")
 MODEL=os.getenv("OPENAI_MODEL","gpt-6.1-terra")
+PROVIDER_STATE={}
+SYSTEM=("Only analyze the supplied XAUUSD snapshot. Answer in Uzbek. "
+        "First line exactly BUY, SELL or WAIT, followed by up to five short sentences. "
+        "Use only the supplied prices. Closed market or stale data requires WAIT. No orders.")
+EXPLABS_PROBE_NONCE="telegram-gpt-free-v1-20261226"
 LOCK=asyncio.Lock()
 READY=asyncio.Event()
 NOTIFY=asyncio.Event()
@@ -23,6 +28,22 @@ tries int NOT NULL DEFAULT 0, retry bigint NOT NULL DEFAULT 0)""",
 def digest(v):return hashlib.sha256(v.encode()).hexdigest()
 def stamp(t):return dt.datetime.fromtimestamp(t,TZ).strftime("%d.%m %H:%M:%S")
 def key():return os.getenv("OPENAI_API_KEY","").strip()
+def exp_key():return os.getenv("EXPLABS_API_KEY","").strip()
+def configured():return bool(key() or exp_key())
+def mark(provider,status):
+    PROVIDER_STATE[provider]=(status,time.time())
+    print("SX GPT",provider,status,flush=True)
+def provider_status():
+    lines=["🤖 GPT · ulanish holati"]
+    for name,present,label in (("openai",key(),"OpenAI API"),("experiential",exp_key(),"Experiential GPT")):
+        last=PROVIDER_STATE.get(name)
+        if not present:status="kalit yo‘q"
+        elif last:status=last[0]+" · "+stamp(last[1])
+        else:status="kalit mavjud, javob hali tekshirilmagan"
+        lines.extend(["",label,status])
+    lines.extend(["","OpenAI mavjud bo‘lsa birinchi, Experiential bepul GPT zaxira.",
+                  "Faqat qo‘lda /gpt yoki /master. 10 so‘rov/24 soat, 30 soniya oralig‘i."])
+    return "\n".join(lines)
 async def db():
     import psycopg,app
     return await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=4)
@@ -33,7 +54,7 @@ async def init():
             async with await db() as c:
                 for statement in DDL:await c.execute(statement)
             READY.set()
-            print("SX links storage ready; GPT configured",bool(key()),flush=True)
+            print("SX links storage ready; OpenAI configured",bool(key()),"Experiential configured",bool(exp_key()),flush=True)
 
 def decode(data,now):
     if not isinstance(data,dict) or set(data)!={"channel","ticker","tf","event","close","ts"}:raise ValueError()
@@ -189,24 +210,101 @@ async def reserve(cid,uid):
         inserted=await (await c.execute("INSERT INTO sx_gpt_calls VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING uid",(cid,uid,now))).fetchone()
         return bool(inserted)
 
-async def review(client,cid,uid,question):
-    if not key():return "GPT • OpenAI API ulanmagan",None
-    if not await reserve(cid,uid):return "GPT • takroriy so‘rov yoki limit (30 soniya, 10 so‘rov/24 soat)",None
+def parse_answer(out):
+    if not isinstance(out,str) or not out.strip():return None,None
+    out=out.strip()
+    side=out.splitlines()[0].strip().strip("*").strip().upper()
+    if side not in ("BUY","SELL","WAIT"):return None,None
+    return out[:1500],side
+
+async def direct_answer(client,question,timeout):
     try:
-        r=await client.post("https://api.openai.com/v1/responses",headers={"Authorization":"Bearer "+key()},
-          json={"model":MODEL,"input":question,"store":False,"max_output_tokens":950,
-                "instructions":"Only analyze the supplied XAUUSD market snapshot. Answer in Uzbek. First line BUY, SELL or WAIT, then up to 5 short sentences. Do not override stale data or closed-market WAIT."},timeout=12)
-        if r.status_code!=200:return f"GPT • API HTTP {r.status_code}. Kalit, model va balansni tekshiring.",None
-        data=r.json()
-        if data.get("status")!="completed":return "GPT • javob tugallanmagan",None
-        out="\n".join(part["text"] for item in data.get("output",[]) if item.get("type")=="message"
-            for part in item.get("content",[]) if part.get("type")=="output_text").strip()
-        side=out.splitlines()[0].strip().upper()
-        if side not in ("BUY","SELL","WAIT"):return "GPT • yo‘nalish tasdiqlanmadi",None
-        return "GPT • "+MODEL+"\n"+out[:1500],side
-    except Exception:return "GPT • javob olinmadi",None
+        async with asyncio.timeout(timeout):
+            r=await client.post("https://api.openai.com/v1/responses",headers={"Authorization":"Bearer "+key()},
+                json={"model":MODEL,"input":question,"store":False,"max_output_tokens":950,"instructions":SYSTEM},timeout=timeout,follow_redirects=False)
+            if r.status_code!=200:
+                mark("openai","HTTP "+str(r.status_code));return None,None
+            data=r.json()
+            if data.get("status")!="completed":
+                mark("openai","javob tugallanmagan");return None,None
+            out="\n".join(part["text"] for item in data.get("output",[]) if item.get("type")=="message"
+                for part in item.get("content",[]) if part.get("type")=="output_text")
+            out,side=parse_answer(out)
+            if not out:
+                mark("openai","javob formati tasdiqlanmadi");return None,None
+            mark("openai","ONLINE")
+            return "🤖 OpenAI API · "+MODEL+"\n\n"+out,side
+    except Exception:
+        mark("openai","javob olinmadi");return None,None
+
+def allowed_exp_model(mid):
+    # Use only discovered, text-capable, exact free GPT routes. Never buy credits
+    # or fall back to a paid alias or a different model family.
+    slug=mid.removesuffix(":free").split("/")[-1]
+    return bool(re.fullmatch(r"(?:(?:[a-z0-9._-]+/)?gpt-6-luna|openai/gpt-[a-z0-9.-]+):free",mid)) and "decision" not in slug
+
+async def experiential_answer(client,question,timeout=14,probe=False):
+    import app
+    try:
+        async with asyncio.timeout(timeout):
+            if not exp_key() or not app.AI_SETTINGS["free"]:
+                mark("experiential","bepul rejim o‘chiq");return None,None
+            if app.EXPLABS_RETRY_UNTIL>time.time():
+                mark("experiential","vaqtinchalik cheklov");return None,None
+            await app.refresh_catalog(client)
+            models=[m for m in app.unique_free() if allowed_exp_model(m) and app.COOLDOWN.get(m,0)<=time.time()]
+            if not models:
+                mark("experiential","tasdiqlangan bepul GPT topilmadi");return None,None
+            model=sorted(models,key=lambda m:(app.exp_model_key(m)!="gpt-6-luna",m))[0]
+            quota=await app.refresh_free_quota(client,force=True)
+            if not quota.get("available") or quota.get("remaining",0)<len(question.encode("utf-8"))+len(SYSTEM.encode("utf-8"))+8192:
+                mark("experiential","bepul token qoldig‘i yetarli emas yoki tasdiqlanmadi");return None,None
+            r=await client.post("https://api.experientiallabs.ai/v1/chat/completions",
+                headers={"Authorization":"Bearer "+exp_key()},json={"model":model,"messages":[
+                    {"role":"system","content":SYSTEM},{"role":"user","content":question}],"max_tokens":64 if probe else 650},
+                timeout=timeout,follow_redirects=False)
+            if r.status_code!=200:
+                app.exp_diag_result(model,app.pro_pilot.diagnostic_reason(r.status_code),r.status_code)
+                mark("experiential","HTTP "+str(r.status_code));return None,None
+            out,side=parse_answer(r.json()["choices"][0]["message"]["content"])
+            if not out:
+                app.exp_diag_result(model,"INVALID_RESPONSE_FORMAT",200)
+                mark("experiential","javob formati tasdiqlanmadi");return None,None
+            app.exp_diag_result(model,None,200)
+            mark("experiential","ONLINE "+model)
+            return "🤖 Experiential GPT · "+model+"\n\n"+out,side
+    except Exception:
+        mark("experiential","javob olinmadi");return None,None
+
+async def startup_gpt_probe(bot):
+    # One explicitly requested, small free connectivity check; does not run at
+    # every Render wake and does not make automatic billable OpenAI completions.
+    import app
+    if not bot.enabled or not exp_key():return
+    for _ in range(90):
+        if bot.ready and app.STORE_OK:break
+        await asyncio.sleep(1)
+    else:return
+    try:
+        if not await asyncio.to_thread(app.claim_explabs_probe,EXPLABS_PROBE_NONCE):return
+        async with httpx.AsyncClient(timeout=18,follow_redirects=False) as client:
+            await experiential_answer(client,"Connectivity test, no market data. Reply with WAIT only.",timeout=22,probe=True)
+    except Exception:
+        mark("experiential","ulanish sinovi bajarilmadi")
+
+async def review(client,cid,uid,question):
+    if not configured():return "GPT • API kaliti ulanmagan",None
+    if not await reserve(cid,uid):return "GPT • takroriy so‘rov yoki limit (30 soniya, 10 so‘rov/24 soat)",None
+    if key():
+        answer,side=await direct_answer(client,question,7 if exp_key() else 12)
+        if answer:return answer,side
+    if exp_key():
+        answer,side=await experiential_answer(client,question,10 if key() else 14)
+        if answer:return answer,side
+    return "GPT javob bermadi.\n"+provider_status(),None
 
 async def handle(client,cid,cmd,args,uid,s,pro,state):
+    if cmd=="/gpt_status":return provider_status()
     if cmd=="/pine":return "Pine Editor uchun EMA misoli. XAUUSD grafigida BUY va SELL uchun alohida alert qo‘ying. Message maydoniga /tv_setup JSON namunasi kerak.\n\n"+PINE
     if cmd.startswith("/tv"):
         out=await tv(cid,cmd)
@@ -214,14 +312,17 @@ async def handle(client,cid,cmd,args,uid,s,pro,state):
         return out
     if not s:return "Tahlil yuklanmoqda. Bir daqiqadan so‘ng qayta tekshiring."
     content=prompt(s,pro," ".join(args))
-    if cmd=="/gpt" and not key():
+    if cmd=="/gpt" and not configured():
         return "OpenAI API ulanmagan. Plus uchun tayyor so‘rovni quyidan nusxalab ChatGPT’ga yuboring.\n\n"+content[:3650]
     details,ready,pr,level=review_data(s,pro)
     if cmd=="/master" and not ready:
-        answer="GPT • API ulanmagan" if not key() else "GPT • yangi ma’lumot yo‘q, so‘rov yuborilmadi"
+        answer="GPT • API kaliti ulanmagan" if not configured() else "GPT • yangi ma’lumot yo‘q, so‘rov yuborilmadi"
         side=None
     else:answer,side=await review(client,cid,uid,content)
-    if cmd=="/gpt":return stamp(s["at"])+" Toshkent\n"+answer
+    if cmd=="/gpt":
+        if not ready and side and side!="WAIT":
+            answer=answer.split("\n",1)[0]+"\n\nWAIT\nBozor yopiq yoki ma’lumot eskirgan. AI yo‘nalishi qo‘llanilmadi."
+        return "XAUUSD · GPT\n"+stamp(s["at"])+" Toshkent"+(" · arxiv" if not ready else "")+"\n\n"+answer
     import sx_research as sx
     now=time.time()
     xside={p["side"] for p in state.get("book",{}).values() if p.get("status")=="OPEN" and 0<=now-p["at"]<600}
