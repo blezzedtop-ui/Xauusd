@@ -9,7 +9,8 @@ NY=ZoneInfo("America/New_York")
 BOARD={}
 CAL={}
 import sx_links
-CMDS=sx_links.CMDS | set("/menu /trend /zones /buy /sell /entry /liquidity /chart /news /stats /risk /backtest /status /ai /correlation /history /cost".split())
+import sx_mobile as mobile
+CMDS=mobile.CMDS | sx_links.CMDS | set("/menu /trend /zones /buy /sell /entry /liquidity /chart /news /stats /risk /backtest /status /ai /correlation /history /cost".split())
 MENU="""🟡 XAU • Tahlil
 /xau   /trend   /zones   /buy   /sell
 /entry   /liquidity   /chart H1
@@ -317,75 +318,10 @@ def risk(args):
     except (ValueError,OverflowError,ZeroDivisionError):return example
 
 def chart(s,f,p=None):
-    from PIL import Image,ImageDraw,ImageFont
-    d=rows(s,f)[-75:]
-    if len(d)<15:return None
-    img=Image.new("RGB",(1170,710),"#091524");g=ImageDraw.Draw(img,"RGBA")
-    def put(x,y,txt,size=19,color="#e1ecff"):
-        g.text((x,y),txt,font=ImageFont.load_default(size=size),fill=color)
-    levels=s["levels"].get(f,{})
-    vals=[v for r in d for v in r[2:4]]
-    if p:vals.extend([p["entry"],p["sl"],*p["tp"]])
-    for z in levels.values():vals.extend([z["lo"],z["hi"]])
-    high=max(vals);low=min(vals);span=max(.01,high-low)
-    def y(v):return 595-445*(v-low)/span
-    def xx(i):return 40+12*i
-    put(28,20,"SIGNALX    /    XAUUSD     "+f,31)
-    put(680,28,stamp(d[-1][0])+"  Tashkent | "+s["feeds"][f]["source"],20)
-    put(28,70,"CLOSE %.2f     |     "%d[-1][4]+s["trends"].get(f,"WAIT"),19,"#f5c865")
-    for j in range(7):
-        v=low+j*span/6;g.line((23,y(v),945,y(v)),fill="#23354a");put(956,y(v)-9,f"{v:.2f}",15)
-    for k,z in levels.items():
-        color="#27dbad" if k=="BUY" else "#ff647f"
-        g.rectangle((24,y(z["hi"]),943,y(z["lo"])),fill=color+"35",outline=color)
-        put(28 if k=="BUY" else 485,644,f'{k} {z["lo"]:.2f} - {z["hi"]:.2f}',19,color)
-    # Swing anchors and structural breaks use only confirmed two-sided pivots.
-    bias=0
-    swings={2:[],3:[]}
-    for col,sgn in ((2,1),(3,-1)):
-        piv=[i for i in range(2,len(d)-2) if all((d[i][col]-d[i+k][col])*sgn>0 for k in (-2,-1,1,2))]
-        swings[col]=piv
-        if len(piv)>=2:
-            i,j=piv[-2:]
-            g.line((xx(i),y(d[i][col]),xx(j),y(d[j][col])),fill="#bb9aff",width=2)
-    for i in range(5,len(d)):
-        for col,sgn in ((2,1),(3,-1)):
-            hist=[j for j in swings[col] if j+2<i]
-            if not hist:continue
-            j=hist[-1];v=d[j][col]
-            if (d[i][4]-v)*sgn>0 and all((d[k][4]-v)*sgn<=0 for k in range(j+1,i)):
-                if i>len(d)-35:
-                    g.line((xx(j),y(v),xx(i),y(v)),fill="#90c9fa",width=2)
-                    put(xx(i)-25,y(v)-20,"CHoCH" if bias==-sgn else "BOS",13,"#90c9fa")
-                bias=sgn
-    top=max(r[2] for r in d);bottom=min(r[3] for r in d)
-    for v,tag in [(top,"BSL"),(bottom,"SSL")]:
-        put(30,y(v)-18,tag,14,"#d8c092")
-    for ratio in (.382,.5,.618):
-        v=bottom+(top-bottom)*ratio
-        g.line((635,y(v),938,y(v)),fill="#b99b58a0")
-
-    for i,(_,o,h,l,c) in enumerate(d):
-        col="#27dbad" if c>=o else "#ff647f";u=xx(i)
-        g.line((u,y(h),u,y(l)),fill=col,width=2)
-        g.rectangle((u-4,min(y(o),y(c)),u+4,max(y(o),y(c))+1),fill=col)
-    for ratio in (.382,.5,.618):
-        yy=y(bottom+(top-bottom)*ratio)
-        g.rectangle((845,yy-16,939,yy),fill="#091524")
-        put(850,yy-15,f"Fib {ratio:.3f}",13,"#e6bc68")
-    for i in range(0,len(d),16):put(xx(i)-12,610,stamp(d[i][0]),14)
-    if p:
-        for name,v in [("SL",p["sl"]),("ENTRY",p["entry"])]+[(f"TP{i+1}",v) for i,v in enumerate(p["tp"])]:
-            col="#ff647f" if name=="SL" else "#ffcf65"
-            g.line((24,y(v),944,y(v)),fill=col,width=2);put(1024,y(v)-8,f"{name} {v:.2f}",14,col)
-    put(28,677,"PAPER  /  "+(p["id"] if p else "CLOSED BARS"),15)
-    out=io.BytesIO();img.save(out,"PNG");return out.getvalue()
+    return mobile.chart_image(s,f,"overview",p)
 
 async def photo(bot,client,cid,s,f,p=None):
-    blob=await asyncio.to_thread(chart,s,f,p)
-    if not blob:return False
-    r=await client.post("https://api.telegram.org/bot"+bot.token+"/sendPhoto",data={"chat_id":str(cid),"caption":("🔷 PRO" if p and p["id"].startswith("PRO") else "🟡 XAU")+" • "+f+" • virtual"},files={"photo":("chart.png",blob,"image/png")},timeout=12)
-    return r.status_code==200 and r.json().get("ok")
+    return await mobile.send_chart(bot,client,cid,s,f,"overview",p)
 
 def trend_text(s):
     t=s["trends"]
@@ -403,7 +339,7 @@ async def explain(s,args,client):
                 obj=json.loads(answer.strip().removeprefix('```json').strip('` \n'))
                 if obj.get('reply'):return "AI sharhi • Experiential\n"+obj['reply'][:2500]
     except Exception:pass
-    return "AI javob bermadi. Hisoblangan ko‘rsatkichlar\n"+context[:3000]
+    return "AI javob bermadi. /zones orqali zonalarni yoki /strategies orqali alohida metodni ko‘ring."
 
 def cost_of(config):
     return sum(config.get("cost",[0,0,0]))
@@ -419,7 +355,11 @@ async def handle(bot,client,cid,cmd,args,state,pro):
     s=BOARD.get("scan",{})
     config=state.setdefault("config",{})
     x=state.get("book",{});p=pro.get("book",{})
-    if cmd=="/menu":return MENU
+    if cmd in mobile.CMDS or cmd in ("/menu","/chart","/zones","/buy","/sell","/trend"):
+        return await mobile.dispatch(bot,client,cid,cmd,args,s,pro,state)
+    if cmd=="/gpt" and not sx_links.key():
+        return mobile.panel("GPT · ChatGPT Plus\n\nOpenAI API ulanmagan.\nQuyidagi tugma orqali joriy hisobni alohida matn qilib oling va ChatGPT’ga yuboring.",
+                           [[mobile.button("GPT uchun nusxa","/gpt_copy")],mobile.nav()])
     if cmd in sx_links.CMDS:return await sx_links.handle(client,cid,cmd,args,state["_uid"],s,pro,state)
     if cmd=="/risk":return risk(args)
     if cmd=="/cost":
@@ -465,7 +405,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
 
 async def register_menu(bot):
     import app,psycopg
-    labels={"master":"Umumiy tekshiruv","gpt":"OpenAI yoki Plus uchun so‘rov","tv":"TradingView ekrani","tv_setup":"Shaxsiy TV kanalini yangilash","tv_stop":"TV kanalini o‘chirish","pine":"Pine Script misoli","xau":"Dinamik XAUUSD","pro":"SignalX PRO","menu":"Barcha buyruqlar","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
+    labels={"menu":"Bosh menyu","strategies":"11 strategiya • 9 timeframe","strategy":"Timeframe va strategiya","gpt_copy":"GPT uchun nusxa","pro_details":"PRO batafsil","master":"Umumiy tekshiruv","gpt":"OpenAI yoki Plus uchun so‘rov","tv":"TradingView ekrani","tv_setup":"Shaxsiy TV kanalini yangilash","tv_stop":"TV kanalini o‘chirish","pine":"Pine Script misoli","xau":"Dinamik XAUUSD","pro":"SignalX PRO","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Timeframe va grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
     try:
         async with await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=8) as conn:
             users=await (await conn.execute("SELECT abs(recipient) FROM sx_xau_dec26 WHERE id IN (1,2) AND recipient IS NOT NULL")).fetchall()
