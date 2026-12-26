@@ -275,15 +275,7 @@ def transition(state,scan):
     return events
 
 def view(data,enabled):
-    summary=LATEST if LATEST.get("at",0)>=data.get("at",0) else data
-    at=summary.get("at")
-    lines=[HEADER,"Xabarlar "+("yoqilgan" if enabled else "o‘chiq")]
-    if at:
-        lines.append(stamp(at)+" Toshkent"+(" • arxiv" if time.time()-at>180 else ""))
-        lines.append(summary["body"])
-    else:lines.append("Yangi hisoblash boshlandi. Birozdan keyin /xau ni oching.")
-    lines.append(HELP)
-    return "\n".join(lines)[:3990]
+    return sx.mobile.summary(sx.BOARD.get("scan",{}),enabled).text
 
 async def deliver(bot,client,slot,scan):
     from app import db_url
