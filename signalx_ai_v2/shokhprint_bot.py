@@ -243,7 +243,7 @@ class CustomerWebhook:
                     # Keep queued updates during deploys; no getUpdates calls in webhook mode.
                     await self.telegram(client, "setWebhook", {
                         "url": self.url, "secret_token": self.secret,
-                        "allowed_updates": ["message", "business_connection", "business_message"],
+                        "allowed_updates": ["message", "callback_query", "business_connection", "business_message"],
                         "max_connections": 1, "drop_pending_updates": False,
                     })
                     info = await self.telegram(client, "getWebhookInfo", {})
