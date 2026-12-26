@@ -75,6 +75,7 @@ async def command(bot,update):
                 row=await pro_row(conn,owner,slot)
                 if not row or row[0]!=cid:return True
                 pro=dict(row[2],_enabled=row[1])
+                state["_xau_enabled"]=owner>0
                 # Free journal locks before remote calls and CPU-intensive reports.
                 await conn.commit()
                 try:
