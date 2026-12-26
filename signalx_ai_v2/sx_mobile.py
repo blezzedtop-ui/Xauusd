@@ -311,7 +311,7 @@ def callback_args(callback):
     parts=d[3:].split()
     if not parts:return None
     cmd=parts[0];a=parts[1:]
-    if cmd in {"/xau","/menu","/pro","/trend","/entry","/master","/gpt","/gpt_copy","/tv","/news","/stats","/status"}:
+    if cmd in {"/xau","/menu","/pro","/trend","/entry","/master","/gpt","/gpt_status","/gpt_copy","/tv","/news","/stats","/status"}:
         return parts if not a else None
     if cmd in {"/zones","/buy","/sell","/strategies"}:return parts if not a or (len(a)==1 and a[0] in FRAMES) else None
     if cmd=="/strategy":return parts if len(a)==2 and a[0] in FRAMES and a[1] in NAMES else None
