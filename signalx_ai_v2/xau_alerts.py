@@ -3,6 +3,7 @@ import asyncio, datetime as dt, time
 from zoneinfo import ZoneInfo
 import xau_dynamic
 import sx_research as sx
+import sx_mobile as mobile
 
 async def each_chat(fn,bot,client):
     shared={}
@@ -21,11 +22,20 @@ async def verified(bot,client):
 
 async def command(bot,update):
     import hashlib, hmac
-    m=update.get("message") or {}
-    parts=str(m.get("text") or "").split()
+    callback=update.get("callback_query")
+    if callback:
+        if not isinstance(callback,dict):return True
+        parts=mobile.callback_args(callback)
+        if not parts:return True
+        msg=callback.get("message") or {}
+        m={"chat":msg.get("chat"),"from":callback.get("from") or {}}
+    else:
+        m=update.get("message") or {}
+        parts=str(m.get("text") or "").split()
     if not parts:return False
     cmd,_,mention=parts[0].lower().partition("@")
     if mention and mention!="iajavob_bot":return False
+    if cmd=="/xau" and len(parts)>1 and parts[1].upper() in mobile.FRAMES:cmd="/zones"
     arg=parts[1] if len(parts)==2 else ""
     pairing=cmd in ("/start","/xau") and arg.startswith("xau_")
     if not pairing and cmd not in sx.CMDS and cmd not in ("/xau","/xau_on","/xau_stop","/pro","/pro_on","/pro_stop"):return False
@@ -70,6 +80,9 @@ async def command(bot,update):
                     print("XAU_ALERT link already bound",flush=True)
                     return True
                 return await explain()
+            if callback:
+                try:await bot.telegram(client,"answerCallbackQuery",{"callback_query_id":callback["id"]})
+                except Exception:pass
             if cmd in sx.CMDS:
                 if state.get("last_tool")==update["update_id"]:return True
                 row=await pro_row(conn,owner,slot)
@@ -84,7 +97,7 @@ async def command(bot,update):
                 except Exception as exc:
                     print("SX tool",cmd,type(exc).__name__,flush=True)
                     reply="So‘rovni yakunlab bo‘lmadi. /status orqali tekshiring."
-                if reply:await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":reply[:3990]})
+                if reply:await mobile.send(bot,client,cid,reply,callback)
                 from psycopg.types.json import Jsonb
                 patch={"last_tool":update["update_id"]}
                 if cmd=="/cost":patch["config"]=state["config"]
@@ -92,7 +105,7 @@ async def command(bot,update):
                 print("SX completed",cmd,flush=True)
                 return True
             if cmd in ("/pro","/pro_on","/pro_stop"):
-                await pro_command(conn,bot,client,cid,cmd,update["update_id"],owner,slot)
+                await pro_command(conn,bot,client,cid,cmd,update["update_id"],owner,slot,callback)
                 return True
             if update["update_id"]==state.get("cmd"):return True
             if cmd=="/xau_stop":
@@ -109,7 +122,9 @@ async def command(bot,update):
                 print("XAU_ALERT pairing accepted slot",slot,flush=True)
             state["cmd"]=update["update_id"]
             await conn.execute("UPDATE sx_xau_dec26 SET recipient=%s,state=%s WHERE id=%s",(owner,Jsonb(state),slot))
-            await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":reply})
+            result=mobile.summary(sx.BOARD.get("scan",{}),owner==cid)
+            result.text=reply
+            await mobile.send(bot,client,cid,result,callback)
     print("XAU_ALERT private command completed",flush=True)
     return True
 
@@ -146,7 +161,7 @@ async def pro_row(conn,owner,slot):
         await conn.execute("INSERT INTO sx_pro_notify VALUES(%s,%s,%s,'{}') ON CONFLICT DO NOTHING",(slot,abs(owner),True))
     return await (await conn.execute("SELECT recipient,enabled,data FROM sx_pro_notify WHERE id=%s FOR UPDATE",(slot,))).fetchone()
 
-async def pro_command(conn,bot,client,cid,cmd,uid,owner,slot):
+async def pro_command(conn,bot,client,cid,cmd,uid,owner,slot,callback=None):
     from psycopg.types.json import Jsonb
     row=await pro_row(conn,owner,slot)
     if not row or row[0]!=cid:return
@@ -156,16 +171,8 @@ async def pro_command(conn,bot,client,cid,cmd,uid,owner,slot):
         enabled=cmd=="/pro_on"
         if enabled:data.pop("seen",None)
     data["cmd"]=uid
-    lines=[PRO,"Bildirishnomalar "+("yoqilgan" if enabled else "o‘chiq")]
-    if data.get("snapshot"):
-        lines.append("Oxirgi hisob • "+localstamp(data["at"])+" Toshkent")
-        if time.time()-data["at"]>420:
-            lines.append("Arxiv • yangi signal sifatida ishlatmang.")
-        lines.extend(data["snapshot"])
-    else:lines.append("Hisoblash kutilmoqda.")
-    lines.append("/pro_on • yoqish   /pro_stop • to‘xtatish")
     await conn.execute("UPDATE sx_pro_notify SET enabled=%s,data=%s WHERE id=%s",(enabled,Jsonb(data),slot))
-    await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"\n".join(lines)[:4000]})
+    await mobile.send(bot,client,cid,mobile.pro_panel(data,enabled),callback)
     print("SXPRO private command sent",flush=True)
 
 def plan_text(plan):
