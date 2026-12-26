@@ -2960,6 +2960,33 @@ async def shokhprint_answer(messages):
     return shokhprint_local_answer(messages)
 
 
+async def monitor_telegram(bot):
+    if not bot.enabled:return
+    async def inspect_hook():
+        async with httpx.AsyncClient(timeout=10) as client:
+            info=await bot.telegram(client,"getWebhookInfo",{})
+        target="matched" if info.get("url")==bot.url else ("other" if info.get("url") else "empty")
+        pending=int(info.get("pending_update_count",0))
+        age=int(time.time())-int(info.get("last_error_date",0))
+        err=info.get("last_error_message","").lower()
+        reason=next((v for v in ("timeout","timed out","refused","403","404","503","502","500","ssl","connection reset") if v in err),"other" if err else "none")
+        summary=(target,pending,reason,info.get("last_error_date"))
+        if summary!=getattr(bot,"hook_summary",None):
+            print(f"TG delivery target={target} pending={pending} error={reason} age={age if err else '-'}",flush=True)
+            bot.hook_summary=summary
+        return target
+    try:await asyncio.wait_for(inspect_hook(),3)
+    except Exception as exc:print("TG initial check",type(exc).__name__,flush=True)
+    await bot.register()
+    if not bot.ready:return
+    while True:
+        try:
+            if await inspect_hook()=="empty":
+                await bot.register()
+        except Exception as exc:
+            print("TG check",type(exc).__name__,flush=True)
+        await asyncio.sleep(120)
+
 @asynccontextmanager
 async def lifespan(app):
     try:
@@ -2981,7 +3008,7 @@ async def lifespan(app):
     else:
         print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
     app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
-    tasks.append(asyncio.create_task(app.state.customer_webhook.register()))
+    tasks.append(asyncio.create_task(monitor_telegram(app.state.customer_webhook)))
     import xau_alerts
     tasks.append(asyncio.create_task(xau_alerts.run(app.state.customer_webhook)))
     try:
@@ -3055,6 +3082,8 @@ async def telegram_customer_webhook(request:Request):
     except (ValueError,TypeError):
         raise HTTPException(400,"Invalid Telegram update")
     try:
+        if update.get("message"):
+            print("TG direct update received",flush=True)
         import xau_alerts
         if not await xau_alerts.command(bot,update):
             await bot.handle(update)
