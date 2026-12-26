@@ -22,7 +22,7 @@ def stamp(t):
 def valid(r):
     return all(math.isfinite(v) for v in r) and 0<r[3]<=min(r[1],r[4])<=max(r[1],r[4])<=r[2]
 
-def parse(data,symbol,frame,now):
+def parse(data,symbol,frame,now,limit=400):
     if data.get("symbol")!=symbol or data.get("interval")!=INTERVAL[frame]:return []
     rows={}
     for b in data.get("bars",[]):
@@ -30,13 +30,13 @@ def parse(data,symbol,frame,now):
         t=int(datetime.fromisoformat(b["openTime"].replace("Z","+00:00")).timestamp())
         r=[t]+[float(b[k]) for k in ("open","high","low","close")]
         if t+FRAMES[frame]<=now and valid(r):rows[t]=r
-    return sorted(rows.values())[-400:]
+    return sorted(rows.values())[-limit:]
 
-async def bq(client,sym,frame,now):
+async def bq(client,sym,frame,now,limit=400):
     async with LIMIT:
-        r=await client.get("https://biquote.io/api/"+sym+"/ohlc",params={"interval":INTERVAL[frame],"limit":400},timeout=10)
+        r=await client.get("https://biquote.io/api/"+sym+"/ohlc",params={"interval":INTERVAL[frame],"limit":limit},timeout=10)
         r.raise_for_status()
-        return parse(r.json(),sym,frame,now)
+        return parse(r.json(),sym,frame,now,limit)
 
 async def td(client,sym,frame):
     import app
@@ -52,6 +52,26 @@ def bucket(f,t):
     if f=="MN1":return (d.year,d.month)
     if f=="W1":return tuple(d.isocalendar()[:2])
     return t//FRAMES[f]
+
+def silver_periods(daily,f,now):
+    # Only complete calendar periods with daily coverage at both ends.
+    groups={}
+    for row in daily:
+        day=datetime.fromtimestamp(row[0],timezone.utc)
+        if day.weekday()>=5:continue
+        start=row[0]-day.weekday()*86400 if f=="W1" else int(day.replace(day=1).timestamp())
+        groups.setdefault(start,[]).append(row)
+    out=[]
+    for start,g in sorted(groups.items()):
+        if f=="W1":end=start+604800
+        else:
+            d=datetime.fromtimestamp(start,timezone.utc)
+            end=int(d.replace(year=d.year+int(d.month==12),month=d.month%12+1).timestamp())
+        if end>now or len(g)<(4 if f=="W1" else 17):continue
+        if g[0][0]-start>3*86400 or end-g[-1][0]>4*86400:continue
+        if any(y[0]-x[0]>4*86400 for x,y in zip(g,g[1:])):continue
+        out.append([start,g[0][1],max(r[2] for r in g),min(r[3] for r in g),g[-1][4]])
+    return out
 
 async def load_frame(client,f,now,opened):
     key=bucket(f,now)
@@ -69,9 +89,6 @@ async def load_frame(client,f,now,opened):
             if len(alt)>=40 and (len(a)<40 or at>end):
                 a,end,source=alt,at,"Twelve Data"
         except Exception as e:print("DYN Twelve",f,type(e).__name__,flush=True)
-    if f not in INTERVAL:
-        try:b,_=await td(client,"XAG/USD",f)
-        except Exception:pass
     if len(a)<40 or end>now or not valid(a[-1]):return None
     live=opened and 0<=now-end<FRAMES[f]
     item=dict(key=key,rows=a,peer=b,source=source,end=end,live=live,td=td_close)
@@ -156,6 +173,16 @@ async def scan(client):
     order=("M1","M5","M15","M30","H1","H4","D1","W1","MN1")
     items=await asyncio.gather(*(load_frame(client,f,now,opened) for f in order),return_exceptions=True)
     feeds={f:v for f,v in zip(order,items) if isinstance(v,dict)}
+    targets=[f for f in ("W1","MN1") if f in feeds and not feeds[f].get("silver_checked")]
+    if targets:
+        try:
+            daily=await bq(client,"XAGUSD","D1",now,1000)
+            for f in targets:
+                feeds[f]["peer"]=silver_periods(daily,f,now)
+                feeds[f]["silver_checked"]=True
+                print("DYN silver periods",f,len(feeds[f]["peer"]),flush=True)
+        except Exception as e:
+            print("DYN silver history",type(e).__name__,flush=True)
     levels={};smt=[];lines=[];sources=set()
     for f in FRAMES:
         item=feeds.get(f)
@@ -182,7 +209,7 @@ async def scan(client):
     for found in levels.values():
         for z in found.values():
             if z["strong"]:lines.append("★ "+label(z)+" • "+reason(z))
-    print("DYN scan",len(levels),"frames; SMT",len(smt),"sources",sorted(sources),"active",active,flush=True)
+    print("DYN scan",len(levels),"frames; SMT",smt,"sources",sorted(sources),"active",active,flush=True)
     return dict(at=now,body="\n".join(head+lines),feeds=feeds,levels=levels,active=active)
 
 def transition(state,scan):
@@ -233,7 +260,9 @@ async def deliver(bot,client,slot,scan):
     from psycopg.types.json import Jsonb
     async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
         row=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=%s FOR UPDATE",(slot,))).fetchone()
-        if not row or not row[0] or row[0]<1:return
+        if not row or not row[0] or row[0]<1:
+            if not getattr(deliver,"checked",False):print("DYN paused or unpaired slot",slot,flush=True)
+            return
         cid,state=row
         data=state.setdefault("dynamic",{})
         if data.get("at",0)>=scan["at"]:return
@@ -264,6 +293,7 @@ async def worker(bot):
                     for slot in (1,2):
                         try:await deliver(bot,client,slot,result)
                         except Exception as exc:print("DYN delivery",slot,type(exc).__name__,flush=True)
+                    deliver.checked=True
             except Exception as e:print("DYN scan error",type(e).__name__,flush=True)
             try:await asyncio.wait_for(WAKE.wait(),timeout=60-(time.time()-7)%60)
             except asyncio.TimeoutError:pass
