@@ -357,10 +357,15 @@ async def handle(bot,client,cid,cmd,args,state,pro):
     x=state.get("book",{});p=pro.get("book",{})
     if cmd in mobile.CMDS or cmd in ("/menu","/chart","/zones","/buy","/sell","/trend"):
         return await mobile.dispatch(bot,client,cid,cmd,args,s,pro,state)
-    if cmd=="/gpt" and not sx_links.key():
+    if cmd=="/gpt" and not sx_links.configured():
         return mobile.panel("GPT · ChatGPT Plus\n\nOpenAI API ulanmagan.\nQuyidagi tugma orqali joriy hisobni alohida matn qilib oling va ChatGPT’ga yuboring.",
                            [[mobile.button("GPT uchun nusxa","/gpt_copy")],mobile.nav()])
-    if cmd in sx_links.CMDS:return await sx_links.handle(client,cid,cmd,args,state["_uid"],s,pro,state)
+    if cmd in sx_links.CMDS:
+        result=await sx_links.handle(client,cid,cmd,args,state["_uid"],s,pro,state)
+        if cmd in ("/gpt","/gpt_status"):
+            return mobile.panel(result,[[mobile.button("🤖 GPT tahlil","/gpt"),mobile.button("Holat","/gpt_status")],
+                [mobile.button("GPT uchun nusxa","/gpt_copy"),mobile.button("MASTER","/master")],mobile.nav()])
+        return result
     if cmd=="/risk":return risk(args)
     if cmd=="/cost":
         try:
@@ -384,7 +389,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
         except Exception:pass
         return news()+"\n\nGeosiyosat • Google News • faqat kuzatuv\n"+("\n".join(extra) or "Manba mavjud emas")
     if cmd=="/status":
-        return "Webhook faol • Render Free\n"+("XAU "+("ON " if state.get("_xau_enabled") else "OFF ")+stamp(s["at"])+" • "+("bozor ochiq" if s["opened"] else "bozor yopiq")+"\n"+"\n".join(f+' '+v['source']+' '+stamp(v['end']) for f,v in s["feeds"].items()) if s else "Tahlil yuklanmoqda")+"\nPRO "+("yoqilgan" if pro.get("_enabled") else "o‘chiq")+"\n"+(gate(time.time()) or CAL.get("source","Kalendar faol"))
+        return "Webhook faol • Render Free\n"+("XAU "+("ON " if state.get("_xau_enabled") else "OFF ")+stamp(s["at"])+" • "+("bozor ochiq" if s["opened"] else "bozor yopiq")+"\n"+"\n".join(f+' '+v['source']+' '+stamp(v['end']) for f,v in s["feeds"].items()) if s else "Tahlil yuklanmoqda")+"\nPRO "+("yoqilgan" if pro.get("_enabled") else "o‘chiq")+"\n"+(gate(time.time()) or CAL.get("source","Kalendar faol"))+"\n\n"+sx_links.provider_status()
     if not s:return "Server uyg‘onmoqda. Tahlil uchun 1 daqiqadan so‘ng qayta so‘rang."
     head="🟡 XAU • "+stamp(s["at"])+" Toshkent"+(" • arxiv" if time.time()-s["at"]>180 or not s["active"] else "")+"\n"
     if cmd=="/trend":return head+trend_text(s)
@@ -405,7 +410,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
 
 async def register_menu(bot):
     import app,psycopg
-    labels={"menu":"Bosh menyu","strategies":"11 strategiya • 9 timeframe","strategy":"Timeframe va strategiya","gpt_copy":"GPT uchun nusxa","pro_details":"PRO batafsil","master":"Umumiy tekshiruv","gpt":"OpenAI yoki Plus uchun so‘rov","tv":"TradingView ekrani","tv_setup":"Shaxsiy TV kanalini yangilash","tv_stop":"TV kanalini o‘chirish","pine":"Pine Script misoli","xau":"Dinamik XAUUSD","pro":"SignalX PRO","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Timeframe va grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
+    labels={"menu":"Bosh menyu","strategies":"11 strategiya • 9 timeframe","strategy":"Timeframe va strategiya","gpt_copy":"GPT uchun nusxa","pro_details":"PRO batafsil","master":"Umumiy tekshiruv","gpt":"GPT tahlili va provayder zaxirasi","gpt_status":"GPT ulanish holati","tv":"TradingView ekrani","tv_setup":"Shaxsiy TV kanalini yangilash","tv_stop":"TV kanalini o‘chirish","pine":"Pine Script misoli","xau":"Dinamik XAUUSD","pro":"SignalX PRO","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Timeframe va grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
     try:
         async with await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=8) as conn:
             users=await (await conn.execute("SELECT abs(recipient) FROM sx_xau_dec26 WHERE id IN (1,2) AND recipient IS NOT NULL")).fetchall()
