@@ -2982,9 +2982,8 @@ async def lifespan(app):
         print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
     app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
     tasks.append(asyncio.create_task(app.state.customer_webhook.register()))
-    if os.getenv("XAU_ALERT_CHAT_ID", "").strip():
-        import xau_alerts
-        tasks.append(asyncio.create_task(xau_alerts.run()))
+    import xau_alerts
+    tasks.append(asyncio.create_task(xau_alerts.run(app.state.customer_webhook)))
     try:
         yield
     finally:
@@ -3056,7 +3055,9 @@ async def telegram_customer_webhook(request:Request):
     except (ValueError,TypeError):
         raise HTTPException(400,"Invalid Telegram update")
     try:
-        await bot.handle(update)
+        import xau_alerts
+        if not await xau_alerts.command(bot,update):
+            await bot.handle(update)
     except Exception as exc:
         print("SHOKHPRINT_BOT: webhook processing retry ("+type(exc).__name__+")",flush=True)
         raise HTTPException(503,"Telegram update temporarily unavailable")
