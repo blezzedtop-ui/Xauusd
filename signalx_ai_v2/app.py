@@ -2982,6 +2982,9 @@ async def lifespan(app):
         print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
     app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
     tasks.append(asyncio.create_task(app.state.customer_webhook.register()))
+    if os.getenv("XAU_ALERT_CHAT_ID", "").strip():
+        import xau_alerts
+        tasks.append(asyncio.create_task(xau_alerts.run()))
     try:
         yield
     finally:
