@@ -8,11 +8,15 @@ TZ=ZoneInfo("Asia/Tashkent")
 NY=ZoneInfo("America/New_York")
 BOARD={}
 CAL={}
-CMDS=set("/menu /trend /zones /buy /sell /entry /liquidity /chart /news /stats /risk /backtest /status /ai /correlation /history /cost".split())
+import sx_links
+CMDS=sx_links.CMDS | set("/menu /trend /zones /buy /sell /entry /liquidity /chart /news /stats /risk /backtest /status /ai /correlation /history /cost".split())
 MENU="""🟡 XAU • Tahlil
 /xau   /trend   /zones   /buy   /sell
 /entry   /liquidity   /chart H1
 /news   /correlation   /ai Nega SELL?
+
+🔶 /master   /gpt   /tv
+/tv_setup • yangi kanal   /tv_stop   /pine
 
 🔷 SIGNALX PRO
 /pro   /pro_on   /pro_stop
@@ -416,6 +420,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
     config=state.setdefault("config",{})
     x=state.get("book",{});p=pro.get("book",{})
     if cmd=="/menu":return MENU
+    if cmd in sx_links.CMDS:return await sx_links.handle(client,cid,cmd,args,state["_uid"],s,pro,state)
     if cmd=="/risk":return risk(args)
     if cmd=="/cost":
         try:
@@ -460,7 +465,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
 
 async def register_menu(bot):
     import app,psycopg
-    labels={"xau":"Dinamik XAUUSD","pro":"SignalX PRO","menu":"Barcha buyruqlar","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
+    labels={"master":"Umumiy tekshiruv","gpt":"OpenAI yoki Plus uchun so‘rov","tv":"TradingView ekrani","tv_setup":"Shaxsiy TV kanalini yangilash","tv_stop":"TV kanalini o‘chirish","pine":"Pine Script misoli","xau":"Dinamik XAUUSD","pro":"SignalX PRO","menu":"Barcha buyruqlar","trend":"Trendlar","zones":"Zonalar va ball","buy":"BUY zonalari","sell":"SELL zonalari","entry":"Virtual rejalar","chart":"Grafik","liquidity":"Likvidlik","news":"USD va geosiyosat","correlation":"Korrelyatsiya","stats":"Statistika","history":"Signal jurnali","backtest":"Tarixiy sinov","risk":"Lot hisoblash","cost":"Sinov xarajatlari","ai":"AI tahlili","status":"Holat","xau_on":"XAU yoqish","xau_stop":"XAU to‘xtatish","pro_on":"PRO yoqish","pro_stop":"PRO to‘xtatish","start":"Botni ochish","reset":"Suhbatni tozalash"}
     try:
         async with await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=8) as conn:
             users=await (await conn.execute("SELECT abs(recipient) FROM sx_xau_dec26 WHERE id IN (1,2) AND recipient IS NOT NULL")).fetchall()
