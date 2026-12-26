@@ -11,13 +11,13 @@ def check(buy):
     z["last"]=2100
     assert "sinovda" in x.advance(z,bars,[])
     bars.append(bar(2400,99,106,98,105))
-    assert x.advance(z,bars,[]) is None and z["stage"]==2
+    assert z["stage"]==1 and x.advance(z,bars,[]) and z["stage"]==2
     bars.append(bar(2700,98,100,96,99))
     assert x.advance(z,bars,[]) is None and z["stage"]==2
     bars.append(bar(3000,99,100,97,99))
     x.advance(z,bars,[])
     bars.append(bar(3300,99,102,98,101))
-    assert x.advance(z,bars,[bar(2700,98,102,96,101)]) is None and z["stage"]==3
+    assert x.advance(z,bars,[bar(2700,98,102,96,101)]) and z["stage"]==3
     bars.append(bar(3600,98,102,96,101))
     assert "✅" in x.advance(z,bars,[])
     assert not x.advance(z,bars,[])
@@ -34,3 +34,32 @@ b["isOpen"]=False
 assert len(x.parse(payload,"XAUUSD","M1",2000000000))==1
 assert not x.parse(payload,"XAUUSD","M1",1)
 print("Dynamic XAU passed")
+
+import sx_research as r
+def plan():
+    return r.make('XAU','H1','BUY',0,100,99,[101,102,103,104],'SNR')
+p=plan()
+r.paper_step(p,[0,100,105,98,104])
+assert p['status']=='SL' and p['net']==-1
+p=plan()
+r.paper_step(p,[0,100,102,99.5,101])
+assert p['hits']==0
+r.paper_step(p,[300,101,102,100,101])
+assert p['hits']==2
+r.paper_step(p,[600,101,104,99,103],cost=.1)
+assert p['status']=='BE' and p['net']==.65
+p=plan()
+for i in range(12):r.paper_step(p,[i*300,102,103,101,102])
+assert p['status']=='EXPIRED'
+assert r.gate(1)
+r.CAL.update(at=1900000000,events=[(1900000000,"Test")])
+assert r.gate(1900000001)=="Test" and not r.gate(1900002000)
+r.CAL.clear()
+assert '0.010000' in r.risk('1000 1 3600 3590 100 0.01'.split())
+assert r.grade(dict(side='BUY',stage=4,touches=3,src=['snr','fibonacci','ict','trendline','smt']),dict(H1='BUY',D1='BUY'))==100
+from math import sin
+bars=[[1700000000+300*i,100+sin(i),102+sin(i),99+sin(i),101+sin(i)] for i in range(90)]
+sample=dict(feeds=dict(H1=dict(rows=bars,source='test')),levels={},trends={})
+assert r.chart(sample,'H1',plan()).startswith(b'\x89PNG')
+assert r.correlation({i:i+10 for i in range(35)},{i:i+10 for i in range(35)}).startswith('+1.00')
+print('SX research tests passed')
