@@ -1,4 +1,5 @@
 """Private paper journal and diagnostics. Never places orders."""
+import json
 import asyncio, datetime as dt, hashlib, io, math, os, statistics, time
 from zoneinfo import ZoneInfo
 import httpx
@@ -390,11 +391,13 @@ async def explain(s,args,client):
     import app
     prompt=" ".join(args)[:450] or "Trend va yaqin zonalarni tushuntir"
     context=(stamp(s["at"])+" Toshkent\n"+trend_text(s)+"\n"+s["body"]+"\n"+liquidity(s)+"\n"+news())
-    messages=[{"role":"system","content":"O‘zbek tilida faqat quyidagi XAU kuzatuvlari asosida 5 qisqa jumlada javob ber. Signal yaratma, kafolat bermagin, ma'lumot bo‘lmasa ayt. Sana va bozor holatini ko‘rsat. "+context},{"role":"user","content":prompt}]
+    messages=[{"role":"system","content":"O‘zbek tilida faqat quyidagi XAU kuzatuvlari asosida 5 qisqa jumlada javob ber. Signal yaratma, kafolat bermagin, ma'lumot bo‘lmasa ayt. Sana va bozor holatini ko‘rsat. Faqat JSON qaytar: {\"reply\":\"matn\",\"items\":[]}. "+context},{"role":"user","content":prompt}]
     try:
         if app.AI_SETTINGS["free"]:
             answer=await asyncio.wait_for(app.shokhprint_explabs(client,messages),9)
-            if answer:return "AI sharhi • Experiential\n"+answer[:2500]
+            if answer:
+                obj=json.loads(answer.strip().removeprefix('```json').strip('` \n'))
+                if obj.get('reply'):return "AI sharhi • Experiential\n"+obj['reply'][:2500]
     except Exception:pass
     return "AI javob bermadi. Hisoblangan ko‘rsatkichlar\n"+context[:3000]
 
@@ -423,7 +426,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
         return cost_text(config)
     if cmd=="/stats":return stats(x,p)+"\n"+cost_text(config)
     if cmd=="/history":return history((x,p))
-    if cmd=="/entry":return "Virtual kuzatuv • mavjud rejalar\n"+history((x,p),True)
+    if cmd=="/entry":return "Virtual kuzatuv • mavjud rejalar\n"+history((x,p),True)+"\n"+(gate(time.time()) or CAL.get("source",""))
     if cmd=="/news":
         await calendar(client)
         extra=[]
@@ -436,7 +439,7 @@ async def handle(bot,client,cid,cmd,args,state,pro):
         except Exception:pass
         return news()+"\n\nGeosiyosat • Google News • faqat kuzatuv\n"+("\n".join(extra) or "Manba mavjud emas")
     if cmd=="/status":
-        return "Webhook faol • Render Free\n"+("XAU "+stamp(s["at"])+" • "+("bozor ochiq" if s["opened"] else "bozor yopiq")+"\n"+"\n".join(f+' '+v['source']+' '+stamp(v['end']) for f,v in s["feeds"].items()) if s else "Tahlil yuklanmoqda")+"\nPRO "+("yoqilgan" if pro.get("_enabled") else "o‘chiq")+"\n"+(gate(time.time()) or "Kalendar faol")
+        return "Webhook faol • Render Free\n"+("XAU "+("ON " if state.get("_xau_enabled") else "OFF ")+stamp(s["at"])+" • "+("bozor ochiq" if s["opened"] else "bozor yopiq")+"\n"+"\n".join(f+' '+v['source']+' '+stamp(v['end']) for f,v in s["feeds"].items()) if s else "Tahlil yuklanmoqda")+"\nPRO "+("yoqilgan" if pro.get("_enabled") else "o‘chiq")+"\n"+(gate(time.time()) or CAL.get("source","Kalendar faol"))
     if not s:return "Server uyg‘onmoqda. Tahlil uchun 1 daqiqadan so‘ng qayta so‘rang."
     head="🟡 XAU • "+stamp(s["at"])+" Toshkent"+(" • arxiv" if time.time()-s["at"]>180 or not s["active"] else "")+"\n"
     if cmd=="/trend":return head+trend_text(s)
