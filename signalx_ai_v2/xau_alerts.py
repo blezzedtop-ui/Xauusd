@@ -86,9 +86,8 @@ async def poll(bot,client):
     async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
         await conn.execute("CREATE TABLE IF NOT EXISTS sx_xau_dec26 (id int primary key, recipient bigint, state jsonb not null)")
         row=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=1 FOR UPDATE SKIP LOCKED")).fetchone()
-        if not row or not row[0]:return
+        if not row or not row[0] or row[0]<1:return
         cid,state=row
-        if cid!=bot.destination:return
         now=int(time.time())
         if now>=END:
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"XAUUSD • 24-dekabr rejasi tugadi. Zonalarni yangilang."})
@@ -124,29 +123,68 @@ async def worker(bot):
                 print("XAU monitor:",type(exc).__name__,flush=True)
             await asyncio.sleep(300-(time.time()-40)%300)
 
-async def run():
-    import os, httpx, psycopg
+PAIR_HASH="41e35cb7814864b188bf4257df1dd100442f3dc86e1639b72b0d9bb24dc27206"
+TABLE="CREATE TABLE IF NOT EXISTS sx_xau_dec26 (id int primary key, recipient bigint, state jsonb not null)"
+
+async def verified(bot,client):
+    me=await bot.telegram(client,"getMe",{})
+    return me.get("username","").lower()=="iajavob_bot"
+
+async def command(bot,update):
+    import hashlib, hmac
+    m=update.get("message") or {}
+    cmd=str(m.get("text","")).strip()
+    pairing=cmd.startswith("/start xau_")
+    if not pairing and cmd not in ("/xau","/xau_stop"):return False
+    chat=m.get("chat") or {}
+    cid=chat.get("id")
+    if (chat.get("type")!="private" or type(cid)!=int or cid<=0 or
+        m.get("from",{}).get("id")!=cid or m.get("from",{}).get("is_bot") or
+        m.get("business_connection_id") or m.get("forward_origin")):return True
+    if pairing and not hmac.compare_digest(hashlib.sha256(cmd[11:].encode()).hexdigest(),PAIR_HASH):return True
+    import httpx, psycopg
+    from psycopg.types.json import Jsonb
     from app import db_url
-    from shokhprint_bot import CustomerWebhook
-    raw=os.getenv("XAU_ALERT_CHAT_ID","").strip()
-    if not raw or not raw.lstrip("-").isdigit() or not int(raw):return
-    cid=int(raw)
-    sender=CustomerWebhook(None)
-    sender.token=os.getenv("XAU_ALERT_BOT_TOKEN","").strip() or sender.token
-    if not sender.token:return
+    async with httpx.AsyncClient(timeout=12) as client:
+        if not await verified(bot,client):return True
+        async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
+            await conn.execute(TABLE)
+            await conn.execute("INSERT INTO sx_xau_dec26 VALUES(1,NULL,'{}') ON CONFLICT DO NOTHING")
+            owner,state=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=1 FOR UPDATE")).fetchone()
+            if owner is None and not pairing or owner is not None and abs(owner)!=cid:return True
+            if update["update_id"]==state.get("cmd"):return True
+            if time.time()>=END:
+                reply="XAUUSD rejasi tugagan."
+            elif cmd=="/xau_stop":
+                owner=-cid
+                reply="XAUUSD xabarlari to‘xtatildi."
+            elif owner and owner<0 and not pairing:
+                reply="XAUUSD o‘chirilgan. Ulanish havolasini qayta oching."
+            else:
+                if owner!=cid:state={"last":int(time.time())}
+                owner=cid
+                reply=MAP+"\n/xau — zonalar\n/xau_stop — to‘xtatish"
+            state["cmd"]=update["update_id"]
+            await conn.execute("UPDATE sx_xau_dec26 SET recipient=%s,state=%s WHERE id=1",(owner,Jsonb(state)))
+            await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":reply})
+    print("XAU_ALERT private command completed",flush=True)
+    return True
+
+async def run(bot):
+    import httpx, psycopg
+    from app import db_url
+    if not bot.enabled:return
     while time.time()<END:
         try:
+            async with httpx.AsyncClient(timeout=12) as client:
+                if not await verified(bot,client):
+                    print("XAU_ALERT wrong bot, disabled",flush=True)
+                    return
             async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
-                await conn.execute("CREATE TABLE IF NOT EXISTS sx_xau_dec26 (id int primary key, recipient bigint, state jsonb not null)")
-                await conn.execute("INSERT INTO sx_xau_dec26 VALUES(1,NULL,'{}') ON CONFLICT DO NOTHING")
-                old=await (await conn.execute("SELECT recipient FROM sx_xau_dec26 WHERE id=1 FOR UPDATE")).fetchone()
-                if old[0]!=cid:
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        await sender.telegram(client,"sendMessage",{"chat_id":cid,"text":MAP})
-                    await conn.execute("UPDATE sx_xau_dec26 SET recipient=%s,state=%s WHERE id=1",(cid,psycopg.types.json.Jsonb({"last":int(time.time())})))
-            sender.destination=cid
-            await worker(sender)
+                await conn.execute(TABLE)
+            print("XAU_ALERT iajavob_bot verified, storage ready",flush=True)
+            await worker(bot)
             return
         except Exception as exc:
-            print("XAU initialization:",type(exc).__name__,flush=True)
-            await asyncio.sleep(300)
+            print("XAU_ALERT initialization:",type(exc).__name__,flush=True)
+            await asyncio.sleep(60)
