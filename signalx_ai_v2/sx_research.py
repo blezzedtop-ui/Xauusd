@@ -174,12 +174,37 @@ def week(t):
     d=dt.datetime.fromtimestamp(t,NY).date()
     return d-dt.timedelta(days=(d.weekday()+1)%7)
 
+def official(now,ical):
+    import re
+    # Confirmed snapshot of BLS January and the Fed's published 2027 dates.
+    dates={"20261230T140000":"FOMC minutes","20270105T100000":"JOLTS","20270108T083000":"NFP / ishsizlik","20270113T083000":"CPI","20270114T083000":"PPI"}
+    for md in ("0127","0317","0428","0609","0728","0915","1117"):
+        dates["2027"+md+"T140000"]="FOMC"
+        dates["2027"+md+"T143000"]="Fed matbuot anjumani"
+    events={int(dt.datetime.strptime(d,"%Y%m%dT%H%M%S").replace(tzinfo=NY).timestamp()):v for d,v in dates.items()}
+    releases=[]
+    for raw in ical.replace("\r","").split("BEGIN:VEVENT")[1:]:
+        start=re.search(r"^DTSTART([^:]*):([0-9T]+Z?)$",raw,re.M)
+        title=re.search(r"^SUMMARY:(.+)$",raw,re.M)
+        if not start or not title:continue
+        try:
+            t=int(dt.datetime.strptime(start[2].rstrip("Z"),"%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc if start[2].endswith("Z") else NY).timestamp())
+        except ValueError:continue
+        releases.append(t)
+        if any(q in title[1].lower() for q in ("employment situation","consumer price","producer price","job openings","employment cost")):
+            events.setdefault(t,title[1][:85])
+    cutoff=dt.datetime(2027,2,1,tzinfo=NY).timestamp()
+    supported=dt.datetime(2026,12,26,tzinfo=NY).timestamp()<=now<cutoff
+    if releases and max(releases)>now+7*86400 and now<dt.datetime(2027,12,1,tzinfo=NY).timestamp() and min(releases)<now+7*86400:
+        supported=True
+    return sorted(events.items()),supported
+
 async def calendar(client):
     now=int(time.time())
     if now-CAL.get("tried",0)<900:return
     CAL["tried"]=now
     try:
-        r=await client.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json",timeout=6)
+        r=await client.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json",timeout=5)
         r.raise_for_status()
         items=r.json()
         if not isinstance(items,list) or not items:raise ValueError()
@@ -191,16 +216,27 @@ async def calendar(client):
             if week(t)!=week(now):continue
             covered=True
             if item["country"]=="USD" and item["impact"]=="High":events.append((t,str(item["title"])[:100]))
-        if covered:CAL.update(at=now,events=sorted(events))
-        print("SX calendar",covered,len(events),flush=True)
-    except Exception as e:print("SX calendar",type(e).__name__,flush=True)
+        if covered:
+            CAL.update(at=now,events=sorted(events),source="Forex Factory • USD High")
+            print("SX calendar FF",len(events),flush=True)
+            return
+    except Exception as e:print("SX calendar FF",type(e).__name__,getattr(getattr(e,"response",None),"status_code",0),flush=True)
+    ical=""
+    try:
+        r=await client.get("https://www.bls.gov/schedule/news_release/bls.ics",timeout=5)
+        if r.status_code==200 and "BEGIN:VEVENT" in r.text:ical=r.text
+    except Exception:pass
+    events,ok=official(now,ical)
+    if ok:
+        CAL.update(at=now,events=events,source="BLS + Fed • qisman zaxira • "+("BLS onlayn" if ical else "31.01.27 gacha"))
+    print("SX calendar BLS + Fed",ok,bool(ical),flush=True)
 def gate(t):
     if not CAL.get("at") or abs(CAL["at"]-t)>3600 or week(CAL["at"])!=week(t):return "Kalendar tasdiqlanmadi"
     return next((name for ts,name in CAL["events"] if abs(ts-t)<=1800),"")
 def news():
     now=int(time.time())
     if gate(now)=="Kalendar tasdiqlanmadi":return "Kalendar tasdiqlanmadi. Yangi entry vaqtincha yopiq."
-    return "USD • High • ±30 daqiqa • Forex Factory\n"+("\n".join(stamp(t)+" "+name for t,name in CAL["events"] if t>=now-1800) or "Shu hafta boshqa rejalashtirilgan xabar topilmadi.")
+    return CAL["source"]+" • ±30 daqiqa\n"+("\n".join(stamp(t)+" "+name for t,name in CAL["events"] if now-1800<=t<=now+31*86400) or "Jadvalda yaqin tadbir yo‘q.")
 def correlation(a,b,yield_change=False):
     shared=sorted(set(a)&set(b))[-61:]
     if len(shared)<21 or shared[-1]<max(a)-5*86400:return "yetarli mos tarix yo‘q"
@@ -238,7 +274,7 @@ async def correlations(client,s):
         lines.append(k+" • "+(correlation(a,b,k.startswith("DGS")) if isinstance(b,dict) else "manba mavjud emas"))
     lines.append("Biquote • FRED • Yahoo Finance")
     result="\n".join(lines);CORR.update(at=time.time(),text=result)
-    print("SX correlations",sum(isinstance(b,dict) and bool(b) for b in data),flush=True)
+    print("SX correlations",lines[2:-1],flush=True)
     return result
 
 def test_strategy(s,key,f,cost):
@@ -323,11 +359,15 @@ def chart(s,f,p=None):
     for ratio in (.382,.5,.618):
         v=bottom+(top-bottom)*ratio
         g.line((635,y(v),938,y(v)),fill="#b99b58a0")
-        put(855,y(v)-15,f"Fib {ratio:.3f}",12,"#e6bc68")
+
     for i,(_,o,h,l,c) in enumerate(d):
         col="#27dbad" if c>=o else "#ff647f";u=xx(i)
         g.line((u,y(h),u,y(l)),fill=col,width=2)
         g.rectangle((u-4,min(y(o),y(c)),u+4,max(y(o),y(c))+1),fill=col)
+    for ratio in (.382,.5,.618):
+        yy=y(bottom+(top-bottom)*ratio)
+        g.rectangle((845,yy-16,939,yy),fill="#091524")
+        put(850,yy-15,f"Fib {ratio:.3f}",13,"#e6bc68")
     for i in range(0,len(d),16):put(xx(i)-12,610,stamp(d[i][0]),14)
     if p:
         for name,v in [("SL",p["sl"]),("ENTRY",p["entry"])]+[(f"TP{i+1}",v) for i,v in enumerate(p["tp"])]:
