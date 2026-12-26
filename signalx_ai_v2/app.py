@@ -3019,6 +3019,8 @@ async def lifespan(app):
         tasks=[asyncio.create_task(run()) for run in
                (worker,free_catalog_worker,live_quote_worker,live_health_worker,diagnostic_worker)]
         tasks.extend((asyncio.create_task(monitor_telegram(bot)),asyncio.create_task(xau_alerts.run(bot))))
+    import sx_links
+    tasks.append(asyncio.create_task(sx_links.relay(bot)))
     try:
         yield
     finally:
@@ -3037,6 +3039,9 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
+    if path=="/api/alerts/tradingview" and request.method=="POST":
+        import sx_links
+        return await sx_links.webhook(request)
     if path=="/bot" and request.method in ("GET","HEAD"):
         ready=request.app.state.customer_webhook.ready
         status=("Telegram ulanishi tayyor." if ready else "Bot ishga tushmoqda. Bir oz kutib, sahifani yangilang.")
