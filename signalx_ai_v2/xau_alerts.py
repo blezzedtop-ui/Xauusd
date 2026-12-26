@@ -80,28 +80,30 @@ def closed(values,now):
             bars[t]=(t,o,h,l,c)
     return sorted(bars.values())
 
-async def poll(bot,client):
+async def poll_one(bot,client,slot,shared):
     from app import twelve_history, MARKET, db_url
     import psycopg
     async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
         await conn.execute("CREATE TABLE IF NOT EXISTS sx_xau_dec26 (id int primary key, recipient bigint, state jsonb not null)")
-        row=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=1 FOR UPDATE SKIP LOCKED")).fetchone()
+        row=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=%s FOR UPDATE SKIP LOCKED",(slot,))).fetchone()
         if not row or not row[0] or row[0]<1:return
         cid,state=row
         now=int(time.time())
         if now>=END:
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"XAUUSD • 24-dekabr rejasi tugadi. Zonalarni yangilang."})
-            await conn.execute("UPDATE sx_xau_dec26 SET recipient=-abs(recipient) WHERE id=1")
+            await conn.execute("UPDATE sx_xau_dec26 SET recipient=-abs(recipient) WHERE id=%s",(slot,))
             return
         d=dt.datetime.fromtimestamp(now-300,NY)
         if d.weekday()==5 or (d.weekday()==6 and d.hour<18) or (d.weekday()==4 and d.hour>=17) or d.hour==17:return
         from app import BASE_CACHE
         cached=BASE_CACHE.get("XAU/USD")
-        if cached and cached[1] and 0<=now-cached[1][-1][0]-300<300:
+        if "bars" in shared:bars=shared["bars"]
+        elif cached and cached[1] and 0<=now-cached[1][-1][0]-300<300:
             bars=[(r[0]+300,*r[1:5]) for r in cached[1][-300:] if r[0]+300<=now]
         else:
             response=await twelve_history(client,dict(symbol="XAU/USD",interval="5min",outputsize=300,timezone="UTC",apikey=MARKET))
             bars=closed(response.json()["values"],int(time.time()))
+        shared["bars"]=bars
         if not bars or now-bars[-1][0]>420:return
         messages=[]
         prev=state.get("last",0)
@@ -114,20 +116,28 @@ async def poll(bot,client):
             if now-bar[0]<=420:messages.extend(notes)
         if messages:
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"\n\n".join(messages)})
-        await conn.execute("UPDATE sx_xau_dec26 SET state=%s WHERE id=1",(psycopg.types.json.Jsonb(state),))
+        await conn.execute("UPDATE sx_xau_dec26 SET state=%s WHERE id=%s",(psycopg.types.json.Jsonb(state),slot))
+
+async def each_chat(fn,bot,client):
+    shared={}
+    for slot in (1,2):
+        try:await fn(bot,client,slot,shared)
+        except Exception as exc:
+            print("Telegram delivery",fn.__name__,slot,type(exc).__name__,flush=True)
 
 async def worker(bot):
     import httpx
     async with httpx.AsyncClient(timeout=15) as client:
         while True:
             try:
-                await poll(bot,client)
+                await each_chat(poll_one,bot,client)
                 if time.time()>=END:return
             except asyncio.CancelledError:raise
             except Exception as exc:
                 print("XAU monitor:",type(exc).__name__,flush=True)
             await asyncio.sleep(300-(time.time()-40)%300)
 
+SECOND_HASH="3307feedc8e2887e307451a41b4de5f2d0689e46f48453ee88e226502074f642"
 PAIR_HASH="41e35cb7814864b188bf4257df1dd100442f3dc86e1639b72b0d9bb24dc27206"
 TABLE="CREATE TABLE IF NOT EXISTS sx_xau_dec26 (id int primary key, recipient bigint, state jsonb not null)"
 
@@ -150,7 +160,9 @@ async def command(bot,update):
     if (chat.get("type")!="private" or type(cid)!=int or cid<=0 or
         m.get("from",{}).get("id")!=cid or m.get("from",{}).get("is_bot") or
         m.get("business_connection_id") or m.get("forward_origin")):return True
-    valid=pairing and hmac.compare_digest(hashlib.sha256(arg[4:].encode()).hexdigest(),PAIR_HASH)
+    digest=hashlib.sha256(arg[4:].encode()).hexdigest()
+    invite=2 if hmac.compare_digest(digest,SECOND_HASH) else 1 if hmac.compare_digest(digest,PAIR_HASH) else 0
+    valid=pairing and bool(invite)
     import httpx, psycopg
     from psycopg.types.json import Jsonb
     from app import db_url
@@ -167,8 +179,16 @@ async def command(bot,update):
         if pairing and not valid:return await explain()
         async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
             await conn.execute(TABLE)
-            await conn.execute("INSERT INTO sx_xau_dec26 VALUES(1,NULL,'{}') ON CONFLICT DO NOTHING")
-            owner,state=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=1 FOR UPDATE")).fetchone()
+            await conn.execute("INSERT INTO sx_xau_dec26 VALUES(1,NULL,'{}'),(2,NULL,'{}') ON CONFLICT DO NOTHING")
+            rows=await (await conn.execute("SELECT id,recipient,state FROM sx_xau_dec26 WHERE id IN (1,2) ORDER BY id FOR UPDATE")).fetchall()
+            linked=next((i for i,c,_ in rows if c and abs(c)==cid),None)
+            if valid and linked and linked!=invite:
+                await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"Bu hisob allaqachon ulangan. Havolani boshqa Telegram hisobingizdan oching."})
+                return True
+            slot=linked or (invite if valid else None)
+            if not slot:return await explain()
+            owner,state=next((c,d) for i,c,d in rows if i==slot)
+            first_link=owner is None
             if owner is None and not valid:return await explain()
             if owner is not None and abs(owner)!=cid:
                 if valid:
@@ -177,7 +197,7 @@ async def command(bot,update):
                     return True
                 return await explain()
             if cmd in ("/pro","/pro_on","/pro_stop"):
-                await pro_command(conn,bot,client,cid,cmd,update["update_id"],owner)
+                await pro_command(conn,bot,client,cid,cmd,update["update_id"],owner,slot)
                 return True
             if update["update_id"]==state.get("cmd"):return True
             if time.time()>=END:
@@ -191,8 +211,12 @@ async def command(bot,update):
                 if owner!=cid:state={"last":int(time.time())}
                 owner=cid
                 reply=MAP+"\n/xau — zonalar\n/xau_stop — to‘xtatish"
+            if first_link and valid:
+                owner=cid
+                reply="✅ Telegram hisobi ulandi. /pro — SignalX PRO, /pro_stop — PRO xabarlarini to‘xtatish.\n"+reply
+                print("XAU_ALERT pairing accepted slot",slot,flush=True)
             state["cmd"]=update["update_id"]
-            await conn.execute("UPDATE sx_xau_dec26 SET recipient=%s,state=%s WHERE id=1",(owner,Jsonb(state)))
+            await conn.execute("UPDATE sx_xau_dec26 SET recipient=%s,state=%s WHERE id=%s",(owner,Jsonb(state),slot))
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":reply})
     print("XAU_ALERT private command completed",flush=True)
     return True
@@ -224,15 +248,15 @@ PRO_TABLE="""CREATE TABLE IF NOT EXISTS sx_pro_notify
 def localstamp(t):
     return dt.datetime.fromtimestamp(t,ZoneInfo("Asia/Tashkent")).strftime("%d.%m %H:%M")
 
-async def pro_row(conn,owner):
+async def pro_row(conn,owner,slot):
     await conn.execute(PRO_TABLE)
     if owner:
-        await conn.execute("INSERT INTO sx_pro_notify VALUES(1,%s,%s,'{}') ON CONFLICT DO NOTHING",(abs(owner),True))
-    return await (await conn.execute("SELECT recipient,enabled,data FROM sx_pro_notify WHERE id=1 FOR UPDATE")).fetchone()
+        await conn.execute("INSERT INTO sx_pro_notify VALUES(%s,%s,%s,'{}') ON CONFLICT DO NOTHING",(slot,abs(owner),True))
+    return await (await conn.execute("SELECT recipient,enabled,data FROM sx_pro_notify WHERE id=%s FOR UPDATE",(slot,))).fetchone()
 
-async def pro_command(conn,bot,client,cid,cmd,uid,owner):
+async def pro_command(conn,bot,client,cid,cmd,uid,owner,slot):
     from psycopg.types.json import Jsonb
-    row=await pro_row(conn,owner)
+    row=await pro_row(conn,owner,slot)
     if not row or row[0]!=cid:return
     _,enabled,data=row
     if data.get("cmd")==uid:return
@@ -248,7 +272,7 @@ async def pro_command(conn,bot,client,cid,cmd,uid,owner):
         lines.extend(data["snapshot"])
     else:lines.append("Hisoblash kutilmoqda.")
     lines.append("/pro_on • yoqish   /pro_stop • to‘xtatish")
-    await conn.execute("UPDATE sx_pro_notify SET enabled=%s,data=%s WHERE id=1",(enabled,Jsonb(data)))
+    await conn.execute("UPDATE sx_pro_notify SET enabled=%s,data=%s WHERE id=%s",(enabled,Jsonb(data),slot))
     await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"\n".join(lines)[:4000]})
     print("SXPRO private command sent",flush=True)
 
@@ -325,31 +349,32 @@ def pro_changes(data,events):
         seen[key]=identity
     return notes
 
-async def pro_tick(bot,client):
+async def pro_one(bot,client,slot,shared):
     import app, psycopg
     from psycopg.types.json import Jsonb
     async def db():return await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=8)
     async with await db() as conn:
         await conn.execute(TABLE)
-        auth=await (await conn.execute("SELECT recipient FROM sx_xau_dec26 WHERE id=1")).fetchone()
+        auth=await (await conn.execute("SELECT recipient FROM sx_xau_dec26 WHERE id=%s",(slot,))).fetchone()
         if not auth or not auth[0]:
-            print("SXPRO awaiting linked chat",flush=True)
+            if slot==1:print("SXPRO awaiting linked chat",flush=True)
             return
-        cid,enabled,data=await pro_row(conn,auth[0])
+        cid,enabled,data=await pro_row(conn,auth[0],slot)
         if cid!=abs(auth[0]):
             print("SXPRO recipient mismatch",flush=True)
             return
         if not enabled and not data:
-            await conn.execute("UPDATE sx_pro_notify SET enabled=true WHERE id=1")
+            await conn.execute("UPDATE sx_pro_notify SET enabled=true WHERE id=%s",(slot,))
         elif not enabled:
             print("SXPRO paused by command",flush=True)
             return
         print("SXPRO verified subscription",flush=True)
         if not app.gold_session_open(time.time()) and data.get("closed") and not any("Ma’lumot yetarli emas" in s for s in data.get("snapshot",[])) and time.time()-data.get("at",0)<3600:return
-    snapshot,events=await pro_scan(client)
+    if "scan" not in shared:shared["scan"]=await pro_scan(client)
+    snapshot,events=shared["scan"]
     print("SXPRO calculated",len(snapshot),len(events),flush=True)
     async with await db() as conn:
-        row=await pro_row(conn,None)
+        row=await pro_row(conn,None,slot)
         if not row or row[0]!=cid or not row[1]:return
         data=row[2]
         notes=pro_changes(data,events)
@@ -360,13 +385,13 @@ async def pro_tick(bot,client):
         if notes:
             msg=PRO+"\nToshkent • "+localstamp(data["at"])+"\n\n"+"\n\n".join(notes)
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":msg[:4000]})
-        await conn.execute("UPDATE sx_pro_notify SET data=%s WHERE id=1",(Jsonb(data),))
+        await conn.execute("UPDATE sx_pro_notify SET data=%s WHERE id=%s",(Jsonb(data),slot))
         print("SXPRO scan complete",len(events),"events",len(notes),"sent",flush=True)
 
 async def pro_loop(bot):
     import httpx
     async with httpx.AsyncClient(timeout=15) as client:
         while True:
-            try:await pro_tick(bot,client)
+            try:await each_chat(pro_one,bot,client)
             except Exception as e:print("SXPRO error",type(e).__name__,flush=True)
             await asyncio.sleep(300-(time.time()-14)%300)
