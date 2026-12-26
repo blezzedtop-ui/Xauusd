@@ -3021,6 +3021,7 @@ async def lifespan(app):
         tasks.extend((asyncio.create_task(monitor_telegram(bot)),asyncio.create_task(xau_alerts.run(bot))))
     import sx_links
     tasks.append(asyncio.create_task(sx_links.relay(bot)))
+    tasks.append(asyncio.create_task(sx_links.startup_gpt_probe(bot)))
     try:
         yield
     finally:
