@@ -281,7 +281,7 @@ async def pro_scan(client):
         for frame in ("H4","D1","M1"):
             src=app.display_source(SYMBOL,frame)
             if len(src.get("bars",[]))>=400 and (not active or now-src["close"]<app.TIMEFRAMES[frame][1]):continue
-            try:await app.native_bars(client,SYMBOL,frame,400,priority=True)
+            try:await app.native_bars(client,SYMBOL,frame,5000 if frame=="M1" else 400,priority=True)
             except Exception as e:print("SXPRO",frame,type(e).__name__,flush=True)
     snapshot=[];events={};missing=[]
     if not active:snapshot.append("Bozor yopiq • tarixiy zonalar, signal yo‘q.")
@@ -345,7 +345,7 @@ async def pro_tick(bot,client):
             print("SXPRO paused by command",flush=True)
             return
         print("SXPRO verified subscription",flush=True)
-        if not app.gold_session_open(time.time()) and data.get("closed") and time.time()-data.get("at",0)<3600:return
+        if not app.gold_session_open(time.time()) and data.get("closed") and not any("Ma’lumot yetarli emas" in s for s in data.get("snapshot",[])) and time.time()-data.get("at",0)<3600:return
     snapshot,events=await pro_scan(client)
     print("SXPRO calculated",len(snapshot),len(events),flush=True)
     async with await db() as conn:
