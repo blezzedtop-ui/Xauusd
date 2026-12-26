@@ -133,25 +133,44 @@ async def verified(bot,client):
 async def command(bot,update):
     import hashlib, hmac
     m=update.get("message") or {}
-    cmd=str(m.get("text","")).strip()
-    pairing=cmd.startswith("/start xau_")
+    parts=str(m.get("text") or "").split()
+    if not parts:return False
+    cmd,_,mention=parts[0].lower().partition("@")
+    if mention and mention!="iajavob_bot":return False
+    arg=parts[1] if len(parts)==2 else ""
+    pairing=cmd in ("/start","/xau") and arg.startswith("xau_")
     if not pairing and cmd not in ("/xau","/xau_stop"):return False
     chat=m.get("chat") or {}
     cid=chat.get("id")
     if (chat.get("type")!="private" or type(cid)!=int or cid<=0 or
         m.get("from",{}).get("id")!=cid or m.get("from",{}).get("is_bot") or
         m.get("business_connection_id") or m.get("forward_origin")):return True
-    if pairing and not hmac.compare_digest(hashlib.sha256(cmd[11:].encode()).hexdigest(),PAIR_HASH):return True
+    valid=pairing and hmac.compare_digest(hashlib.sha256(arg[4:].encode()).hexdigest(),PAIR_HASH)
     import httpx, psycopg
     from psycopg.types.json import Jsonb
     from app import db_url
     async with httpx.AsyncClient(timeout=12) as client:
         if not await verified(bot,client):return True
+        async def explain():
+            await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":(
+                "XAUUSD uchun bu chat ulanmagan yoki ulanish kodi yaroqsiz. "
+                "ChatGPT bergan shaxsiy havolani ochib START ni bosing. "
+                "Havola ishlamasa, /start xau_ bilan boshlanadigan to‘liq buyruqni shu yerga yuboring. "
+                "So‘ng /xau ni bosing.")})
+            print("XAU_ALERT private activation instructions sent",flush=True)
+            return True
+        if pairing and not valid:return await explain()
         async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
             await conn.execute(TABLE)
             await conn.execute("INSERT INTO sx_xau_dec26 VALUES(1,NULL,'{}') ON CONFLICT DO NOTHING")
             owner,state=await (await conn.execute("SELECT recipient,state FROM sx_xau_dec26 WHERE id=1 FOR UPDATE")).fetchone()
-            if owner is None and not pairing or owner is not None and abs(owner)!=cid:return True
+            if owner is None and not valid:return await explain()
+            if owner is not None and abs(owner)!=cid:
+                if valid:
+                    await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"Bu havola boshqa chatga bog‘langan. Asl chatdan foydalaning."})
+                    print("XAU_ALERT link already bound",flush=True)
+                    return True
+                return await explain()
             if update["update_id"]==state.get("cmd"):return True
             if time.time()>=END:
                 reply="XAUUSD rejasi tugagan."
