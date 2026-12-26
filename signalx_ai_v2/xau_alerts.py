@@ -91,12 +91,17 @@ async def poll(bot,client):
         now=int(time.time())
         if now>=END:
             await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"XAUUSD • 24-dekabr rejasi tugadi. Zonalarni yangilang."})
-            await conn.execute("UPDATE sx_xau_dec26 SET recipient=NULL WHERE id=1")
+            await conn.execute("UPDATE sx_xau_dec26 SET recipient=-abs(recipient) WHERE id=1")
             return
         d=dt.datetime.fromtimestamp(now-300,NY)
         if d.weekday()==5 or (d.weekday()==6 and d.hour<18) or (d.weekday()==4 and d.hour>=17) or d.hour==17:return
-        response=await twelve_history(client,dict(symbol="XAU/USD",interval="5min",outputsize=300,timezone="UTC",apikey=MARKET))
-        bars=closed(response.json()["values"],int(time.time()))
+        from app import BASE_CACHE
+        cached=BASE_CACHE.get("XAU/USD")
+        if cached and cached[1] and 0<=now-cached[1][-1][0]-300<300:
+            bars=[(r[0]+300,*r[1:5]) for r in cached[1][-300:] if r[0]+300<=now]
+        else:
+            response=await twelve_history(client,dict(symbol="XAU/USD",interval="5min",outputsize=300,timezone="UTC",apikey=MARKET))
+            bars=closed(response.json()["values"],int(time.time()))
         if not bars or now-bars[-1][0]>420:return
         messages=[]
         prev=state.get("last",0)
@@ -139,7 +144,7 @@ async def command(bot,update):
     if mention and mention!="iajavob_bot":return False
     arg=parts[1] if len(parts)==2 else ""
     pairing=cmd in ("/start","/xau") and arg.startswith("xau_")
-    if not pairing and cmd not in ("/xau","/xau_stop"):return False
+    if not pairing and cmd not in ("/xau","/xau_stop","/pro","/pro_on","/pro_stop"):return False
     chat=m.get("chat") or {}
     cid=chat.get("id")
     if (chat.get("type")!="private" or type(cid)!=int or cid<=0 or
@@ -171,6 +176,9 @@ async def command(bot,update):
                     print("XAU_ALERT link already bound",flush=True)
                     return True
                 return await explain()
+            if cmd in ("/pro","/pro_on","/pro_stop"):
+                await pro_command(conn,bot,client,cid,cmd,update["update_id"],owner)
+                return True
             if update["update_id"]==state.get("cmd"):return True
             if time.time()>=END:
                 reply="XAUUSD rejasi tugagan."
@@ -193,7 +201,7 @@ async def run(bot):
     import httpx, psycopg
     from app import db_url
     if not bot.enabled:return
-    while time.time()<END:
+    while True:
         try:
             async with httpx.AsyncClient(timeout=12) as client:
                 if not await verified(bot,client):
@@ -202,8 +210,152 @@ async def run(bot):
             async with await psycopg.AsyncConnection.connect(db_url(),connect_timeout=8) as conn:
                 await conn.execute(TABLE)
             print("XAU_ALERT iajavob_bot verified, storage ready",flush=True)
-            await worker(bot)
+            await asyncio.gather(worker(bot),pro_loop(bot))
             return
         except Exception as exc:
             print("XAU_ALERT initialization:",type(exc).__name__,flush=True)
             await asyncio.sleep(60)
+
+# PRO is independent of the dated plan. Only the paired chat identity is shared.
+PRO="🔷 SIGNALX PRO • XAU/USD"
+SYMBOL="XAU/USD"
+PRO_TABLE="""CREATE TABLE IF NOT EXISTS sx_pro_notify
+(id int primary key, recipient bigint not null, enabled boolean not null, data jsonb not null)"""
+def localstamp(t):
+    return dt.datetime.fromtimestamp(t,ZoneInfo("Asia/Tashkent")).strftime("%d.%m %H:%M")
+
+async def pro_row(conn,owner):
+    await conn.execute(PRO_TABLE)
+    if owner:
+        await conn.execute("INSERT INTO sx_pro_notify VALUES(1,%s,%s,'{}') ON CONFLICT DO NOTHING",(abs(owner),owner>0))
+    return await (await conn.execute("SELECT recipient,enabled,data FROM sx_pro_notify WHERE id=1 FOR UPDATE")).fetchone()
+
+async def pro_command(conn,bot,client,cid,cmd,uid,owner):
+    from psycopg.types.json import Jsonb
+    row=await pro_row(conn,owner)
+    if not row or row[0]!=cid:return
+    _,enabled,data=row
+    if data.get("cmd")==uid:return
+    if cmd!="/pro":
+        enabled=cmd=="/pro_on"
+        if enabled:data.pop("seen",None)
+    data["cmd"]=uid
+    lines=[PRO,"Bildirishnomalar "+("yoqilgan" if enabled else "o‘chiq")]
+    if data.get("snapshot"):
+        lines.append("Oxirgi hisob • "+localstamp(data["at"])+" Toshkent")
+        if time.time()-data["at"]>420:
+            lines.append("Arxiv • yangi signal sifatida ishlatmang.")
+        lines.extend(data["snapshot"])
+    else:lines.append("Hisoblash kutilmoqda.")
+    lines.append("/pro_on • yoqish   /pro_stop • to‘xtatish")
+    await conn.execute("UPDATE sx_pro_notify SET enabled=%s,data=%s WHERE id=1",(enabled,Jsonb(data)))
+    await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":"\n".join(lines)[:4000]})
+    print("SXPRO private command sent",flush=True)
+
+def plan_text(plan):
+    return " • ".join(f"{name} {plan[key]:.2f}" for key,name in
+        (("entry","Entry"),("sl","SL"),("tp1","TP1"),("tp2","TP2")) if isinstance(plan.get(key),(float,int)))
+
+def render_zone(result,close,fresh):
+    z=result.get("zone")
+    if not z:return None
+    frame=result["frame"]
+    signal=fresh and result["signal"] in ("BUY","SELL")
+    title="✅ SIGNAL" if signal else "👁 ZONA"
+    prices=f'{z["low"]:.2f}–{z["high"]:.2f}'
+    line=f'{frame} • {title} {z["side"]} {prices}\n{z["label"]} • {localstamp(close)}'
+    if signal:line+="\nSham zonadan qaytib yopildi\n"+plan_text(result["plan"])+" (1.5R / 2.5R)"
+    return line, f'{z["side"]}:{prices}',signal
+
+async def pro_scan(client):
+    import app, analysis_terminal as terminal
+    now=int(time.time())
+    active=app.gold_session_open(now)
+    if not app.analysis_enabled(SYMBOL):return ["Tahlil o‘chirilgan."],{}
+    frames=("M5","M15","M30","H1","H4","D1","M1")
+    if app.BOT_ONLY:
+        try:
+            rows=await app.twelve_candles(client,SYMBOL)
+            app.BASE_CACHE[SYMBOL]=(now//300,rows)
+        except Exception as e:print("SXPRO M5",type(e).__name__,flush=True)
+        for frame in ("H4","D1","M1"):
+            src=app.display_source(SYMBOL,frame)
+            if len(src.get("bars",[]))>=400 and (not active or now-src["close"]<app.TIMEFRAMES[frame][1]):continue
+            try:await app.native_bars(client,SYMBOL,frame,400,priority=True)
+            except Exception as e:print("SXPRO",frame,type(e).__name__,flush=True)
+    snapshot=[];events={};missing=[]
+    if not active:snapshot.append("Bozor yopiq • tarixiy zonalar, signal yo‘q.")
+    for frame in frames:
+        try:
+            feed=app.display_source(SYMBOL,frame)
+            close=feed.get("close",0)
+            fresh=active and app.terminal_freshness(frame,feed)=="FRESH" and 0<=time.time()-close<app.TIMEFRAMES[frame][1]
+            if len(feed.get("bars",[]))<40 or (active and not fresh):
+                missing.append(frame);continue
+            paired=await app.terminal_peer(frame,False)
+            result=await asyncio.to_thread(terminal.analyze,"multi",feed["bars"],frame,paired)
+            item=render_zone(result,close,fresh)
+            if not item:continue
+            line,key,signal=item
+            snapshot.append(line)
+            if fresh:
+                events[frame]=(key,line)
+                if signal and time.time()-close<300:events[frame+"!"]=(str(close),line)
+        except Exception as exc:
+            missing.append(frame)
+            print("SXPRO calc",frame,type(exc).__name__,flush=True)
+    if active:
+        for name,group in app.STATES[SYMBOL].get("strategy_signal_history",{}).items():
+            for frame,history in group.items():
+                for s in history[-6:]:
+                    close=s.get("candle_close") or 0
+                    if not 0<=time.time()-close<300:continue
+                    line=f'✅ SIGNAL • {name.upper()} {frame} {s["side"]} • {localstamp(close)}\n{s["signal_origin"]} {s["trade_scope"]}\n'+plan_text(s["levels"])
+                    events["engine:"+name+frame+s["trade_scope"]]=(s["id"],line)
+                    snapshot.append(line)
+    if not events and active and not snapshot:snapshot.append("Hozircha tasdiqlangan signal yoki umumiy zona yo‘q.")
+    if missing:snapshot.append("Ma’lumot yetarli emas: "+", ".join(missing))
+    return snapshot,events
+
+def pro_changes(data,events):
+    seen=data.setdefault("seen",{})
+    notes=[]
+    for key,(identity,line) in events.items():
+        if seen.get(key)!=identity and line not in notes:notes.append(line)
+        seen[key]=identity
+    return notes
+
+async def pro_tick(bot,client):
+    import app, psycopg
+    from psycopg.types.json import Jsonb
+    async def db():return await psycopg.AsyncConnection.connect(app.db_url(),connect_timeout=8)
+    async with await db() as conn:
+        await conn.execute(TABLE)
+        auth=await (await conn.execute("SELECT recipient FROM sx_xau_dec26 WHERE id=1")).fetchone()
+        if not auth or not auth[0]:return
+        cid,enabled,data=await pro_row(conn,auth[0])
+        if cid!=abs(auth[0]) or not enabled:return
+        if not app.gold_session_open(time.time()) and data.get("closed") and time.time()-data.get("at",0)<3600:return
+    snapshot,events=await pro_scan(client)
+    async with await db() as conn:
+        row=await pro_row(conn,None)
+        if not row or row[0]!=cid or not row[1]:return
+        data=row[2]
+        notes=pro_changes(data,events)
+        data.update(snapshot=snapshot,at=int(time.time()),closed=not app.gold_session_open(time.time()))
+        if not data.get("started"):
+            notes=["PRO xabarlari ulandi • /pro • /pro_stop"]+snapshot
+            data["started"]=True
+        if notes:
+            msg=PRO+"\nToshkent • "+localstamp(data["at"])+"\n\n"+"\n\n".join(notes)
+            await bot.telegram(client,"sendMessage",{"chat_id":cid,"text":msg[:4000]})
+        await conn.execute("UPDATE sx_pro_notify SET data=%s WHERE id=1",(Jsonb(data),))
+        print("SXPRO scan complete",len(events),"events",len(notes),"sent",flush=True)
+
+async def pro_loop(bot):
+    import httpx
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            try:await pro_tick(bot,client)
+            except Exception as e:print("SXPRO error",type(e).__name__,flush=True)
+            await asyncio.sleep(300-(time.time()-14)%300)
