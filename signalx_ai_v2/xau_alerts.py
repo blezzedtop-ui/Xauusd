@@ -227,7 +227,7 @@ def localstamp(t):
 async def pro_row(conn,owner):
     await conn.execute(PRO_TABLE)
     if owner:
-        await conn.execute("INSERT INTO sx_pro_notify VALUES(1,%s,%s,'{}') ON CONFLICT DO NOTHING",(abs(owner),owner>0))
+        await conn.execute("INSERT INTO sx_pro_notify VALUES(1,%s,%s,'{}') ON CONFLICT DO NOTHING",(abs(owner),True))
     return await (await conn.execute("SELECT recipient,enabled,data FROM sx_pro_notify WHERE id=1 FOR UPDATE")).fetchone()
 
 async def pro_command(conn,bot,client,cid,cmd,uid,owner):
@@ -332,11 +332,22 @@ async def pro_tick(bot,client):
     async with await db() as conn:
         await conn.execute(TABLE)
         auth=await (await conn.execute("SELECT recipient FROM sx_xau_dec26 WHERE id=1")).fetchone()
-        if not auth or not auth[0]:return
+        if not auth or not auth[0]:
+            print("SXPRO awaiting linked chat",flush=True)
+            return
         cid,enabled,data=await pro_row(conn,auth[0])
-        if cid!=abs(auth[0]) or not enabled:return
+        if cid!=abs(auth[0]):
+            print("SXPRO recipient mismatch",flush=True)
+            return
+        if not enabled and not data:
+            await conn.execute("UPDATE sx_pro_notify SET enabled=true WHERE id=1")
+        elif not enabled:
+            print("SXPRO paused by command",flush=True)
+            return
+        print("SXPRO verified subscription",flush=True)
         if not app.gold_session_open(time.time()) and data.get("closed") and time.time()-data.get("at",0)<3600:return
     snapshot,events=await pro_scan(client)
+    print("SXPRO calculated",len(snapshot),len(events),flush=True)
     async with await db() as conn:
         row=await pro_row(conn,None)
         if not row or row[0]!=cid or not row[1]:return
