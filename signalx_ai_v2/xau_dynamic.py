@@ -1,5 +1,6 @@
 """Independent closed-bar XAU research and notifications. No orders."""
 import asyncio
+import sx_research as sx
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import math
@@ -100,10 +101,11 @@ def zones(f,item):
     d=item["rows"];peer=item["peer"]
     sig=(item["end"],item["source"],tuple(d[-1]),peer[-1][0] if peer else None)
     if RESULT.get(f,(None,))[0]==sig:return RESULT[f][1]
-    pool={};atr=0;smt=False
+    pool={};atr=0;smt=False;touches=0
     for k in KEYS:
         try:
             zz,meta,status=terminal.zones_for(k,d,f,peer)
+            if k=="trendline":touches=meta.get("line",{}).get("touches",0)
             atr=meta.get("atr") or atr
             if k=="smt":smt=status=="OK"
             pool[k]=zz
@@ -119,7 +121,7 @@ def zones(f,item):
         lo,hi=round(z["low"],2),round(z["high"],2)
         if lo>=hi:continue
         src=z.get("sources",[z["strategy"]])
-        found[side]=dict(lo=lo,hi=hi,side=side,frame=f,src=src,atr=atr,
+        found[side]=dict(lo=lo,hi=hi,side=side,frame=f,src=src,atr=atr,touches=touches,
             strong=len(src)>=2 and z["quality"]>=70 and z["distance_atr"]<=4)
     RESULT[f]=(sig,(found,smt))
     return found,smt
@@ -157,8 +159,10 @@ def advance(z,m5,m15):
         return "👁 Zona sinovda • M5 CHoCH kutilmoqda"
     if z["stage"]==1 and choch(m5,buy):
         z.update(stage=2,broken=t)
+        return "M5 CHoCH • M15 rejection kutilmoqda"
     elif z["stage"]==2 and m15 and m15[-1][0]+900==t and t>z["broken"] and reject(m15[-1]):
         z.update(stage=3,rejected=t)
+        return "M15 rejection • M5 retest kutilmoqda"
     elif z["stage"]==3 and t>z["rejected"] and reject(bar):
         z["stage"]=4
         price=bar[4];sl=(z["lo"] if buy else z["hi"])-sgn*.3*z["atr"]
@@ -210,10 +214,15 @@ async def scan(client):
         for z in found.values():
             if z["strong"]:lines.append("★ "+label(z)+" • "+reason(z))
     print("DYN scan",len(levels),"frames; SMT",smt,"sources",sorted(sources),"active",active,flush=True)
-    return dict(at=now,body="\n".join(head+lines),feeds=feeds,levels=levels,active=active)
+    result=dict(opened=opened,at=now,body="\n".join(head+lines),feeds=feeds,levels=levels,active=active)
+
+    result["trends"]=sx.trends(result)
+    result["body"]+="\n"+sx.trend_text(result).splitlines()[0]+"\n/menu • barcha buyruqlar"
+    sx.BOARD["scan"]=result
+    return result
 
 def transition(state,scan):
-    now=scan["at"];events=[]
+    now=scan["at"];events=[];state["plans"]=[]
     state.update(at=now,body=scan["body"])
     if not scan["active"]:
         for z in state.get("watch",{}).values():
@@ -236,11 +245,33 @@ def transition(state,scan):
                     del watch[key];z=None
             if not z and new and new["strong"]:
                 z=watch[key]=dict(new,last=now,stage=0,since=now)
-                events.append("★ Yangi zona • "+label(z)+"\n"+reason(z))
+                events.append("★ Yangi zona • "+label(z)+"\n"+reason(z)+f" • {sx.grade(z,scan.get('trends',{}))}/100")
                 continue
             if z and z["stage"]!=4:
+                price_now=m5[-1][4]
+                dist=max(z["lo"]-price_now,price_now-z["hi"],0)
+                for threshold in (5,10):
+                    if z["stage"]==0 and 0<dist<=threshold and z.get("near",11)>threshold:
+                        z["near"]=threshold
+                        events.append(f'🔔 {label(z)} • masofa ${dist:.2f}')
+                        break
                 note=advance(z,m5,m15)
-                if note:events.append(label(z)+"\n"+note)
+                if not note:continue
+                score=sx.grade(z,scan.get("trends",{}))
+                if z["stage"]==4:
+                    t=m5[-1][0]+300
+                    why=sx.gate(now) or sx.gate(t)
+                    if time.time()-t>=300 or t<scan["at"]-300:why="Sham eskirgan"
+                    if why:
+                        events.append("⏸ "+label(z)+" • "+why)
+                        continue
+                    direction=1 if side=="BUY" else -1
+                    sl=(z["lo"] if direction==1 else z["hi"])-direction*.3*z["atr"]
+                    p=sx.make("XAU",f,side,t,price_now,sl,[price_now+j*(price_now-sl) for j in (1,2,3,4)],reason(z),math.ceil(time.time()/300)*300)
+                    if p:
+                        state["plans"].append(p)
+                        events.append(f'✅ {score}/100 • CHoCH → M15 → retest\n'+sx.intro(p))
+                else:events.append(label(z)+f" • {score}/100\n"+note)
     return events
 
 def view(data,enabled):
@@ -267,8 +298,12 @@ async def deliver(bot,client,slot,scan):
         data=state.setdefault("dynamic",{})
         if data.get("at",0)>=scan["at"]:return
         initial=not data.get("initialized")
+        book=state.setdefault("book",{})
+        outcomes=sx.settle(book,sx.rows(scan,"M5"))
         notes=transition(data,scan)
-        if initial and scan["levels"]:
+        plans=sx.record(book,data.pop("plans",[]),sx.cost_of(state.get("config",{})))
+        notes=outcomes+notes
+        if initial and scan["levels"] and not outcomes and not plans:
             data["initialized"]=True
             msg=view(data,True)
         elif notes:
@@ -279,6 +314,10 @@ async def deliver(bot,client,slot,scan):
             print("DYN delivered slot",slot,flush=True)
         await conn.execute("UPDATE sx_xau_dec26 SET state=%s WHERE id=%s",(Jsonb(state),slot))
 
+    for plan in plans:
+        try:await sx.photo(bot,client,cid,scan,plan["frame"],plan)
+        except Exception as e:print("SX chart",type(e).__name__,flush=True)
+
 async def worker(bot):
     import httpx,app
     async with httpx.AsyncClient(timeout=15,follow_redirects=True) as client:
@@ -288,7 +327,15 @@ async def worker(bot):
                 now=int(time.time())
                 opened=app.gold_session_open(now)
                 if opened or not LATEST or now-LATEST["at"]>=1800 or LATEST.get("opened"):
+                    await sx.calendar(client)
                     result=await scan(client)
+                    if not getattr(worker,"probed",False) and not opened and result["levels"]:
+                        worker.probed=True
+                        try:
+                            await sx.correlations(client,result)
+                            check=await asyncio.to_thread(sx.test_strategy,result,"snr","M15",0)
+                            print("SX replay",check[:75],flush=True)
+                        except Exception as exc:print("SX probe",type(exc).__name__,flush=True)
                     LATEST.update(body=result["body"],at=result["at"],active=result["active"],opened=opened)
                     for slot in (1,2):
                         try:await deliver(bot,client,slot,result)
