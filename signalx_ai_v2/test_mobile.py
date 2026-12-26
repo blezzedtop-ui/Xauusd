@@ -47,7 +47,7 @@ def main():
 async def async_main():
     s=build();sx.BOARD["scan"]=s
     bot=AsyncMock();client=AsyncMock()
-    original=sx_links.key;sx_links.key=lambda:""
+    original=sx_links.key;original_exp=sx_links.exp_key;sx_links.key=lambda:"";sx_links.exp_key=lambda:""
     try:
         g=await sx.handle(bot,client,1,"/gpt",[],{"_uid":1},{})
         assert isinstance(g,m.Panel) and "API ulanmagan" in g.text and "test" not in g.text
@@ -57,6 +57,6 @@ async def async_main():
         p=m.zones_panel(s,"H1")
         await m.send(bot,client,1,p,{"message":{"text":"old menu","message_id":1}})
         assert bot.telegram.call_args.args[1]=="editMessageText"
-    finally:sx_links.key=original
+    finally:sx_links.key=original;sx_links.exp_key=original_exp
 if __name__=="__main__":
     main();asyncio.run(async_main())
