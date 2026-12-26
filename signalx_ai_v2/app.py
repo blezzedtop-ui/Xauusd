@@ -2987,8 +2987,7 @@ async def monitor_telegram(bot):
             print("TG check",type(exc).__name__,flush=True)
         await asyncio.sleep(120)
 
-@asynccontextmanager
-async def lifespan(app):
+async def initialize_storage():
     try:
         await asyncio.to_thread(init_store)
     except Exception:
@@ -3001,16 +3000,25 @@ async def lifespan(app):
         except Exception:pass
     # Analysis-only product: no new paper orders, even after a saved setting is restored.
     AUTO_SETTINGS.update(enabled=False,strategies={k:False for k in AUTO_SETTINGS["strategies"]})
-    tasks=[]
-    if not BOT_ONLY:
+
+async def start_alerts_after_storage(bot):
+    await initialize_storage()
+    import xau_alerts
+    await xau_alerts.run(bot)
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
+    bot=app.state.customer_webhook
+    if BOT_ONLY:
+        print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
+        tasks=[asyncio.create_task(monitor_telegram(bot)),asyncio.create_task(start_alerts_after_storage(bot))]
+    else:
+        await initialize_storage()
+        import xau_alerts
         tasks=[asyncio.create_task(run()) for run in
                (worker,free_catalog_worker,live_quote_worker,live_health_worker,diagnostic_worker)]
-    else:
-        print("SIGNALX_MODE: bot-only; web and analysis disabled",flush=True)
-    app.state.customer_webhook=CustomerWebhook(shokhprint_answer)
-    tasks.append(asyncio.create_task(monitor_telegram(app.state.customer_webhook)))
-    import xau_alerts
-    tasks.append(asyncio.create_task(xau_alerts.run(app.state.customer_webhook)))
+        tasks.extend((asyncio.create_task(monitor_telegram(bot)),asyncio.create_task(xau_alerts.run(bot))))
     try:
         yield
     finally:
@@ -3029,6 +3037,10 @@ async def private_site(request:Request,call_next):
     # All application pages and data require an opaque, HttpOnly session.
     # Same-origin checks apply to every mutation, including login/logout.
     path=request.url.path
+    if path=="/bot" and request.method in ("GET","HEAD"):
+        ready=request.app.state.customer_webhook.ready
+        status=("Telegram ulanishi tayyor." if ready else "Bot ishga tushmoqda. Bir oz kutib, sahifani yangilang.")
+        return HTMLResponse('<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>IAjavob</title><main style="font:18px system-ui;max-width:32em;margin:12vh auto;padding:20px"><h1>IAjavob</h1><p>'+status+'</p><a href="https://t.me/IAjavob_bot">Telegram botni ochish</a></main></html>',headers={"Cache-Control":"no-store"})
     if path=="/shokh" or path.startswith("/shokh/"):
         import shokh
         response=await shokh.handle(request)
