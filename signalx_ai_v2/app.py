@@ -3100,6 +3100,9 @@ async def telegram_customer_webhook(request:Request):
     except (ValueError,TypeError):
         raise HTTPException(400,"Invalid Telegram update")
     try:
+        incoming = update.get("business_message") or update.get("message")
+        if incoming and incoming.get("date", 0) < bot.active_since:
+            return {"ok": True}
         if update.get("message"):
             print("TG direct update received",flush=True)
         import xau_alerts
