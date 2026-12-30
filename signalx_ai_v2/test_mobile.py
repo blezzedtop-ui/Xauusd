@@ -28,6 +28,8 @@ def validate(panel):
 def main():
     s=build()
     assert set(terminal.NAMES)==set(m.NAMES)
+    validate(m.lines_panel(s,m.FRAMES))
+    assert "/trendline" in sx.CMDS
     validate(m.menu());validate(m.summary(s,False));validate(m.chart_menu())
     for f in m.FRAMES:
         validate(m.zones_panel(s,f));validate(m.strategy_list(s,f));validate(m.chart_menu(f))
@@ -36,7 +38,7 @@ def main():
             assert status!="ERROR",(f,k,status)
             validate(m.strategy(s,f,k))
             img=m.chart_image(s,f,k)
-            assert img and Image.open(io.BytesIO(img)).size==(850,1050)
+            assert img and Image.open(io.BytesIO(img)).size==((1000,1440) if k=="trendline" else (850,1050))
         assert m.chart_image(s,f)
     assert not m.callback_args({"data":"sx:/xau_on"})
     assert not m.callback_args({"data":"sx:/tv_setup"})
