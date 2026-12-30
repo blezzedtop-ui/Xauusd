@@ -6,7 +6,7 @@ import time
 from collections import OrderedDict
 import httpx
 
-SYSTEM = """Siz Shokh Print poligrafiya xizmatining virtual yordamchisisiz.
+SYSTEM = """Ish vaqtimiz Toshkent vaqti bilan 08:00 dan 22:00 gacha.\nSiz Shokh Print poligrafiya xizmatining virtual yordamchisisiz.
 Mijozga uning tilida (o'zbek yoki rus, kerak bo'lsa ingliz) muloyim, qisqa va aniq javob bering.
 Xizmat, narx, manzil, ish vaqti, muddat yoki buyurtma holatini faqat tasdiqlangan biznes ma'lumotlaridan ayting.
 Avval mavjud ma'lumot bilan bevosita javob bering. Keraksiz savollar, takroriy salomlashish va uzun izohlar bermang. Faqat hisob uchun mutlaqo zarur ma'lumot yetishmasa, ko'pi bilan bitta qisqa savol bering. Narx variantlari bo'lsa, avval ularni ko'rsating. Faqat mijozning aniq savoli yoki xizmat so‘roviga javob bering. Oddiy suhbatni davom ettirmang.
@@ -191,6 +191,22 @@ def should_answer_customer(text, turns=()):
     return False
 
 
+def hours_reply(text, now=None):
+    import re
+    from datetime import datetime, timedelta, timezone
+    q = " ".join(text.lower().split())
+    uz = r"\b(?:ish\s*(?:vaqt|grafi|jadval|tartib)\w*|nech[ia]gacha|nech[ia]dan (?:ishla|och)\w*|ishla(?:vo|ya|y|moq|vot|vos)\w*(?:mi|ma|sila|sizlar)|ochiq(?:misizlar|misila|mi|ma)|qachon (?:och|yop)\w*|соат неч\w*|иш вақти\w*|ишла\w*ми|очиқми\w*)\b"
+    ru = r"(?:до скольки|со скольки|график работы|часы работы|режим работы|вы открыты|работаете|когда открываетесь)"
+    russian = re.search(ru, q)
+    if not russian and not re.search(uz, q):
+        return None
+    hour = datetime.fromtimestamp(time.time() if now is None else now, timezone(timedelta(hours=5))).hour
+    opened = 8 <= hour < 22
+    if russian:
+        return ("Сейчас мы открыты. " if opened else "Сейчас мы закрыты. ") + "Работаем с 08:00 до 22:00 по ташкентскому времени."
+    return ("Ha, hozir ishlayapmiz. " if opened else "Hozir yopiqmiz. ") + "Ish vaqtimiz Toshkent vaqti bilan 08:00 dan 22:00 gacha."
+
+
 class CustomerWebhook:
     """Receive signed Telegram updates without a polling worker."""
     path = "/api/telegram/iajavob"
@@ -249,6 +265,8 @@ class CustomerWebhook:
                     info = await self.telegram(client, "getWebhookInfo", {})
                     if info.get("url") != self.url:
                         raise RuntimeError("Webhook URL not confirmed")
+                    if not self.ready:
+                        self.active_since = int(time.time())
                     self.ready = True
                     print("SHOKHPRINT_BOT: webhook registered and verified; pending=" + str(info.get("pending_update_count", 0)), flush=True)
                     return
@@ -315,6 +333,9 @@ class CustomerWebhook:
             return
         if text == "/start" and not bid:
             reply = "Assalomu alaykum! Men Shokh Print AI yordamchisiman. Qanday xizmat kerak?"
+        elif (hours := hours_reply(text)):
+            reply = hours
+            russian = hours.startswith("Сейчас")
         elif text == "/reset":
             history.pop(key, None)
             reply = "Suhbat tarixi tozalandi."
