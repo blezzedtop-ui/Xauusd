@@ -15,7 +15,7 @@ NAMES={"snr":"SNR / Support–Resistance","ict":"ICT","smc":"SMC / Order Block",
 SHORT={"snr":"SNR / S&R","ict":"ICT","smc":"SMC / OB","fibonacci":"Fibonacci",
        "trendline":"Trendline","classic":"Classic","technical":"Technical",
        "price_action":"Price Action","supply_demand":"Supply / Demand","smt":"SMT","multi":"Multi"}
-CMDS={"/strategies","/strategy","/pro_details","/gpt_copy"}
+CMDS={"/trendline","/strategies","/strategy","/pro_details","/gpt_copy"}
 RESEARCH={}
 TZ=ZoneInfo("Asia/Tashkent")
 
@@ -53,6 +53,7 @@ def menu():
         [button("🟡 XAUUSD","/xau"),button("🔷 PRO","/pro")],
         [button("📊 Grafik","/chart"),button("📚 Strategiyalar","/strategies")],
         [button("🟢 BUY","/buy"),button("🔴 SELL","/sell")],
+        [button("📐 Trendline · barcha TF","/trendline")],
         [button("📈 Trend","/trend"),button("🎯 Rejalar","/entry")],
         [button("🔶 MASTER","/master"),button("GPT","/gpt")],
         [button("📺 TradingView","/tv"),button("📰 Yangilik","/news")],
@@ -162,6 +163,93 @@ def strategy_list(s,f=None):
     return panel(f"📚 XAUUSD · {f}\n{market(s,f)}\n\n{feed_label(s,f)}\n\nStrategiyani tanlang. Har birida BUY va SELL zonalari hamda grafik bor.\nBu mustaqil tadqiqot; avtomatik signallar o‘zgarmaydi.",
                  strategy_buttons(f)+frame_buttons("/strategies")+[nav()])
 
+def trend_views(s,f):
+    rows=s.get("feeds",{}).get(f,{}).get("rows",[])[-400:]
+    def best(d,w,side):
+        n=len(d)
+        if n<40:return None
+        atr=sum(max(r[2],prev[4])-min(r[3],prev[4]) for prev,r in zip(d[-15:-1],d[-14:]))/14
+        if atr<=0:return None
+        field=3 if side==1 else 2
+        pts=[(i,r[field]) for i,r in enumerate(d) if w<=i<n-w and
+             all(side*(d[j][field]-r[field])>0 for j in range(i-w,i+w+1) if i!=j)]
+        tol=.22*atr
+        picked=None
+        for idx,(a,v) in enumerate(pts[:-2]):
+            for b,u in pts[idx+1:-1]:
+                if b-a<4 or side*(u-v)<.25*atr:continue
+                slope=(u-v)/(b-a)
+                end=v+slope*(n-1-a)
+                if end<=0 or side*(d[-1][4]-end)<0:continue
+                hits=[a,b]
+                for j,p in pts[idx+1:]:
+                    if j-hits[-1]>=4 and abs(p-v-slope*(j-a))<=tol:hits.append(j)
+                if len(hits)<3 or hits[-1]-a<min(n//3,8*w):continue
+                if any(side*(d[j][4]-v-slope*(j-a)) < -tol for j in range(a+1,n)):continue
+                rank=(len(hits),hits[-1]-a,hits[-1],-abs(end-d[-1][4]))
+                if not picked or rank>picked[0]:picked=(rank,a,v,end,hits)
+        return picked
+    for title,size,w in (("Lokal",120,2),("Global",400,5)):
+        d=rows[-size:]
+        yield title,d,[best(d,w,1),best(d,w,-1)]
+
+def line_label(line):
+    return f"{line[3]:.2f} ({len(line[4])}x)" if line else "—"
+
+def lines_panel(s,frames):
+    out=["📐 XAUUSD · Trendline",market(s),"Tayanch / Qarshilik · (tegishlar)","— tasdiqlangan chiziq yo‘q"]
+    for f in frames:
+        feed=s.get("feeds",{}).get(f,{})
+        out.extend(["",f+" · "+feed_label(s,f)])
+        if not feed.get("rows"):continue
+        if s.get("opened") and not feed.get("live"):out.append("⏳ Tarixiy ma’lumot")
+        for name,d,pair_lines in trend_views(s,f):
+            out.append(f"{name} {len(d)} · "+" / ".join(map(line_label,pair_lines)))
+    keys=frame_buttons("/chart","trendline")
+    if len(frames)==1:
+        keys.insert(0,[button("📊 "+frames[0]+" grafigi","/chart "+frames[0]+" trendline")])
+        keys.insert(1,[button("Barcha timeframe","/trendline")])
+    return panel("\n".join(out+["","Grafik uchun timeframe tanlang."]),keys+[nav()])
+
+def lines_image(s,f):
+    from PIL import Image,ImageDraw,ImageFont
+    feed=s.get("feeds",{}).get(f,{})
+    if len(feed.get("rows",[]))<40:return None
+    im=Image.new("RGB",(1000,1440),"#0c1523")
+    g=ImageDraw.Draw(im)
+    def label(x,y,t,c="#eef4fd",size=28):
+        g.text((x,y),t,font=ImageFont.load_default(size=size),fill=c)
+    label(32,20,"XAUUSD   /   "+f+"    TRENDLINE",size=39)
+    label(32,78,f'{feed["rows"][-1][4]:.2f} USD    |    '+stamp(feed.get("end") or feed["rows"][-1][0])+"   Toshkent","#b3c6dd")
+    for m,(name,d,lines) in enumerate(trend_views(s,f)):
+        top=135+630*m
+        label(32,top,f"{name}   /   {len(d)} sham",size=34)
+        lo=min(r[3] for r in d);hi=max(r[2] for r in d)
+        pad=max(.01,(hi-lo)*.06);hi+=pad;lo-=pad
+        step=798/len(d)
+        def x(i):return 35+(i+.5)*step
+        def y(v):return top+490-420*(v-lo)/(hi-lo)
+        for j in range(6):
+            v=lo+j*(hi-lo)/5
+            g.line((35,y(v),835,y(v)),"#293a52")
+            label(845,y(v)-13,f"{v:.2f}","#afc3da",24)
+        for i,(_,o,h,l,c) in enumerate(d):
+            col="#369d93" if c>=o else "#bf606e"
+            g.line((x(i),y(h),x(i),y(l)),col)
+            g.line((x(i),y(o),x(i),y(c)),col,max(1,int(step*.68)))
+        for j,(line,col,title) in enumerate(zip(lines,("#54ffd0","#ffb25e"),("Tayanch","Qarshilik"))):
+            label(32+470*j,top+555,title+"   "+(line_label(line) if line else "tasdiq yo'q"),col)
+            if not line:continue
+            _,a,v,end,hits=line
+            g.line((x(a),y(v),x(len(d)-1),y(end)),col,4)
+            for i in hits:
+                yy=y(v+(end-v)*(i-a)/(len(d)-1-a))
+                g.ellipse((x(i)-5,yy-5,x(i)+5,yy+5),fill=col,outline="#0c1523")
+        for i,xx in ((0,35),(len(d)//2,340),(-1,660)):
+            label(xx,top+500,datetime.fromtimestamp(d[i][0],TZ).strftime("%d.%m.%y %H:%M"),"#9bb0cb",21)
+    label(32,1390,"Yopilgan shamlar   /   Kamida 3 tegish   /   Entry signali emas","#b3c6dd",24)
+    out=io.BytesIO();im.save(out,"PNG");return out.getvalue()
+
 def strategy(s,f,k):
     zones,meta,status=research(s,f,k)
     lines=[f"📚 {f} · {NAMES[k]}",market(s,f),"",feed_label(s,f),"",pair(zones)]
@@ -172,9 +260,13 @@ def strategy(s,f,k):
             lines.extend(["",side+" dalili",z["label"],f'Baholash {z["quality"]:.0f}/100 • ehtimollik emas'])
     if k=="technical" and meta.get("rsi") is not None:
         lines.extend(["",f'RSI {meta["rsi"]:.1f} · ADX {meta["adx"]:.1f}'])
-    if k=="trendline" and meta.get("line"):lines.append("Tegishlar "+str(meta["line"]["touches"]))
+    if k=="trendline":
+        lines.append("\nTayanch / Qarshilik · (tegishlar)")
+        for name,d,ls in trend_views(s,f):
+            lines.append(f"{name} {len(d)} · "+" / ".join(map(line_label,ls)))
     lines.extend(["","Faqat yopilgan shamlar. Entry tasdig‘i alohida."])
     return panel("\n".join(lines),[
+        *([[button("📐 Barcha timeframe","/trendline")]] if k=="trendline" else []),
         [button("📊 Shu strategiya grafigi","/chart "+f+" "+k)],
         [button("📚 "+f+" strategiyalari","/strategies "+f)],
         *frame_buttons("/strategy",k),nav()])
@@ -193,6 +285,7 @@ def chart_nav(f,k):
 def chart_image(s,f,k="overview",p=None):
     from PIL import Image,ImageDraw,ImageFont
     feed=s.get("feeds",{}).get(f,{})
+    if k=="trendline" and not p:return lines_image(s,f)
     history=feed.get("rows",[]);d=history[-55:]
     if len(d)<15:return None
     if k=="overview":
@@ -285,6 +378,7 @@ async def send_chart(bot,client,cid,s,f,k,p=None):
     title="🔷 PRO" if p and p["id"].startswith("PRO") else "🟡 XAU"
     cap=title+" · "+f+"\n"+("Umumiy grafik" if k=="overview" else NAMES[k])+"\n"+market(s,f)
     keyboard=chart_nav(f,k)
+    if k=="trendline":keyboard.insert(0,[button("📐 Barcha timeframe","/trendline")])
     if p:
         cap+="\nEntry "+f'{p["entry"]:.2f}'+"\nSL "+f'{p["sl"]:.2f}'+"\n"+"\n".join(f"TP{i+1}  {v:.2f}" for i,v in enumerate(p["tp"]))+"\nVirtual reja"
         if p["id"].startswith("PRO"):keyboard=[[button("🔷 PRO","/pro"),button("◀ Menyu","/menu")]]
@@ -311,6 +405,7 @@ def callback_args(callback):
     parts=d[3:].split()
     if not parts:return None
     cmd=parts[0];a=parts[1:]
+    if cmd=="/trendline":return parts if not a else None
     if cmd in {"/xau","/menu","/pro","/trend","/entry","/master","/gpt","/gpt_status","/gpt_copy","/tv","/news","/stats","/status"}:
         return parts if not a else None
     if cmd in {"/zones","/buy","/sell","/strategies"}:return parts if not a or (len(a)==1 and a[0] in FRAMES) else None
@@ -319,6 +414,9 @@ def callback_args(callback):
     if cmd=="/pro_details":return parts if len(a)==1 and a[0].isdigit() and len(a[0])<=3 else None
 
 async def dispatch(bot,client,cid,cmd,args,s,pro,state):
+    if cmd=="/trendline":
+        f=args[0].upper() if args else ""
+        return await asyncio.to_thread(lines_panel,s,[f] if f in FRAMES else FRAMES)
     if cmd=="/menu":return menu()
     if cmd=="/trend":
         return panel("📈 XAUUSD · EMA 20/50\n"+market(s)+"\n\n"+"\n".join(f+"   "+s.get("trends",{}).get(f,"—") for f in FRAMES),frame_buttons("/zones")+[nav()])
